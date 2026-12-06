@@ -1,0 +1,130 @@
+"""Three-bucket failure classifier: FAILOVER_ROUTE vs REPAIR_STAGE vs FAIL_CLOSED."""
+
+from __future__ import annotations
+
+import re
+
+from ..contracts import ClassifiedFailure, FailureBucket
+
+_RESET_AT_PATTERN = re.compile(
+    r"(?:resets?_at|retry_after_iso|reset_time)\s*[=:]\s*[\"']?(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))[\"']?",
+    re.IGNORECASE,
+)
+
+
+def extract_reset_at(text: str) -> str | None:
+    match = _RESET_AT_PATTERN.search(text)
+    return match.group(1) if match else None
+
+
+def classify_failure(
+    *,
+    exit_code: int,
+    stdout: str = "",
+    stderr: str = "",
+    check_failed: bool = False,
+    security_violation: str | None = None,
+    deliverable_missing: bool = False,
+    reviewer_rejected: bool = False,
+    timed_out: bool = False,
+) -> ClassifiedFailure:
+    """Strictly separate route availability failures from quality/repair and safety halts."""
+    if security_violation:
+        return ClassifiedFailure(
+            bucket=FailureBucket.FAIL_CLOSED,
+            code=security_violation,
+            reason=f"Security/invariant violation: {security_violation}",
+            scope="route",
+        )
+
+    # Quality / verification failures NEVER trigger silent route failover!
+    if check_failed:
+        return ClassifiedFailure(
+            bucket=FailureBucket.REPAIR_STAGE,
+            code="acceptance_test_failed",
+            reason="Deterministic workspace check/tests returned non-zero exit code",
+            scope="route",
+        )
+    if deliverable_missing:
+        return ClassifiedFailure(
+            bucket=FailureBucket.REPAIR_STAGE,
+            code="deliverable_missing",
+            reason="Expected deliverable artifact was not produced",
+            scope="route",
+        )
+    if reviewer_rejected:
+        return ClassifiedFailure(
+            bucket=FailureBucket.REPAIR_STAGE,
+            code="reviewer_rejected",
+            reason="Independent reviewer returned FAIL verdict",
+            scope="route",
+        )
+
+    combined = f"{stderr}\n{stdout}"
+    lower = combined.lower()
+    reset_at = extract_reset_at(combined)
+
+    if timed_out:
+        return ClassifiedFailure(
+            bucket=FailureBucket.FAILOVER_ROUTE,
+            code="network_timeout",
+            reason="Harness execution timed out",
+            scope="route",
+            reset_at=reset_at,
+        )
+
+    # Account-level subscription / billing / auth exhaustion
+    if any(k in lower for k in ("invalidsubscription", "subscription expired", "plan expired", "credits_required", "insufficient_quota", "insufficient balance")):
+        return ClassifiedFailure(
+            bucket=FailureBucket.FAILOVER_ROUTE,
+            code="subscription_expired",
+            reason="Account subscription expired or credits exhausted",
+            scope="account",
+            reset_at=reset_at,
+        )
+
+    if any(k in lower for k in ("401 unauthorized", "invalid_api_key", "authentication failed", "not logged in", "auth_failed", "token expired")):
+        return ClassifiedFailure(
+            bucket=FailureBucket.FAILOVER_ROUTE,
+            code="auth_invalid",
+            reason="Authentication failed or login session expired",
+            scope="account",
+            reset_at=reset_at,
+        )
+
+    # Rate limits / temporary quota windows
+    if any(k in lower for k in ("429", "rate_limit", "rate limit", "resource_exhausted", "too many requests", "usage limit reached", "quota_exhausted")):
+        scope = "account" if "usage limit" in lower or "quota_exhausted" in lower else "route"
+        return ClassifiedFailure(
+            bucket=FailureBucket.FAILOVER_ROUTE,
+            code="rate_limit_429",
+            reason="Upstream rate limit or quota window reached",
+            scope=scope,
+            reset_at=reset_at,
+        )
+
+    # Transient upstream 5xx / network / missing CLI binary
+    if any(k in lower for k in ("502 bad gateway", "503 service unavailable", "504 gateway timeout", "overloaded_error", "connection refused", "connection reset", "econnreset", "temporary failure in name resolution")):
+        return ClassifiedFailure(
+            bucket=FailureBucket.FAILOVER_ROUTE,
+            code="provider_5xx",
+            reason="Transient upstream provider or network outage",
+            scope="route",
+            reset_at=reset_at,
+        )
+
+    if exit_code == 127 or "command not found" in lower or "no such file or directory" in lower and "binary" in lower:
+        return ClassifiedFailure(
+            bucket=FailureBucket.FAILOVER_ROUTE,
+            code="binary_missing",
+            reason="Harness executable binary not available",
+            scope="route",
+        )
+
+    # Default non-zero exit without availability signature -> repairable task error, not silent failover
+    return ClassifiedFailure(
+        bucket=FailureBucket.REPAIR_STAGE,
+        code="stage_execution_failed",
+        reason=f"Harness exited with code {exit_code} without availability error signature",
+        scope="route",
+    )

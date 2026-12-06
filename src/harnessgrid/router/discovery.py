@@ -1,0 +1,226 @@
+"""Dynamic local harness discovery and pattern-based capability profiling."""
+
+from __future__ import annotations
+
+import fnmatch
+import shutil
+import subprocess
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+from ..config import AccountConfig, GridConfig
+from ..contracts import CostMode, HarnessAdapter, ModelTier, RouteSpec
+from .state_db import StateDB
+
+
+@dataclass(frozen=True)
+class CapabilityRule:
+    pattern: str
+    family: str
+    tier: ModelTier
+    capabilities: tuple[str, ...]
+
+
+DEFAULT_FALLBACK_CAPABILITIES = ("reasoning", "backend_code", "verification", "fast_edit")
+
+DEFAULT_HARNESS_MODELS: dict[str, tuple[str, ...]] = {
+    "codex": ("gpt-6.2-sol", "gpt-6.2-astra", "gpt-5.6-luna"),
+    "antigravity": ("gemini-4-carbon", "gemini-4-neon"),
+    "claude-code": ("claude-sonnet-4-6",),
+    "dsh": ("deepseek-v4-flash", "deepseek-v4-pro"),
+    "grok": ("grok-4.7",),
+    "opencode": ("default",),
+}
+
+HARNESS_BINARIES: dict[str, tuple[str, ...]] = {
+    "codex": ("codex",),
+    "antigravity": ("agy",),
+    "claude-code": ("claude",),
+    "dsh": ("dsh", "dsh-tui"),
+    "grok": ("grok",),
+    "opencode": ("opencode",),
+}
+
+HARNESS_DEFAULT_FAMILY: dict[str, str] = {
+    "codex": "openai",
+    "antigravity": "gemini",
+    "claude-code": "anthropic",
+    "dsh": "deepseek",
+    "grok": "xai",
+    "opencode": "generic",
+}
+
+
+def load_capability_rules(rules_path: Path | None = None) -> tuple[CapabilityRule, ...]:
+    path = rules_path or (Path(__file__).resolve().parent / "capability_rules.toml")
+    if not path.is_file():
+        return ()
+    data = tomllib.loads(path.read_text(encoding="utf-8"))
+    rules: list[CapabilityRule] = []
+    for item in data.get("rules", []):
+        rules.append(
+            CapabilityRule(
+                pattern=str(item["pattern"]).lower(),
+                family=str(item.get("family", "")).lower(),
+                tier=ModelTier(str(item.get("tier", "balanced"))),
+                capabilities=tuple(str(c) for c in item.get("capabilities", DEFAULT_FALLBACK_CAPABILITIES)),
+            )
+        )
+    return tuple(rules)
+
+
+def infer_family(model_name: str, *, fallback_family: str = "generic") -> str:
+    lower = model_name.lower()
+    if lower.startswith("gemini"):
+        return "gemini"
+    if lower.startswith(("gpt-", "o1", "o3", "o4", "codex")):
+        return "openai"
+    if lower.startswith("claude"):
+        return "anthropic"
+    if lower.startswith("deepseek"):
+        return "deepseek"
+    if lower.startswith("grok"):
+        return "xai"
+    if lower.startswith(("glm-", "kimi-", "minimax", "doubao", "qwen")):
+        return lower.split("-", 1)[0]
+    return fallback_family or "generic"
+
+
+def profile_model(
+    model_name: str,
+    *,
+    account_family: str = "",
+    rules: Sequence[CapabilityRule] | None = None,
+) -> tuple[str, ModelTier, tuple[str, ...]]:
+    """Map any model name (including unseen future models) to (family, tier, capabilities)."""
+    active_rules = rules if rules is not None else load_capability_rules()
+    lower = model_name.lower()
+    inferred_fam = infer_family(model_name, fallback_family=account_family or "generic")
+
+    for rule in active_rules:
+        if fnmatch.fnmatch(lower, rule.pattern):
+            fam = account_family or rule.family or inferred_fam
+            return fam, rule.tier, rule.capabilities
+
+    return account_family or inferred_fam, ModelTier.BALANCED, DEFAULT_FALLBACK_CAPABILITIES
+
+
+def _probe_binary(names: Sequence[str]) -> dict[str, Any]:
+    for name in names:
+        located = shutil.which(name)
+        if located:
+            version_text = ""
+            try:
+                proc = subprocess.run(
+                    [located, "--version"],
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                    check=False,
+                )
+                first = (proc.stdout or proc.stderr or "").strip().splitlines()
+                version_text = first[0][:120] if first else ""
+            except (OSError, subprocess.SubprocessError):
+                version_text = ""
+            return {"installed": True, "binary": located, "version": version_text}
+    return {"installed": False, "binary": None, "version": ""}
+
+
+def probe_local_harnesses(
+    adapters: Mapping[str, HarnessAdapter] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Zero-token local probe of installed harnesses."""
+    report: dict[str, dict[str, Any]] = {}
+    for harness_name, binaries in HARNESS_BINARIES.items():
+        if adapters and harness_name in adapters:
+            report[harness_name] = adapters[harness_name].probe_local()
+        else:
+            info = _probe_binary(binaries)
+            info["harness"] = harness_name
+            info["models"] = list(DEFAULT_HARNESS_MODELS.get(harness_name, ())) if info["installed"] else []
+            report[harness_name] = info
+    return report
+
+
+def build_routes_from_config(
+    config: GridConfig,
+    *,
+    probe_report: Mapping[str, Mapping[str, Any]] | None = None,
+    rules: Sequence[CapabilityRule] | None = None,
+    node: str = "local",
+) -> list[RouteSpec]:
+    """Generate dynamic RouteSpec entries from configured accounts + auto-discovered harnesses."""
+    active_rules = rules if rules is not None else load_capability_rules()
+    probed = probe_report if probe_report is not None else (
+        probe_local_harnesses() if config.routing.auto_discover_harnesses else {}
+    )
+
+    routes: dict[str, RouteSpec] = {}
+    covered_harnesses: set[str] = set()
+
+    # 1. Accounts declared in config
+    for acc_id, acc in config.accounts.items():
+        covered_harnesses.add(acc.harness)
+        if not acc.enabled:
+            continue
+        cost_mode = (
+            CostMode.METERED_API if acc.kind == "metered_api" else CostMode.SUBSCRIPTION_QUOTA
+        )
+        harness_info = probed.get(acc.harness, {})
+        installed = harness_info.get("installed", True) if config.routing.auto_discover_harnesses else True
+        models = acc.models or tuple(harness_info.get("models") or DEFAULT_HARNESS_MODELS.get(acc.harness, ("default",)))
+        for model in models:
+            fam, tier, caps = profile_model(model, account_family=acc.family, rules=active_rules)
+            spec = RouteSpec(
+                node=node,
+                harness=acc.harness,
+                account_id=acc_id,
+                family=fam,
+                model=model,
+                tier=tier,
+                capabilities=caps,
+                cost_mode=cost_mode,
+                source="configured",
+                usable=bool(installed),
+            )
+            routes[spec.route_id] = spec
+
+    # 2. Auto-discovered local harnesses not explicitly declared in config
+    if config.routing.auto_discover_harnesses:
+        for harness_name, info in probed.items():
+            if harness_name in covered_harnesses or not info.get("installed"):
+                continue
+            acc_id = f"auto_{harness_name.replace('-', '_')}"
+            default_fam = HARNESS_DEFAULT_FAMILY.get(harness_name, "generic")
+            models = tuple(info.get("models") or DEFAULT_HARNESS_MODELS.get(harness_name, ("default",)))
+            for model in models:
+                fam, tier, caps = profile_model(model, account_family=default_fam, rules=active_rules)
+                spec = RouteSpec(
+                    node=node,
+                    harness=harness_name,
+                    account_id=acc_id,
+                    family=fam,
+                    model=model,
+                    tier=tier,
+                    capabilities=caps,
+                    cost_mode=CostMode.SUBSCRIPTION_QUOTA,
+                    source="auto_discovered",
+                    usable=True,
+                )
+                routes[spec.route_id] = spec
+
+    return list(routes.values())
+
+
+def sync_discovered_routes(
+    config: GridConfig,
+    state_db: StateDB,
+    *,
+    probe_report: Mapping[str, Mapping[str, Any]] | None = None,
+) -> list[RouteSpec]:
+    routes = build_routes_from_config(config, probe_report=probe_report)
+    for route in routes:
+        state_db.upsert_route(route)
+    return routes

@@ -1,0 +1,74 @@
+# Pattern-based capability rules for dynamic model profiling.
+# Unknown future models automatically receive a balanced fallback profile.
+
+[[rules]]
+pattern = "gemini-*-pro*"
+family = "gemini"
+tier = "flagship"
+capabilities = ["reasoning", "architecture", "frontend_ui", "backend_code", "multimodal", "verification", "long_context"]
+
+[[rules]]
+pattern = "gemini-4-carbon*"
+family = "gemini"
+tier = "flagship"
+capabilities = ["reasoning", "architecture", "frontend_ui", "backend_code", "multimodal", "verification", "long_context"]
+
+[[rules]]
+pattern = "gemini-4-neon*"
+family = "gemini"
+tier = "balanced"
+capabilities = ["frontend_ui", "backend_code", "fast_edit", "multimodal", "verification"]
+
+[[rules]]
+pattern = "gpt-*-astra*"
+family = "openai"
+tier = "flagship"
+capabilities = ["reasoning", "architecture", "backend_code", "verification"]
+
+[[rules]]
+pattern = "claude-opus*"
+family = "anthropic"
+tier = "flagship"
+capabilities = ["reasoning", "architecture", "backend_code", "verification", "long_context"]
+
+[[rules]]
+pattern = "gpt-*-sol*"
+family = "openai"
+tier = "balanced"
+capabilities = ["reasoning", "backend_code", "verification"]
+
+[[rules]]
+pattern = "claude-sonnet*"
+family = "anthropic"
+tier = "balanced"
+capabilities = ["reasoning", "frontend_ui", "backend_code", "verification"]
+
+[[rules]]
+pattern = "deepseek-*-pro*"
+family = "deepseek"
+tier = "balanced"
+capabilities = ["reasoning", "backend_code", "verification", "long_context"]
+
+[[rules]]
+pattern = "*-flash*"
+family = ""
+tier = "economy_fast"
+capabilities = ["fast_edit", "backend_code", "verification"]
+
+[[rules]]
+pattern = "*-mini*"
+family = ""
+tier = "economy_fast"
+capabilities = ["fast_edit", "backend_code", "verification"]
+
+[[rules]]
+pattern = "*-lite*"
+family = ""
+tier = "economy_fast"
+capabilities = ["fast_edit", "backend_code", "verification"]
+
+[[rules]]
+pattern = "*-luna*"
+family = "openai"
+tier = "economy_fast"
+capabilities = ["fast_edit", "backend_code", "verification"]

@@ -1,0 +1,192 @@
+"""M2 unit tests: dynamic discovery, unknown future model profiling, four-signal SmartSelector,
+cross-family verification diversity, failure classification, and isolated harness adapters.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from harnessgrid.config import AccountConfig, GridConfig, RoutingConfig
+from harnessgrid.contracts import CostMode, FailureBucket, HarnessRequest, ModelTier, RouteSpec, StageRequirement
+from harnessgrid.harnesses import GenericCLIAdapter, MockHarnessAdapter, build_clean_subprocess_env
+from harnessgrid.router.classifier import classify_failure, extract_reset_at
+from harnessgrid.router.discovery import build_routes_from_config, profile_model
+from harnessgrid.router.selector import SmartSelector
+from harnessgrid.router.state_db import StateDB
+
+
+class TestM2RouterAndAdapters(unittest.TestCase):
+    def test_unknown_future_model_auto_profiles_without_code_changes(self) -> None:
+        """AC-01: Unseen future model `gemini-9-ultra` enters pool with inferred family & balanced fallback."""
+        fam, tier, caps = profile_model("gemini-9-ultra")
+        self.assertEqual(fam, "gemini")
+        self.assertEqual(tier, ModelTier.BALANCED)
+        self.assertIn("backend_code", caps)
+        self.assertIn("verification", caps)
+
+        cfg = GridConfig(
+            routing=RoutingConfig(auto_discover_harnesses=False),
+            accounts={
+                "future_gemini": AccountConfig(
+                    account_id="future_gemini",
+                    kind="subscription_oauth",
+                    family="gemini",
+                    harness="antigravity",
+                    models=("gemini-9-ultra",),
+                )
+            },
+        )
+        routes = build_routes_from_config(cfg, probe_report={})
+        self.assertEqual(len(routes), 1)
+        self.assertEqual(routes[0].model, "gemini-9-ultra")
+        self.assertTrue(routes[0].usable)
+
+    def test_cross_family_verification_enforced_and_fallback_honestly_flagged(self) -> None:
+        """AC-02: Verifier stage MUST pick non-openai route when implementer used openai."""
+        with tempfile.TemporaryDirectory() as tmp:
+            db = StateDB(tmp)
+            cfg = GridConfig(
+                routing=RoutingConfig(
+                    mode="auto",
+                    strategy="quality_first",
+                    enforce_cross_family_review=True,
+                    preferred_families=("openai", "gemini", "deepseek"),
+                )
+            )
+            r_openai = RouteSpec(
+                node="local",
+                harness="codex",
+                account_id="openai_plus",
+                family="openai",
+                model="gpt-6.2-astra",
+                tier=ModelTier.FLAGSHIP,
+                capabilities=("reasoning", "backend_code", "verification"),
+                cost_mode=CostMode.SUBSCRIPTION_QUOTA,
+            )
+            r_gemini = RouteSpec(
+                node="local",
+                harness="antigravity",
+                account_id="gemini_sub",
+                family="gemini",
+                model="gemini-4-neon",
+                tier=ModelTier.BALANCED,
+                capabilities=("frontend_ui", "backend_code", "verification"),
+                cost_mode=CostMode.SUBSCRIPTION_QUOTA,
+            )
+            r_deepseek = RouteSpec(
+                node="local",
+                harness="dsh",
+                account_id="ds_api",
+                family="deepseek",
+                model="deepseek-v4-flash",
+                tier=ModelTier.ECONOMY_FAST,
+                capabilities=("fast_edit", "backend_code", "verification"),
+                cost_mode=CostMode.METERED_API,
+            )
+            for r in (r_openai, r_gemini, r_deepseek):
+                db.upsert_route(r)
+
+            selector = SmartSelector(cfg, db)
+            verify_stage = StageRequirement(
+                stage_id="verify",
+                role_type="verifier",
+                required_capabilities=("verification",),
+                exclude_families=("openai",),
+            )
+            ranked = selector.rank_routes(verify_stage)
+            self.assertEqual(len(ranked), 3)
+            # Even though openai is flagship & first preferred_family, non-openai MUST rank ahead!
+            self.assertNotEqual(ranked[0].route.family, "openai")
+            self.assertNotEqual(ranked[1].route.family, "openai")
+            self.assertEqual(ranked[2].route.family, "openai")
+            self.assertFalse(ranked[0].single_family_fallback)
+
+            # If only openai remains (others in cooldown), fallback is allowed & flagged honestly
+            db.set_cooldown(f"route:{r_gemini.route_id}", failure_class="rate_limit_429", reason="429")
+            db.set_cooldown(f"route:{r_deepseek.route_id}", failure_class="rate_limit_429", reason="429")
+            ranked_only = selector.rank_routes(verify_stage)
+            self.assertEqual(len(ranked_only), 1)
+            self.assertEqual(ranked_only[0].route.family, "openai")
+            self.assertTrue(ranked_only[0].single_family_fallback)
+
+    def test_classifier_strictly_separates_failover_repair_and_fail_closed(self) -> None:
+        """AC-03 & AC-04: 429 fails over; pytest failure triggers REPAIR_STAGE (never failover); security halts."""
+        f_429 = classify_failure(
+            exit_code=1,
+            stderr="Error 429 RESOURCE_EXHAUSTED resets_at=2026-12-06T18:00:00Z",
+        )
+        self.assertEqual(f_429.bucket, FailureBucket.FAILOVER_ROUTE)
+        self.assertEqual(f_429.code, "rate_limit_429")
+        self.assertEqual(f_429.reset_at, "2026-12-06T18:00:00Z")
+        self.assertEqual(extract_reset_at("resets_at: 2026-12-06T18:00:00+08:00"), "2026-12-06T18:00:00+08:00")
+
+        f_sub = classify_failure(exit_code=1, stderr="InvalidSubscription: plan expired")
+        self.assertEqual(f_sub.bucket, FailureBucket.FAILOVER_ROUTE)
+        self.assertEqual(f_sub.scope, "account")
+
+        f_test = classify_failure(exit_code=1, stderr="FAILED tests/test_math.py::test_add", check_failed=True)
+        self.assertEqual(f_test.bucket, FailureBucket.REPAIR_STAGE)
+        self.assertEqual(f_test.code, "acceptance_test_failed")
+
+        f_sec = classify_failure(exit_code=0, security_violation="unauthorized_git_commit")
+        self.assertEqual(f_sec.bucket, FailureBucket.FAIL_CLOSED)
+
+    def test_generic_cli_adapter_and_env_isolation(self) -> None:
+        os.environ["OP_SERVICE_ACCOUNT_TOKEN"] = "should-be-stripped"
+        try:
+            clean_env = build_clean_subprocess_env({"HGRID_TEST_FLAG": "1"})
+            self.assertNotIn("OP_SERVICE_ACCOUNT_TOKEN", clean_env)
+            self.assertEqual(clean_env["HGRID_TEST_FLAG"], "1")
+        finally:
+            os.environ.pop("OP_SERVICE_ACCOUNT_TOKEN", None)
+
+        adapter = GenericCLIAdapter(
+            "py-echo",
+            [sys.executable, "-c", "import sys; print('MODEL=' + sys.argv[1])", "{model}"],
+        )
+        route = RouteSpec(
+            node="local",
+            harness="py-echo",
+            account_id="acc",
+            family="generic",
+            model="demo-model-1",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            resp = adapter.invoke(
+                HarnessRequest(task_id="t1", stage_id="s1", route=route, prompt="hi", cwd=Path(tmp))
+            )
+            self.assertEqual(resp.exit_code, 0)
+            self.assertIn("MODEL=demo-model-1", resp.stdout)
+
+        mock = MockHarnessAdapter()
+        with tempfile.TemporaryDirectory() as tmp:
+            mresp = mock.invoke(
+                HarnessRequest(task_id="t1", stage_id="s1", route=route, prompt="hi", cwd=Path(tmp))
+            )
+            self.assertEqual(mresp.exit_code, 0)
+            self.assertEqual(len(mock.calls), 1)
+
+    def test_cli_doctor_and_routes_json(self) -> None:
+        repo_root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as state_tmp:
+            proc = subprocess.run(
+                [sys.executable, "-m", "harnessgrid", "--state-dir", state_tmp, "doctor", "--json"],
+                env={"PYTHONPATH": str(repo_root / "src"), "PATH": os.environ.get("PATH", "")},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            payload = json.loads(proc.stdout)
+            self.assertTrue(payload["ok"])
+            self.assertIn("harnesses", payload)
+
+
+if __name__ == "__main__":
+    unittest.main()

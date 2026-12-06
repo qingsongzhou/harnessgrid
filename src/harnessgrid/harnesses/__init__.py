@@ -1,1 +1,44 @@
 """Coding and assistant harness adapters (Codex, Claude Code, Generic CLI, ACP, Mock)."""
+
+from .base import HarnessAdapter, HarnessRequest, HarnessResponse, build_clean_subprocess_env, run_subprocess_isolated
+from .claude_code import ClaudeCodeAdapter
+from .codex import CodexAdapter
+from .generic_cli import GenericCLIAdapter
+from .mock import MockHarnessAdapter
+
+
+def default_adapter_registry() -> dict[str, HarnessAdapter]:
+    return {
+        "codex": CodexAdapter(),
+        "claude-code": ClaudeCodeAdapter(),
+        "antigravity": GenericCLIAdapter(
+            "antigravity",
+            ["agy", "--model", "{model}", "{prompt}"],
+            default_models=("gemini-4-carbon", "gemini-4-neon"),
+        ),
+        "dsh": GenericCLIAdapter(
+            "dsh",
+            ["dsh", "--model", "{model}", "{prompt}"],
+            default_models=("deepseek-v4-flash", "deepseek-v4-pro"),
+        ),
+        "grok": GenericCLIAdapter(
+            "grok",
+            ["grok", "--model", "{model}", "{prompt}"],
+            default_models=("grok-4.7",),
+        ),
+        "mock": MockHarnessAdapter(),
+    }
+
+
+__all__ = [
+    "ClaudeCodeAdapter",
+    "CodexAdapter",
+    "GenericCLIAdapter",
+    "HarnessAdapter",
+    "HarnessRequest",
+    "HarnessResponse",
+    "MockHarnessAdapter",
+    "build_clean_subprocess_env",
+    "default_adapter_registry",
+    "run_subprocess_isolated",
+]
