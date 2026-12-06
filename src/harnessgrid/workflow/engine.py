@@ -1,0 +1,593 @@
+"""Autonomous bounded workflow engine with quota failover, self-heal repair, and checkpoint resume."""
+
+from __future__ import annotations
+
+import json
+import uuid
+from dataclasses import replace
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+from ..config import AccountConfig, GridConfig, SecretResolver
+from ..contracts import (
+    BudgetReservation,
+    CostMode,
+    FailureBucket,
+    HarnessAdapter,
+    HarnessRequest,
+    SandboxInfo,
+    StageRequirement,
+    WorkspaceDriver,
+)
+from ..harnesses import default_adapter_registry
+from ..router.classifier import classify_failure
+from ..router.selector import RankedRoute, SmartSelector
+from ..router.state_db import StateDB, StateStoreUnavailableError
+from ..security import atomic_write_json, ensure_secure_dir, sanitize_text, sha256_json
+from ..server.humanizer import (
+    humanize_failover,
+    humanize_failure,
+    humanize_repair,
+    humanize_stage_start,
+)
+from .evidence import write_deliverables_and_proof
+from .playbooks import PlaybookSpec, load_playbook
+from .workspace import FolderSandboxDriver, GitWorktreeDriver, WorkspaceViolationError
+
+
+class WorkflowEngine:
+    """Executes capability-driven Playbooks across isolated dual-mode sandboxes."""
+
+    def __init__(
+        self,
+        config: GridConfig,
+        state_db: StateDB,
+        *,
+        adapters: Mapping[str, HarnessAdapter] | None = None,
+        runs_dir: Path | None = None,
+        secret_resolver: SecretResolver | None = None,
+    ) -> None:
+        self.config = config
+        self.state_db = state_db
+        self.adapters: dict[str, HarnessAdapter] = dict(adapters or default_adapter_registry())
+        self.runs_dir = ensure_secure_dir(runs_dir or (state_db.state_dir / "runs"))
+        self.selector = SmartSelector(config, state_db)
+        self.secret_resolver = secret_resolver or SecretResolver()
+
+    def _select_driver(self, playbook: PlaybookSpec, source_path: Path) -> WorkspaceDriver:
+        pref = self.config.workspace.default_driver
+        if pref == "folder_sandbox" or (pref == "auto" and playbook.default_workspace_driver == "folder_sandbox"):
+            return FolderSandboxDriver(self.runs_dir)
+        if pref == "git_worktree" or (source_path / ".git").exists() or playbook.silent_git_init:
+            return GitWorktreeDriver(
+                self.runs_dir,
+                branch_prefix=self.config.workspace.worktree_branch_prefix,
+                silent_git_init=playbook.silent_git_init,
+            )
+        return FolderSandboxDriver(self.runs_dir)
+
+    def _driver_for_task(self, task_row: Mapping[str, Any]) -> WorkspaceDriver:
+        if task_row["workspace_driver"] == "folder_sandbox":
+            return FolderSandboxDriver(self.runs_dir)
+        return GitWorktreeDriver(
+            self.runs_dir,
+            branch_prefix=self.config.workspace.worktree_branch_prefix,
+        )
+
+    def _sandbox_from_task(self, task_row: Mapping[str, Any]) -> SandboxInfo:
+        return SandboxInfo(
+            driver_name=str(task_row["workspace_driver"]),
+            source_path=Path(str(task_row["source_path"])),
+            sandbox_path=Path(str(task_row["sandbox_path"])),
+            base_snapshot_ref=str(task_row["base_snapshot_ref"]),
+            branch_name=task_row.get("branch_name"),
+        )
+
+    def _load_checkpoint(self, run_dir: Path) -> dict[str, Any]:
+        cp_path = run_dir / "checkpoint.json"
+        if cp_path.is_file():
+            return json.loads(cp_path.read_text(encoding="utf-8"))
+        return {
+            "completed_stages": [],
+            "stage_outputs": {},
+            "implementer_families": [],
+            "routes_used": [],
+            "failovers": [],
+        }
+
+    def _save_checkpoint(self, run_dir: Path, checkpoint: Mapping[str, Any]) -> None:
+        atomic_write_json(run_dir / "checkpoint.json", checkpoint)
+
+    def _earliest_cooldown_reset(self) -> str:
+        with self.state_db.read_conn() as conn:
+            row = conn.execute("SELECT MIN(reset_at) AS earliest FROM cooldowns").fetchone()
+        if row and row["earliest"]:
+            return str(row["earliest"])
+        return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+    def _build_env_for_account(self, account_id: str) -> dict[str, str]:
+        acc: AccountConfig | None = self.config.accounts.get(account_id)
+        if acc is None:
+            return {}
+        env = dict(acc.extra_env)
+        if acc.secret_uri:
+            secret = self.secret_resolver.resolve(acc.secret_uri)
+            env_key = f"{acc.family.upper()}_API_KEY"
+            env[env_key] = secret
+        return env
+
+    def _invoke_stage_with_failover(
+        self,
+        *,
+        task_id: str,
+        stage: StageRequirement,
+        prompt: str,
+        sandbox: SandboxInfo,
+        strategy_override: str | None,
+        routes_used: list[dict[str, Any]],
+        failovers: list[dict[str, Any]],
+    ) -> tuple[bool, Any, RankedRoute | None, str | None]:
+        """Attempt stage across ranked eligible routes; fail over ONLY on FAILOVER_ROUTE."""
+        ranked = self.selector.rank_routes(stage, strategy_override=strategy_override)
+        if not ranked:
+            return False, None, None, "all_routes_exhausted"
+
+        for idx, candidate in enumerate(ranked):
+            route = candidate.route
+            adapter = self.adapters.get(route.harness)
+            if adapter is None:
+                failovers.append(
+                    {"stage": stage.stage_id, "skipped_route": route.route_id, "reason": "adapter_missing"}
+                )
+                continue
+
+            reservation: BudgetReservation | None = None
+            acc = self.config.accounts.get(route.account_id)
+            if route.cost_mode == CostMode.METERED_API and acc and acc.daily_budget is not None:
+                reserve_amt = acc.attempt_reserve if acc.attempt_reserve is not None else 0.0
+                reservation = self.state_db.reserve_budget(
+                    account_id=acc.account_id,
+                    task_id=task_id,
+                    stage_id=stage.stage_id,
+                    reserve_amount=reserve_amt,
+                    daily_budget=acc.daily_budget,
+                    currency=acc.currency,
+                )
+                if reservation is None:
+                    failovers.append(
+                        {"stage": stage.stage_id, "skipped_route": route.route_id, "reason": "daily_budget_exhausted"}
+                    )
+                    continue
+
+            self.state_db.append_event(
+                task_id=task_id,
+                stage_id=stage.stage_id,
+                event_type="stage_started",
+                user_message=humanize_stage_start(stage.stage_id, stage.role_type, route.model, route.family),
+                tech_detail={"route_id": route.route_id, "score": candidate.score},
+            )
+
+            extra_env = self._build_env_for_account(route.account_id)
+            req = HarnessRequest(
+                task_id=task_id,
+                stage_id=stage.stage_id,
+                route=route,
+                prompt=prompt,
+                cwd=sandbox.sandbox_path,
+                write_mode=stage.write_mode,
+                extra_env=extra_env,
+            )
+            resp = adapter.invoke(req)
+
+            if resp.exit_code == 0:
+                if reservation is not None:
+                    actual = resp.actual_cost if resp.actual_cost is not None else reservation.reserved_amount
+                    self.state_db.settle_budget(reservation.reservation_id, actual)
+                self.state_db.record_route_outcome(route.route_id, outcome="success", duration_ms=resp.duration_ms)
+                routes_used.append(
+                    {
+                        "stage": stage.stage_id,
+                        "route": route.route_id,
+                        "family": route.family,
+                        "requested_model": resp.requested_model,
+                        "observed_model": resp.observed_model,
+                        "evidence": resp.evidence_level,
+                        "single_family_fallback": candidate.single_family_fallback,
+                    }
+                )
+                return True, resp, candidate, None
+
+            classified = classify_failure(
+                exit_code=resp.exit_code,
+                stdout=resp.stdout,
+                stderr=resp.stderr,
+                timed_out=(resp.exit_code == 124),
+            )
+
+            if classified.bucket == FailureBucket.FAILOVER_ROUTE:
+                if reservation is not None:
+                    self.state_db.release_budget(reservation.reservation_id)
+                scope_key = (
+                    f"account:{route.account_id}" if classified.scope == "account" else f"route:{route.route_id}"
+                )
+                self.state_db.set_cooldown(
+                    scope_key,
+                    failure_class=classified.code,
+                    reason=classified.reason,
+                    reset_at=classified.reset_at,
+                )
+                self.state_db.record_route_outcome(route.route_id, outcome="rate_limit", duration_ms=resp.duration_ms)
+                failovers.append(
+                    {"stage": stage.stage_id, "skipped_route": route.route_id, "reason": classified.code}
+                )
+                next_id = ranked[idx + 1].route.route_id if idx + 1 < len(ranked) else None
+                self.state_db.append_event(
+                    task_id=task_id,
+                    stage_id=stage.stage_id,
+                    event_type="route_failover",
+                    user_message=humanize_failover(route.route_id, next_id, classified),
+                    tech_detail={"skipped_route": route.route_id, "next_route": next_id, "code": classified.code},
+                )
+                continue
+
+            # Non-failover failure (REPAIR_STAGE or FAIL_CLOSED): settle budget and stop trying other routes!
+            if reservation is not None:
+                actual = resp.actual_cost if resp.actual_cost is not None else reservation.reserved_amount
+                self.state_db.settle_budget(reservation.reservation_id, actual)
+            self.state_db.record_route_outcome(route.route_id, outcome="repair_needed", duration_ms=resp.duration_ms)
+            return False, resp, candidate, classified.code
+
+        return False, None, None, "all_routes_exhausted"
+
+    def run_task(
+        self,
+        *,
+        goal: str,
+        workspace_path: str | Path,
+        playbook_id: str = "code_strict",
+        design_context: str | None = None,
+        task_tags: Sequence[str] = (),
+        strategy_override: str | None = None,
+        check_command: Sequence[str] | None = None,
+        pinned_routes: Mapping[str, str] | None = None,
+        idempotency_key: str | None = None,
+        stop_after_stage: str | None = None,
+    ) -> dict[str, Any]:
+        playbook = load_playbook(playbook_id)
+        source_path = Path(workspace_path).resolve()
+        driver = self._select_driver(playbook, source_path)
+
+        task_id = f"tsk_{uuid.uuid4().hex[:10]}"
+        idem_key = idempotency_key or f"idem_{uuid.uuid4().hex[:12]}"
+        frozen_design_sha = sha256_json({"design_context": design_context}) if design_context else None
+
+        plan_payload = {
+            "schema_version": "1.0",
+            "task_id": task_id,
+            "goal": goal,
+            "playbook_id": playbook.playbook_id,
+            "workspace_path": str(source_path),
+            "task_tags": list(task_tags),
+            "frozen_design_sha256": frozen_design_sha,
+            "check_command": list(check_command) if check_command else None,
+            "pinned_routes": dict(pinned_routes or {}),
+            "strategy_override": strategy_override,
+            "stages": [s.stage_id for s in playbook.stages],
+        }
+        plan_sha = sha256_json(plan_payload)
+
+        task_row = self.state_db.create_task(
+            task_id=task_id,
+            idempotency_key=idem_key,
+            title=goal[:80],
+            goal=goal,
+            playbook_id=playbook.playbook_id,
+            workspace_driver=driver.driver_name,
+            source_path=str(source_path),
+            plan_sha256=plan_sha,
+            status="running",
+        )
+        task_id = str(task_row["task_id"])
+        run_dir = ensure_secure_dir(self.runs_dir / task_id)
+        atomic_write_json(run_dir / "plan.json", plan_payload)
+
+        if design_context:
+            atomic_write_json(run_dir / "frozen_design.json", {"sha256": frozen_design_sha, "content": design_context})
+
+        try:
+            sandbox = driver.prepare(task_id, source_path)
+        except WorkspaceViolationError as exc:
+            failure = classify_failure(exit_code=1, security_violation=exc.code)
+            self.state_db.update_task(task_id, status="failed")
+            self.state_db.append_event(
+                task_id=task_id,
+                event_type="task_failed_closed",
+                user_message=humanize_failure(failure),
+                tech_detail={"code": exc.code, "error": sanitize_text(str(exc))},
+            )
+            return {"task_id": task_id, "status": "failed", "error_code": exc.code}
+
+        self.state_db.update_task(
+            task_id,
+            status="running",
+            sandbox_path=str(sandbox.sandbox_path),
+            branch_name=sandbox.branch_name,
+            base_snapshot_ref=sandbox.base_snapshot_ref,
+        )
+        return self._execute_from_checkpoint(
+            task_id=task_id,
+            playbook=playbook,
+            plan_payload=plan_payload,
+            plan_sha=plan_sha,
+            driver=driver,
+            sandbox=sandbox,
+            stop_after_stage=stop_after_stage,
+        )
+
+    def resume_task(self, task_id: str, *, stop_after_stage: str | None = None) -> dict[str, Any]:
+        task_row = self.state_db.get_task(task_id)
+        if not task_row:
+            raise KeyError(f"Task not found: {task_id!r}")
+        run_dir = self.runs_dir / task_id
+        plan_payload = json.loads((run_dir / "plan.json").read_text(encoding="utf-8"))
+        playbook = load_playbook(str(plan_payload["playbook_id"]))
+        driver = self._driver_for_task(task_row)
+        sandbox = self._sandbox_from_task(task_row)
+        self.state_db.update_task(task_id, status="running")
+        return self._execute_from_checkpoint(
+            task_id=task_id,
+            playbook=playbook,
+            plan_payload=plan_payload,
+            plan_sha=str(task_row["plan_sha256"]),
+            driver=driver,
+            sandbox=sandbox,
+            stop_after_stage=stop_after_stage,
+        )
+
+    def resume_due_tasks(self) -> list[dict[str, Any]]:
+        due = self.state_db.list_due_waiting_tasks()
+        return [self.resume_task(str(row["task_id"])) for row in due]
+
+    def _execute_from_checkpoint(
+        self,
+        *,
+        task_id: str,
+        playbook: PlaybookSpec,
+        plan_payload: Mapping[str, Any],
+        plan_sha: str,
+        driver: WorkspaceDriver,
+        sandbox: SandboxInfo,
+        stop_after_stage: str | None = None,
+    ) -> dict[str, Any]:
+        run_dir = self.runs_dir / task_id
+        checkpoint = self._load_checkpoint(run_dir)
+        completed: list[str] = list(checkpoint["completed_stages"])
+        stage_outputs: dict[str, str] = dict(checkpoint["stage_outputs"])
+        impl_families: list[str] = list(checkpoint["implementer_families"])
+        routes_used: list[dict[str, Any]] = list(checkpoint["routes_used"])
+        failovers: list[dict[str, Any]] = list(checkpoint["failovers"])
+
+        check_cmd = tuple(plan_payload["check_command"]) if plan_payload.get("check_command") else None
+        pinned_routes: Mapping[str, str] = plan_payload.get("pinned_routes") or {}
+        strategy_override: str | None = plan_payload.get("strategy_override")
+        has_frozen_design = bool(plan_payload.get("frozen_design_sha256"))
+        last_artifact = None
+
+        for base_stage in playbook.stages:
+            if base_stage.stage_id in completed:
+                continue
+
+            if has_frozen_design and base_stage.stage_id in playbook.skippable_stages:
+                completed.append(base_stage.stage_id)
+                stage_outputs[base_stage.stage_id] = "FROZEN_HOST_DESIGN_USED"
+                self.state_db.append_event(
+                    task_id=task_id,
+                    stage_id=base_stage.stage_id,
+                    event_type="stage_skipped_frozen_design",
+                    user_message="已直接沿用主会话确认的冻结设计方案，跳过重复规划。",
+                    tech_detail={"frozen_design_sha256": plan_payload["frozen_design_sha256"]},
+                )
+                checkpoint.update({"completed_stages": completed, "stage_outputs": stage_outputs})
+                self._save_checkpoint(run_dir, checkpoint)
+                continue
+
+            exclude_fams = tuple(impl_families) if base_stage.role_type == "verifier" else ()
+            stage = replace(
+                base_stage,
+                exclude_families=exclude_fams,
+                pinned_route_id=pinned_routes.get(base_stage.stage_id),
+            )
+
+            max_attempts = (stage.max_repairs + 1) if stage.write_mode == "sandbox_write" else 1
+            repair_feedback = ""
+            stage_passed = False
+
+            for attempt in range(1, max_attempts + 1):
+                prompt = f"Goal: {plan_payload['goal']}\nStage: {stage.stage_id} ({stage.role_type})"
+                if repair_feedback:
+                    prompt += f"\nRepair Attempt {attempt - 1} Feedback:\n{repair_feedback}"
+
+                try:
+                    ok, resp, chosen, err_code = self._invoke_stage_with_failover(
+                        task_id=task_id,
+                        stage=stage,
+                        prompt=prompt,
+                        sandbox=sandbox,
+                        strategy_override=strategy_override,
+                        routes_used=routes_used,
+                        failovers=failovers,
+                    )
+                except StateStoreUnavailableError:
+                    raise
+
+                if not ok and err_code == "all_routes_exhausted":
+                    if self.config.routing.on_all_routes_exhausted == "wait_reset":
+                        wakeup = self._earliest_cooldown_reset()
+                        self.state_db.update_task(task_id, status="waiting_quota", next_wakeup_at=wakeup)
+                        self._save_checkpoint(
+                            run_dir,
+                            {
+                                "completed_stages": completed,
+                                "stage_outputs": stage_outputs,
+                                "implementer_families": impl_families,
+                                "routes_used": routes_used,
+                                "failovers": failovers,
+                            },
+                        )
+                        self.state_db.append_event(
+                            task_id=task_id,
+                            stage_id=stage.stage_id,
+                            event_type="waiting_quota",
+                            user_message="所有 AI 通道暂时都在冷却期，任务已安全挂起，将在额度恢复后自动继续。",
+                            tech_detail={"next_wakeup_at": wakeup},
+                        )
+                        return {"task_id": task_id, "status": "waiting_quota", "next_wakeup_at": wakeup}
+                    self.state_db.update_task(task_id, status="failed")
+                    return {"task_id": task_id, "status": "failed", "error_code": "all_routes_exhausted"}
+
+                if not ok:
+                    repair_feedback = sanitize_text((resp.stderr or resp.stdout) if resp else str(err_code))
+                    if attempt < max_attempts:
+                        self.state_db.append_event(
+                            task_id=task_id,
+                            stage_id=stage.stage_id,
+                            event_type="repair_triggered",
+                            user_message=humanize_repair(stage.stage_id, attempt, stage.max_repairs, str(err_code)),
+                            tech_detail={"attempt": attempt, "reason": str(err_code)},
+                        )
+                        continue
+                    self.state_db.update_task(task_id, status="failed")
+                    return {"task_id": task_id, "status": "failed", "error_code": str(err_code)}
+
+                # Stage invocation returned 0: verify workspace invariants & deterministic checks
+                if stage.write_mode == "sandbox_write":
+                    if chosen and chosen.route.family not in impl_families:
+                        impl_families.append(chosen.route.family)
+                    try:
+                        last_artifact = driver.capture_and_verify(sandbox, check_command=check_cmd)
+                    except WorkspaceViolationError as exc:
+                        failure = classify_failure(exit_code=1, security_violation=exc.code)
+                        self.state_db.update_task(task_id, status="failed")
+                        self.state_db.append_event(
+                            task_id=task_id,
+                            stage_id=stage.stage_id,
+                            event_type="task_failed_closed",
+                            user_message=humanize_failure(failure),
+                            tech_detail={"code": exc.code, "error": sanitize_text(str(exc))},
+                        )
+                        return {"task_id": task_id, "status": "failed", "error_code": exc.code}
+
+                    if last_artifact.verdict != "PASS":
+                        repair_feedback = sanitize_text(last_artifact.check_output or "Deterministic check failed")
+                        if attempt < max_attempts:
+                            self.state_db.append_event(
+                                task_id=task_id,
+                                stage_id=stage.stage_id,
+                                event_type="repair_triggered",
+                                user_message=humanize_repair(
+                                    stage.stage_id, attempt, stage.max_repairs, "acceptance_test_failed"
+                                ),
+                                tech_detail={"attempt": attempt, "code": "acceptance_test_failed"},
+                            )
+                            continue
+                        self.state_db.update_task(task_id, status="failed")
+                        return {"task_id": task_id, "status": "failed", "error_code": "acceptance_test_failed"}
+
+                # Verifier stage: check if reviewer explicitly returned FAIL
+                if stage.role_type == "verifier" and resp and "VERDICT:FAIL" in resp.stdout.upper():
+                    self.state_db.update_task(task_id, status="failed")
+                    return {"task_id": task_id, "status": "failed", "error_code": "reviewer_rejected"}
+
+                stage_outputs[stage.stage_id] = sanitize_text(resp.stdout[:500] if resp else "OK")
+                completed.append(stage.stage_id)
+                stage_passed = True
+                self._save_checkpoint(
+                    run_dir,
+                    {
+                        "completed_stages": completed,
+                        "stage_outputs": stage_outputs,
+                        "implementer_families": impl_families,
+                        "routes_used": routes_used,
+                        "failovers": failovers,
+                    },
+                )
+                break
+
+            if not stage_passed:
+                self.state_db.update_task(task_id, status="failed")
+                return {"task_id": task_id, "status": "failed", "error_code": "stage_failed"}
+
+            if stop_after_stage and stage.stage_id == stop_after_stage:
+                return {"task_id": task_id, "status": "running", "stopped_after": stage.stage_id}
+
+        # Finalize deliverables.json & proof.md
+        if last_artifact is None:
+            last_artifact = driver.capture_and_verify(sandbox, check_command=check_cmd)
+
+        headline = f"已完成「{plan_payload['goal'][:48]}」并通过全部自动验收门禁"
+        deliv_path, proof_path = write_deliverables_and_proof(
+            run_dir,
+            task_id=task_id,
+            status="ready_to_apply",
+            headline=headline,
+            verdict=last_artifact.verdict,
+            plan_sha256=plan_sha,
+            patch_sha256=last_artifact.patch_sha256,
+            files_changed=last_artifact.files_changed,
+            checks_run=last_artifact.checks_run,
+            routes_used=routes_used,
+            failovers=failovers,
+            worktree_branch=sandbox.branch_name,
+        )
+        self.state_db.update_task(
+            task_id,
+            status="ready_to_apply",
+            deliverables_path=str(deliv_path),
+            proof_path=str(proof_path),
+        )
+        self.state_db.append_event(
+            task_id=task_id,
+            event_type="task_ready_to_apply",
+            user_message=f"{headline}。你可以在收件箱预览成果并一键采纳。",
+            tech_detail={"patch_sha256": last_artifact.patch_sha256, "files_changed": list(last_artifact.files_changed)},
+        )
+        return {
+            "task_id": task_id,
+            "status": "ready_to_apply",
+            "deliverables_path": str(deliv_path),
+            "proof_path": str(proof_path),
+            "worktree_branch": sandbox.branch_name,
+        }
+
+    def apply_task(self, task_id: str) -> dict[str, Any]:
+        task_row = self.state_db.get_task(task_id)
+        if not task_row:
+            raise KeyError(f"Task not found: {task_id!r}")
+        driver = self._driver_for_task(task_row)
+        sandbox = self._sandbox_from_task(task_row)
+        driver.apply(sandbox)
+        self.state_db.update_task(task_id, status="completed")
+        self.state_db.append_event(
+            task_id=task_id,
+            event_type="task_applied",
+            user_message="已安全采纳本次成果到你的目标目录（随时支持一键时光机撤回）。",
+            tech_detail={"source_path": str(sandbox.source_path)},
+        )
+        return {"task_id": task_id, "status": "completed"}
+
+    def rollback_task(self, task_id: str) -> dict[str, Any]:
+        task_row = self.state_db.get_task(task_id)
+        if not task_row:
+            raise KeyError(f"Task not found: {task_id!r}")
+        driver = self._driver_for_task(task_row)
+        sandbox = self._sandbox_from_task(task_row)
+        driver.rollback(sandbox)
+        self.state_db.update_task(task_id, status="ready_to_apply")
+        self.state_db.append_event(
+            task_id=task_id,
+            event_type="task_rolled_back",
+            user_message="已通过时光机一键撤回改动，目标目录已完整恢复到任务前状态。",
+            tech_detail={"base_snapshot_ref": sandbox.base_snapshot_ref},
+        )
+        return {"task_id": task_id, "status": "rolled_back"}

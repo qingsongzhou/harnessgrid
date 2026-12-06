@@ -1,0 +1,28 @@
+id = "app_builder"
+title = "App & Prototype Builder"
+description = "Turn a plain-language product idea into a previewable app with silent time-machine snapshots and smoke-check repair."
+default_workspace_driver = "git_worktree"
+silent_git_init = true
+
+[[stages]]
+stage_id = "spec"
+role_type = "architect"
+write_mode = "read_only"
+required_capabilities = ["reasoning", "frontend_ui"]
+preferred_tier = "flagship"
+skippable_with_design_context = true
+
+[[stages]]
+stage_id = "build"
+role_type = "implementer"
+write_mode = "sandbox_write"
+required_capabilities = ["frontend_ui", "backend_code"]
+preferred_tier = "balanced"
+max_repairs = 2
+
+[[stages]]
+stage_id = "verify"
+role_type = "verifier"
+write_mode = "read_only"
+required_capabilities = ["verification"]
+preferred_tier = "balanced"

@@ -1,0 +1,28 @@
+id = "research_ops"
+title = "Research & Operations Assistant"
+description = "Gather sources, draft structured reports or campaign copy, and cross-check facts inside an isolated folder sandbox."
+default_workspace_driver = "folder_sandbox"
+silent_git_init = false
+
+[[stages]]
+stage_id = "outline"
+role_type = "architect"
+write_mode = "read_only"
+required_capabilities = ["reasoning"]
+preferred_tier = "balanced"
+skippable_with_design_context = true
+
+[[stages]]
+stage_id = "draft"
+role_type = "implementer"
+write_mode = "sandbox_write"
+required_capabilities = ["fast_edit"]
+preferred_tier = "balanced"
+max_repairs = 1
+
+[[stages]]
+stage_id = "fact_check"
+role_type = "verifier"
+write_mode = "read_only"
+required_capabilities = ["verification"]
+preferred_tier = "balanced"

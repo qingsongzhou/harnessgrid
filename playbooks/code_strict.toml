@@ -1,0 +1,28 @@
+id = "code_strict"
+title = "Strict Engineering Gate"
+description = "Design freeze -> isolated implementation <-> deterministic test repair -> cross-family verification."
+default_workspace_driver = "git_worktree"
+silent_git_init = false
+
+[[stages]]
+stage_id = "design"
+role_type = "architect"
+write_mode = "read_only"
+required_capabilities = ["reasoning", "backend_code"]
+preferred_tier = "flagship"
+skippable_with_design_context = true
+
+[[stages]]
+stage_id = "implement"
+role_type = "implementer"
+write_mode = "sandbox_write"
+required_capabilities = ["backend_code"]
+preferred_tier = "balanced"
+max_repairs = 2
+
+[[stages]]
+stage_id = "verify"
+role_type = "verifier"
+write_mode = "read_only"
+required_capabilities = ["verification"]
+preferred_tier = "balanced"
