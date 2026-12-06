@@ -32,6 +32,11 @@ TOOLS_MANIFEST: list[dict[str, Any]] = [
                 "playbook": {"type": "string", "default": "code_strict"},
                 "design_context": {"type": "string"},
                 "strategy": {"type": "string"},
+                "pinned_routes": {
+                    "type": "object",
+                    "additionalProperties": {"type": "string"},
+                    "description": "Optional stage_id -> route_id overrides when user explicitly pins a model/harness.",
+                },
                 "check_command": {"type": "array", "items": {"type": "string"}},
             },
         },
@@ -97,6 +102,7 @@ class HarnessGridMCPServer:
                 playbook_id=str(arguments.get("playbook", "code_strict")),
                 design_context=arguments.get("design_context"),
                 strategy_override=arguments.get("strategy"),
+                pinned_routes=arguments.get("pinned_routes"),
                 check_command=arguments.get("check_command"),
             )
 

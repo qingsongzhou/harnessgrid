@@ -55,6 +55,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--playbook", default="code_strict", help="Playbook ID (code_strict, app_builder, research_ops)")
     p_run.add_argument("--strategy", default=None)
     p_run.add_argument("--design-context", default=None, help="Optional frozen design text from host chat")
+    p_run.add_argument("--pin", action="append", default=[], help="Pin a stage to a route_id (format: stage=route_id)")
     p_run.add_argument("--check", nargs="+", default=None, help="Deterministic test/check command")
     p_run.add_argument("--json", action="store_true")
 
@@ -241,6 +242,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "run":
         probed = probe_local_harnesses()
         sync_discovered_routes(cfg, db, probe_report=probed)
+        pinned: dict[str, str] = {}
+        for item in args.pin:
+            if "=" not in item:
+                print(f"Error: --pin must use format stage=route_id, got {item!r}", file=sys.stderr)
+                return 2
+            stage_key, route_val = item.split("=", 1)
+            pinned[stage_key.strip()] = route_val.strip()
         res = engine.run_task(
             goal=args.goal,
             workspace_path=args.workspace,
@@ -248,6 +256,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             design_context=args.design_context,
             strategy_override=args.strategy,
             check_command=args.check,
+            pinned_routes=pinned or None,
         )
         print(json.dumps(res, ensure_ascii=False, indent=2) if args.json else f"Task {res['task_id']} -> {res['status']}")
         return 0 if res["status"] in {"ready_to_apply", "completed", "waiting_quota"} else 1
