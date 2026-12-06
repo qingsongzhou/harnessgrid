@@ -1,4 +1,4 @@
-"""Command-line interface for HarnessGrid (`harnessgrid` / `hgrid`)."""
+"""Full command-line interface for HarnessGrid (`harnessgrid` / `hgrid`)."""
 
 from __future__ import annotations
 
@@ -10,10 +10,16 @@ from typing import Sequence
 
 from . import __version__
 from .config import ConfigError, default_state_dir, load_config
+from .connect import connect_local_hosts
 from .contracts import ModelTier, StageRequirement
+from .demo import run_zero_key_demo
+from .mcp_server import HarnessGridMCPServer
 from .router.discovery import probe_local_harnesses, sync_discovered_routes
 from .router.selector import SmartSelector
 from .router.state_db import StateDB, StateStoreUnavailableError
+from .server.app import create_daemon_server
+from .workflow.engine import WorkflowEngine
+from .workflow.playbooks import list_playbooks
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -28,17 +34,60 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command")
 
     p_check = sub.add_parser("config-check", help="Validate configuration and initialize state ledger")
-    p_check.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+    p_check.add_argument("--json", action="store_true")
 
     p_doc = sub.add_parser("doctor", help="Probe local harnesses, state ledger, and active route pool")
-    p_doc.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+    p_doc.add_argument("--json", action="store_true")
 
     p_routes = sub.add_parser("routes", help="List and simulate autonomous route ranking for a stage")
     p_routes.add_argument("--role", default="implementer", choices=["architect", "implementer", "verifier"])
-    p_routes.add_argument("--cap", action="append", default=[], help="Required capability tag (repeatable)")
-    p_routes.add_argument("--exclude-family", action="append", default=[], help="Family to exclude for review")
-    p_routes.add_argument("--strategy", default=None, help="Override routing strategy")
-    p_routes.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+    p_routes.add_argument("--cap", action="append", default=[])
+    p_routes.add_argument("--exclude-family", action="append", default=[])
+    p_routes.add_argument("--strategy", default=None)
+    p_routes.add_argument("--json", action="store_true")
+
+    p_pbs = sub.add_parser("playbooks", help="List available workflow playbooks")
+    p_pbs.add_argument("--json", action="store_true")
+
+    p_run = sub.add_parser("run", help="Run a workflow playbook inside an isolated workspace")
+    p_run.add_argument("goal", help="Task goal description")
+    p_run.add_argument("--workspace", default=".", help="Target repository or folder")
+    p_run.add_argument("--playbook", default="code_strict", help="Playbook ID (code_strict, app_builder, research_ops)")
+    p_run.add_argument("--strategy", default=None)
+    p_run.add_argument("--design-context", default=None, help="Optional frozen design text from host chat")
+    p_run.add_argument("--check", nargs="+", default=None, help="Deterministic test/check command")
+    p_run.add_argument("--json", action="store_true")
+
+    p_status = sub.add_parser("status", help="Inspect task status, deliverables, and events")
+    p_status.add_argument("task_id")
+    p_status.add_argument("--json", action="store_true")
+
+    p_apply = sub.add_parser("apply", help="Promote verified sandbox changes to target workspace")
+    p_apply.add_argument("task_id")
+    p_apply.add_argument("--json", action="store_true")
+
+    p_rb = sub.add_parser("rollback", help="Time-machine revert an applied task to pre-task snapshot")
+    p_rb.add_argument("task_id")
+    p_rb.add_argument("--json", action="store_true")
+
+    p_res = sub.add_parser("resume", help="Resume a paused or waiting_quota task")
+    p_res.add_argument("task_id", nargs="?", default=None, help="Task ID (omit to resume all due waiting_quota tasks)")
+    p_res.add_argument("--json", action="store_true")
+
+    p_demo = sub.add_parser("demo", help="Run 60-second zero-API-key failover & auto-repair demonstration")
+    p_demo.add_argument("--json", action="store_true")
+
+    p_serve = sub.add_parser("serve", help="Start local authenticated HTTP + SSE daemon API")
+    p_serve.add_argument("--host", default=None)
+    p_serve.add_argument("--port", type=int, default=None)
+
+    sub.add_parser("mcp", help="Run JSON-RPC 2.0 stdio MCP Server")
+
+    p_conn = sub.add_parser("connect", help="Install or uninstall unified HarnessGrid Skill & MCP config")
+    p_conn.add_argument("--dry-run", action="store_true")
+    p_conn.add_argument("--uninstall", action="store_true")
+    p_conn.add_argument("--home", default=None, help="Override target HOME directory (useful for testing)")
+    p_conn.add_argument("--json", action="store_true")
 
     return parser
 
@@ -49,6 +98,48 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if not args.command:
         parser.print_help()
+        return 0
+
+    if args.command == "demo":
+        res = run_zero_key_demo()
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            print(f"=== HarnessGrid Zero-Key Demo ({res['task_id']}) ===")
+            for ev in res["events"]:
+                print(f"  [{ev['seq']}] ({ev['type']}) {ev['message']}")
+            ver = res["deliverables"]["verification"]
+            print(f"\nVerdict: {ver['verdict']} | Failovers: {len(ver['failovers'])} | Patch SHA-256: {ver['patch_sha256'][:16]}...")
+        return 0 if res["ok"] else 1
+
+    if args.command == "connect":
+        home_override = Path(args.home) if args.home else None
+        res = connect_local_hosts(home_dir=home_override, dry_run=args.dry_run, uninstall=args.uninstall)
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            for act in res["actions"]:
+                print(f"- [{act['action']}] {act['target']} -> {act['path']}")
+            if not args.uninstall:
+                print("\nMCP snippet (for Cursor / Orca / T3 Code / Claude):")
+                print(json.dumps(res["mcp_snippet"], indent=2))
+        return 0
+
+    if args.command == "playbooks":
+        pbs = [
+            {
+                "id": p.playbook_id,
+                "title": p.title,
+                "description": p.description,
+                "default_workspace_driver": p.default_workspace_driver,
+            }
+            for p in list_playbooks()
+        ]
+        if args.json:
+            print(json.dumps({"ok": True, "playbooks": pbs}, ensure_ascii=False, indent=2))
+        else:
+            for p in pbs:
+                print(f"- {p['id']}: {p['title']} ({p['default_workspace_driver']})")
         return 0
 
     try:
@@ -71,10 +162,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "accounts": sorted(cfg.accounts.keys()),
             "state_db": str(db.db_path),
         }
-        if args.json:
-            print(json.dumps(payload, indent=2))
-        else:
-            print(f"HarnessGrid v{__version__} OK | mode={cfg.routing.mode} | db={db.db_path}")
+        print(json.dumps(payload, indent=2) if args.json else f"HarnessGrid v{__version__} OK | mode={cfg.routing.mode} | db={db.db_path}")
         return 0
 
     if args.command == "doctor":
@@ -128,6 +216,64 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             for idx, item in enumerate(out, 1):
                 print(f"{idx}. {item['route_id']} (score={item['score']}, family={item['family']}, tier={item['tier']})")
+        return 0
+
+    engine = WorkflowEngine(cfg, db)
+
+    if args.command == "mcp":
+        server = HarnessGridMCPServer(cfg, db, engine=engine)
+        server.serve_stdio()
+        return 0
+
+    if args.command == "serve":
+        srv, token = create_daemon_server(cfg, db, engine=engine, host=args.host, port=args.port)
+        host, port = srv.server_address
+        print(f"HarnessGrid Daemon listening on http://{host}:{port} (token file: {db.state_dir / 'daemon.token'})", flush=True)
+        _ = token  # never print secret token to stdout
+        try:
+            srv.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            srv.server_close()
+        return 0
+
+    if args.command == "run":
+        probed = probe_local_harnesses()
+        sync_discovered_routes(cfg, db, probe_report=probed)
+        res = engine.run_task(
+            goal=args.goal,
+            workspace_path=args.workspace,
+            playbook_id=args.playbook,
+            design_context=args.design_context,
+            strategy_override=args.strategy,
+            check_command=args.check,
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2) if args.json else f"Task {res['task_id']} -> {res['status']}")
+        return 0 if res["status"] in {"ready_to_apply", "completed", "waiting_quota"} else 1
+
+    if args.command == "status":
+        task = db.get_task(args.task_id)
+        if not task:
+            print(json.dumps({"ok": False, "error": "task_not_found"}) if args.json else f"Task not found: {args.task_id}", file=sys.stderr)
+            return 1
+        payload = {"ok": True, "task": task, "events": db.list_events(args.task_id)}
+        print(json.dumps(payload, ensure_ascii=False, indent=2) if args.json else f"{task['task_id']} | status={task['status']} | events={len(payload['events'])}")
+        return 0
+
+    if args.command == "apply":
+        res = engine.apply_task(args.task_id)
+        print(json.dumps(res, ensure_ascii=False, indent=2) if args.json else f"Applied {res['task_id']} -> {res['status']}")
+        return 0
+
+    if args.command == "rollback":
+        res = engine.rollback_task(args.task_id)
+        print(json.dumps(res, ensure_ascii=False, indent=2) if args.json else f"Rolled back {res['task_id']}")
+        return 0
+
+    if args.command == "resume":
+        res = engine.resume_task(args.task_id) if args.task_id else engine.resume_due_tasks()
+        print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
 
     return 1
