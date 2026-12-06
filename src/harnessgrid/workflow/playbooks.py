@@ -49,6 +49,9 @@ def load_playbook(playbook_id: str, *, playbooks_dir: Path | None = None) -> Pla
                 required_capabilities=tuple(str(c) for c in item.get("required_capabilities", ())),
                 preferred_tier=ModelTier(str(item.get("preferred_tier", "balanced"))),
                 max_repairs=int(item.get("max_repairs", 2)),
+                parallel_group=str(item["parallel_group"]) if item.get("parallel_group") else None,
+                collect_from_group=str(item["collect_from_group"]) if item.get("collect_from_group") else None,
+                diversify_within_group=bool(item.get("diversify_within_group", False)),
             )
         )
     return PlaybookSpec(

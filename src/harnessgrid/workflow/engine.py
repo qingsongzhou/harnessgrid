@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -24,7 +25,7 @@ from ..harnesses import default_adapter_registry
 from ..router.classifier import classify_failure
 from ..router.selector import RankedRoute, SmartSelector
 from ..router.state_db import StateDB, StateStoreUnavailableError
-from ..security import atomic_write_json, ensure_secure_dir, sanitize_text, sha256_json
+from ..security import atomic_write_json, atomic_write_text, ensure_secure_dir, sanitize_text, sha256_bytes, sha256_json
 from ..server.humanizer import (
     humanize_failover,
     humanize_failure,
@@ -91,6 +92,7 @@ class WorkflowEngine:
         return {
             "completed_stages": [],
             "stage_outputs": {},
+            "group_outputs": {},
             "implementer_families": [],
             "routes_used": [],
             "failovers": [],
@@ -364,6 +366,7 @@ class WorkflowEngine:
         checkpoint = self._load_checkpoint(run_dir)
         completed: list[str] = list(checkpoint["completed_stages"])
         stage_outputs: dict[str, str] = dict(checkpoint["stage_outputs"])
+        group_outputs: dict[str, dict[str, dict[str, Any]]] = dict(checkpoint.get("group_outputs") or {})
         impl_families: list[str] = list(checkpoint["implementer_families"])
         routes_used: list[dict[str, Any]] = list(checkpoint["routes_used"])
         failovers: list[dict[str, Any]] = list(checkpoint["failovers"])
@@ -374,7 +377,121 @@ class WorkflowEngine:
         has_frozen_design = bool(plan_payload.get("frozen_design_sha256"))
         last_artifact = None
 
-        for base_stage in playbook.stages:
+        # Group consecutive stages sharing the same parallel_group into fan-out batches
+        batches: list[tuple[str | None, list[StageRequirement]]] = []
+        for st in playbook.stages:
+            if st.parallel_group and batches and batches[-1][0] == st.parallel_group:
+                batches[-1][1].append(st)
+            else:
+                batches.append((st.parallel_group, [st]))
+
+        for group_name, batch in batches:
+            if group_name is not None:
+                # Safety invariant: parallel fan-out is strictly read-only (single-writer guarantee)
+                if any(s.write_mode != "read_only" for s in batch):
+                    failure = classify_failure(exit_code=1, security_violation="parallel_write_forbidden")
+                    self.state_db.update_task(task_id, status="failed")
+                    self.state_db.append_event(
+                        task_id=task_id,
+                        event_type="task_failed_closed",
+                        user_message=humanize_failure(failure),
+                        tech_detail={"code": "parallel_write_forbidden", "parallel_group": group_name},
+                    )
+                    return {"task_id": task_id, "status": "failed", "error_code": "parallel_write_forbidden"}
+
+                pending_batch = [s for s in batch if s.stage_id not in completed]
+                if not pending_batch:
+                    continue
+
+                # Pre-assign distinct families across unpinned analysts so A/B/C stay genuinely diverse
+                assigned_families: list[str] = []
+                prepared_stages: list[StageRequirement] = []
+                for s in pending_batch:
+                    pin = pinned_routes.get(s.stage_id)
+                    ex_fams = tuple(assigned_families) if (s.diversify_within_group and not pin) else ()
+                    st_cfg = replace(s, exclude_families=ex_fams, pinned_route_id=pin)
+                    preview = self.selector.rank_routes(st_cfg, strategy_override=strategy_override)
+                    if preview:
+                        fam = preview[0].route.family
+                        if fam not in assigned_families:
+                            assigned_families.append(fam)
+                    prepared_stages.append(st_cfg)
+
+                self.state_db.append_event(
+                    task_id=task_id,
+                    event_type="council_fanout_started",
+                    user_message=f"正在并行启动 {len(prepared_stages)} 位独立专家（{', '.join(s.stage_id for s in prepared_stages)}）各自盲审分析，彼此互不干扰…",
+                    tech_detail={"parallel_group": group_name, "stages": [s.stage_id for s in prepared_stages]},
+                )
+
+                def _run_analyst(st_req: StageRequirement) -> tuple[StageRequirement, bool, Any, RankedRoute | None, str | None, list[dict[str, Any]], list[dict[str, Any]]]:
+                    local_routes: list[dict[str, Any]] = []
+                    local_failovers: list[dict[str, Any]] = []
+                    prompt_text = (
+                        f"Goal: {plan_payload['goal']}\n"
+                        f"Independent Analyst Stage: {st_req.stage_id} ({st_req.role_type})\n"
+                        "Provide your independent analysis, key trade-offs, risks, and recommended solution."
+                    )
+                    ok_r, resp_r, chosen_r, err_r = self._invoke_stage_with_failover(
+                        task_id=task_id,
+                        stage=st_req,
+                        prompt=prompt_text,
+                        sandbox=sandbox,
+                        strategy_override=strategy_override,
+                        routes_used=local_routes,
+                        failovers=local_failovers,
+                    )
+                    return st_req, ok_r, resp_r, chosen_r, err_r, local_routes, local_failovers
+
+                with ThreadPoolExecutor(max_workers=len(prepared_stages)) as pool:
+                    batch_results = list(pool.map(_run_analyst, prepared_stages))
+
+                council_dir = ensure_secure_dir(run_dir / "council")
+                grp_bucket = group_outputs.setdefault(group_name, {})
+                any_exhausted = False
+                for st_req, ok_r, resp_r, chosen_r, err_r, l_routes, l_failovers in batch_results:
+                    routes_used.extend(l_routes)
+                    failovers.extend(l_failovers)
+                    if not ok_r:
+                        if err_r == "all_routes_exhausted":
+                            any_exhausted = True
+                            continue
+                        self.state_db.update_task(task_id, status="failed")
+                        return {"task_id": task_id, "status": "failed", "error_code": str(err_r)}
+                    text_out = sanitize_text((resp_r.stdout or "").strip() if resp_r else "")
+                    report_sha = sha256_bytes(text_out.encode("utf-8"))
+                    atomic_write_text(council_dir / f"{st_req.stage_id}.md", text_out + "\n")
+                    grp_bucket[st_req.stage_id] = {
+                        "route": chosen_r.route.route_id if chosen_r else "unknown",
+                        "family": chosen_r.route.family if chosen_r else "unknown",
+                        "model": chosen_r.route.model if chosen_r else "unknown",
+                        "sha256": report_sha,
+                        "content": text_out[:4000],
+                    }
+                    stage_outputs[st_req.stage_id] = text_out[:500]
+                    completed.append(st_req.stage_id)
+
+                self._save_checkpoint(
+                    run_dir,
+                    {
+                        "completed_stages": completed,
+                        "stage_outputs": stage_outputs,
+                        "group_outputs": group_outputs,
+                        "implementer_families": impl_families,
+                        "routes_used": routes_used,
+                        "failovers": failovers,
+                    },
+                )
+                if any_exhausted:
+                    if self.config.routing.on_all_routes_exhausted == "wait_reset":
+                        wakeup = self._earliest_cooldown_reset()
+                        self.state_db.update_task(task_id, status="waiting_quota", next_wakeup_at=wakeup)
+                        return {"task_id": task_id, "status": "waiting_quota", "next_wakeup_at": wakeup}
+                    self.state_db.update_task(task_id, status="failed")
+                    return {"task_id": task_id, "status": "failed", "error_code": "all_routes_exhausted"}
+                continue
+
+            base_stage = batch[0]
             if base_stage.stage_id in completed:
                 continue
 
@@ -405,6 +522,22 @@ class WorkflowEngine:
 
             for attempt in range(1, max_attempts + 1):
                 prompt = f"Goal: {plan_payload['goal']}\nStage: {stage.stage_id} ({stage.role_type})"
+                if stage.collect_from_group and stage.collect_from_group in group_outputs:
+                    collected = group_outputs[stage.collect_from_group]
+                    sections = [
+                        "\n\n=== INDEPENDENT ANALYST REPORTS (FAN-IN SYNTHESIS INPUT) ==="
+                    ]
+                    for a_id, info in collected.items():
+                        sections.append(
+                            f"\n--- {a_id} | family={info['family']} | model={info['model']} | sha256={info['sha256'][:12]} ---\n"
+                            f"{info['content']}"
+                        )
+                    sections.append(
+                        "\n=== SYNTHESIS INSTRUCTIONS ===\n"
+                        "Compare consensus and divergences across all analysts above, resolve conflicts with clear trade-offs, "
+                        "and produce the final unified decision plan (write decision.md in workspace if applicable)."
+                    )
+                    prompt += "\n".join(sections)
                 if repair_feedback:
                     prompt += f"\nRepair Attempt {attempt - 1} Feedback:\n{repair_feedback}"
 
@@ -430,6 +563,7 @@ class WorkflowEngine:
                             {
                                 "completed_stages": completed,
                                 "stage_outputs": stage_outputs,
+                                "group_outputs": group_outputs,
                                 "implementer_families": impl_families,
                                 "routes_used": routes_used,
                                 "failovers": failovers,
@@ -459,6 +593,15 @@ class WorkflowEngine:
                         continue
                     self.state_db.update_task(task_id, status="failed")
                     return {"task_id": task_id, "status": "failed", "error_code": str(err_code)}
+
+                # For fan-in synthesis stages, also persist decision.md if the synthesizer only wrote to stdout
+                if stage.collect_from_group and resp and (resp.stdout or "").strip():
+                    council_dir = ensure_secure_dir(run_dir / "council")
+                    decision_text = sanitize_text(resp.stdout.strip()) + "\n"
+                    atomic_write_text(council_dir / "decision.md", decision_text)
+                    sandbox_decision = sandbox.sandbox_path / "decision.md"
+                    if not sandbox_decision.exists():
+                        atomic_write_text(sandbox_decision, decision_text)
 
                 # Stage invocation returned 0: verify workspace invariants & deterministic checks
                 if stage.write_mode == "sandbox_write":
@@ -507,6 +650,7 @@ class WorkflowEngine:
                     {
                         "completed_stages": completed,
                         "stage_outputs": stage_outputs,
+                        "group_outputs": group_outputs,
                         "implementer_families": impl_families,
                         "routes_used": routes_used,
                         "failovers": failovers,

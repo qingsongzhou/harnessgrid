@@ -22,20 +22,24 @@ TOOLS_MANIFEST: list[dict[str, Any]] = [
     },
     {
         "name": "hgrid_run",
-        "description": "Run a quota-aware, contract-gated multi-harness workflow inside an isolated sandbox.",
+        "description": "Run a quota-aware, contract-gated multi-harness workflow (code_strict, app_builder, research_ops, or parallel A/B/C->D council_decision).",
         "inputSchema": {
             "type": "object",
             "required": ["goal", "workspace_path"],
             "properties": {
                 "goal": {"type": "string"},
                 "workspace_path": {"type": "string"},
-                "playbook": {"type": "string", "default": "code_strict"},
+                "playbook": {
+                    "type": "string",
+                    "default": "code_strict",
+                    "enum": ["code_strict", "app_builder", "research_ops", "council_decision"],
+                },
                 "design_context": {"type": "string"},
                 "strategy": {"type": "string"},
                 "pinned_routes": {
                     "type": "object",
                     "additionalProperties": {"type": "string"},
-                    "description": "Optional stage_id -> route_id overrides when user explicitly pins a model/harness.",
+                    "description": "Optional stage_id -> route_id overrides (e.g. analyst_a/analyst_b/analyst_c/decision or design/implement/verify).",
                 },
                 "check_command": {"type": "array", "items": {"type": "string"}},
             },
@@ -112,11 +116,17 @@ class HarnessGridMCPServer:
             if not task:
                 return {"error": f"task not found: {task_id}"}
             deliverables = None
+            council_decision_md = None
             if task.get("deliverables_path") and Path(task["deliverables_path"]).is_file():
-                deliverables = json.loads(Path(task["deliverables_path"]).read_text(encoding="utf-8"))
+                deliv_path = Path(task["deliverables_path"])
+                deliverables = json.loads(deliv_path.read_text(encoding="utf-8"))
+                decision_file = deliv_path.parent / "council" / "decision.md"
+                if decision_file.is_file():
+                    council_decision_md = decision_file.read_text(encoding="utf-8")
             return {
                 "task": task,
                 "deliverables": deliverables,
+                "council_decision_markdown": council_decision_md,
                 "events": self.state_db.list_events(task_id),
             }
 

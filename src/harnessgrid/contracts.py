@@ -65,6 +65,9 @@ class StageRequirement:
     pinned_route_id: str | None = None
     max_repairs: int = 2
     check_command: tuple[str, ...] | None = None
+    parallel_group: str | None = None
+    collect_from_group: str | None = None
+    diversify_within_group: bool = False
 
 
 @dataclass(frozen=True)

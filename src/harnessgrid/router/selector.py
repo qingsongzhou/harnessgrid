@@ -114,10 +114,12 @@ class SmartSelector:
             return []
 
         strategy = strategy_override or self.config.routing.strategy
-        enforce_div = (
-            self.config.routing.enforce_cross_family_review
-            and stage.role_type in {"verifier", "reviewer"}
-            and bool(stage.exclude_families)
+        enforce_div = bool(stage.exclude_families) and (
+            stage.diversify_within_group
+            or (
+                self.config.routing.enforce_cross_family_review
+                and stage.role_type in {"verifier", "reviewer"}
+            )
         )
         excluded_set = set(stage.exclude_families)
         has_diverse_candidate = any(r.family not in excluded_set for r in eligible)

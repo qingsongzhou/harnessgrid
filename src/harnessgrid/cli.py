@@ -52,7 +52,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_run = sub.add_parser("run", help="Run a workflow playbook inside an isolated workspace")
     p_run.add_argument("goal", help="Task goal description")
     p_run.add_argument("--workspace", default=".", help="Target repository or folder")
-    p_run.add_argument("--playbook", default="code_strict", help="Playbook ID (code_strict, app_builder, research_ops)")
+    p_run.add_argument(
+        "--playbook",
+        default="code_strict",
+        help="Playbook ID (code_strict, app_builder, research_ops, council_decision)",
+    )
     p_run.add_argument("--strategy", default=None)
     p_run.add_argument("--design-context", default=None, help="Optional frozen design text from host chat")
     p_run.add_argument("--pin", action="append", default=[], help="Pin a stage to a route_id (format: stage=route_id)")

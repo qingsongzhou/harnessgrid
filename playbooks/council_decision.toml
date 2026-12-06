@@ -1,0 +1,41 @@
+id = "council_decision"
+title = "Multi-Model Council & Synthesis (A/B/C -> D)"
+description = "Three independent analysts (A, B, C) analyze in parallel across diverse model families without seeing each other, then synthesizer D compares divergences and outputs the final decision."
+default_workspace_driver = "folder_sandbox"
+silent_git_init = false
+
+[[stages]]
+stage_id = "analyst_a"
+role_type = "architect"
+write_mode = "read_only"
+required_capabilities = ["reasoning"]
+preferred_tier = "flagship"
+parallel_group = "analysts"
+diversify_within_group = true
+
+[[stages]]
+stage_id = "analyst_b"
+role_type = "architect"
+write_mode = "read_only"
+required_capabilities = ["reasoning"]
+preferred_tier = "balanced"
+parallel_group = "analysts"
+diversify_within_group = true
+
+[[stages]]
+stage_id = "analyst_c"
+role_type = "architect"
+write_mode = "read_only"
+required_capabilities = ["reasoning"]
+preferred_tier = "balanced"
+parallel_group = "analysts"
+diversify_within_group = true
+
+[[stages]]
+stage_id = "decision"
+role_type = "implementer"
+write_mode = "sandbox_write"
+required_capabilities = ["reasoning", "architecture"]
+preferred_tier = "flagship"
+collect_from_group = "analysts"
+max_repairs = 1
