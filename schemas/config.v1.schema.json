@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://harnessgrid.dev/schemas/config.v1.schema.json",
+  "title": "HarnessGrid Configuration v1",
+  "type": "object",
+  "required": ["version"],
+  "properties": {
+    "version": { "type": "integer", "const": 1 },
+    "server": {
+      "type": "object",
+      "properties": {
+        "host": { "type": "string", "default": "127.0.0.1" },
+        "port": { "type": "integer", "minimum": 1024, "maximum": 65535, "default": 47120 }
+      },
+      "additionalProperties": false
+    },
+    "routing": {
+      "type": "object",
+      "properties": {
+        "mode": { "type": "string", "enum": ["auto", "preference", "pinned"], "default": "auto" },
+        "strategy": {
+          "type": "string",
+          "enum": ["balanced", "quota_saver", "quality_first", "speed_first"],
+          "default": "quota_saver"
+        },
+        "enforce_cross_family_review": { "type": "boolean", "default": true },
+        "auto_discover_harnesses": { "type": "boolean", "default": true },
+        "preferred_families": { "type": "array", "items": { "type": "string" } },
+        "on_all_routes_exhausted": { "type": "string", "enum": ["fail", "wait_reset"], "default": "wait_reset" }
+      },
+      "additionalProperties": false
+    },
+    "workspace": {
+      "type": "object",
+      "properties": {
+        "default_driver": { "type": "string", "enum": ["auto", "git_worktree", "folder_sandbox"], "default": "auto" },
+        "worktree_branch_prefix": { "type": "string", "default": "hgrid/" },
+        "keep_worktree_on_pass": { "type": "boolean", "default": true }
+      },
+      "additionalProperties": false
+    },
+    "accounts": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["kind", "family", "harness"],
+        "properties": {
+          "kind": { "type": "string", "enum": ["subscription_oauth", "subscription_plan", "metered_api"] },
+          "family": { "type": "string" },
+          "harness": { "type": "string" },
+          "enabled": { "type": "boolean", "default": true },
+          "secret_uri": { "type": "string" },
+          "currency": { "type": "string", "default": "USD" },
+          "daily_budget": { "type": "number", "minimum": 0 },
+          "attempt_reserve": { "type": "number", "minimum": 0 },
+          "models": { "type": "array", "items": { "type": "string" } },
+          "extra_env": { "type": "object", "additionalProperties": { "type": "string" } }
+        }
+      }
+    }
+  },
+  "additionalProperties": false
+}

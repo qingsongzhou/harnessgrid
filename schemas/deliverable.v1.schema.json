@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://harnessgrid.dev/schemas/deliverable.v1.schema.json",
+  "title": "HarnessGrid Deliverable Manifest v1",
+  "type": "object",
+  "required": ["schema_version", "task_id", "status", "headline", "verification", "actions"],
+  "properties": {
+    "schema_version": { "type": "string", "const": "1.0" },
+    "task_id": { "type": "string" },
+    "status": {
+      "type": "string",
+      "enum": ["ready_to_apply", "completed", "failed", "waiting_quota", "cancelled"]
+    },
+    "headline": { "type": "string" },
+    "preview": {
+      "type": "object",
+      "properties": {
+        "kind": { "type": "string" },
+        "url": { "type": ["string", "null"] },
+        "command_hint": { "type": ["string", "null"] },
+        "files_changed": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "verification": {
+      "type": "object",
+      "required": ["verdict", "plan_sha256", "patch_sha256", "routes_used", "failovers"],
+      "properties": {
+        "verdict": { "type": "string", "enum": ["PASS", "FAIL", "BLOCKED"] },
+        "checks_run": { "type": "array", "items": { "type": "string" } },
+        "plan_sha256": { "type": "string" },
+        "patch_sha256": { "type": "string" },
+        "routes_used": { "type": "array", "items": { "type": "object" } },
+        "failovers": { "type": "array", "items": { "type": "object" } }
+      }
+    },
+    "actions": {
+      "type": "object",
+      "required": ["can_apply", "can_rollback"],
+      "properties": {
+        "can_apply": { "type": "boolean" },
+        "can_rollback": { "type": "boolean" },
+        "worktree_branch": { "type": ["string", "null"] }
+      }
+    }
+  }
+}

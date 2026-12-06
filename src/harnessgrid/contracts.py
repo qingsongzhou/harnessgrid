@@ -1,0 +1,186 @@
+"""Foundational data contracts and abstract interfaces shared across M1-M4 modules.
+
+Implementing models (M2-M4) MUST adhere to these types and ABCs rather than
+inventing ad-hoc dicts at module boundaries.
+"""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from dataclasses import dataclass, field
+from enum import Enum
+from pathlib import Path
+from typing import Any, Mapping
+
+
+class FailureBucket(str, Enum):
+    """Strict 3-bucket disposition for harness and workspace errors."""
+
+    FAILOVER_ROUTE = "failover_route"  # 429, quota, expired sub, network/5xx -> switch route
+    REPAIR_STAGE = "repair_stage"      # unit test fail, missing deliverable -> repair loop
+    FAIL_CLOSED = "fail_closed"        # unauthorized commit, path traversal, leak, corrupt DB -> halt
+
+
+class CostMode(str, Enum):
+    SUBSCRIPTION_QUOTA = "subscription_quota"
+    METERED_API = "metered_api"
+
+
+class ModelTier(str, Enum):
+    FLAGSHIP = "flagship"
+    BALANCED = "balanced"
+    ECONOMY_FAST = "economy_fast"
+
+
+@dataclass(frozen=True)
+class RouteSpec:
+    """A concrete executable lane: {node}:{harness}:{account_id}:{model}."""
+
+    node: str
+    harness: str
+    account_id: str
+    family: str
+    model: str
+    tier: ModelTier = ModelTier.BALANCED
+    capabilities: tuple[str, ...] = ("backend_code",)
+    cost_mode: CostMode = CostMode.SUBSCRIPTION_QUOTA
+    source: str = "configured"
+    usable: bool = True
+
+    @property
+    def route_id(self) -> str:
+        return f"{self.node}:{self.harness}:{self.account_id}:{self.model}"
+
+
+@dataclass(frozen=True)
+class StageRequirement:
+    """Capability-driven stage specification (never hardcodes a model list)."""
+
+    stage_id: str
+    role_type: str  # architect | implementer | verifier | deterministic_gate
+    write_mode: str = "read_only"  # read_only | sandbox_write
+    required_capabilities: tuple[str, ...] = ()
+    preferred_tier: ModelTier = ModelTier.BALANCED
+    exclude_families: tuple[str, ...] = ()
+    pinned_route_id: str | None = None
+    max_repairs: int = 2
+    check_command: tuple[str, ...] | None = None
+
+
+@dataclass(frozen=True)
+class ClassifiedFailure:
+    """Normalized classification produced by router.classifier."""
+
+    bucket: FailureBucket
+    code: str
+    reason: str
+    scope: str = "route"  # "route" | "account"
+    reset_at: str | None = None  # ISO-8601 timestamp if upstream reports quota reset
+
+
+@dataclass(frozen=True)
+class BudgetReservation:
+    """Atomic spend reservation record in SQLite WAL state store."""
+
+    reservation_id: str
+    account_id: str
+    task_id: str
+    stage_id: str
+    day_bucket: str
+    currency: str
+    reserved_amount: float
+    settled_amount: float | None = None
+    status: str = "reserved"  # reserved | settled | released
+
+
+@dataclass(frozen=True)
+class HarnessRequest:
+    """Input envelope passed to a HarnessAdapter."""
+
+    task_id: str
+    stage_id: str
+    route: RouteSpec
+    prompt: str
+    cwd: Path
+    write_mode: str = "read_only"
+    timeout_seconds: int = 600
+    extra_env: Mapping[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class HarnessResponse:
+    """Normalized execution receipt returned by a HarnessAdapter."""
+
+    exit_code: int
+    stdout: str
+    stderr: str
+    requested_model: str
+    observed_model: str | None = None
+    evidence_level: str = "cli_accepted"  # cli_accepted | observed_metadata | rollout_verified
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    actual_cost: float | None = None
+    duration_ms: int = 0
+
+
+class HarnessAdapter(ABC):
+    """Pluggable adapter interface for Codex, Claude Code, Antigravity, DSH, ACP, etc."""
+
+    harness_name: str
+
+    @abstractmethod
+    def probe_local(self) -> dict[str, Any]:
+        """Fast zero-token check returning installed/authenticated status and known models."""
+
+    @abstractmethod
+    def invoke(self, request: HarnessRequest) -> HarnessResponse:
+        """Execute a single bounded stage attempt inside request.cwd."""
+
+
+@dataclass(frozen=True)
+class SandboxInfo:
+    """Prepared isolated workspace handle."""
+
+    driver_name: str
+    source_path: Path
+    sandbox_path: Path
+    base_snapshot_ref: str
+    branch_name: str | None = None
+
+
+@dataclass(frozen=True)
+class VerificationArtifact:
+    """Captured diff, changed file list, and check results from a sandbox."""
+
+    verdict: str  # PASS | FAIL | BLOCKED
+    files_changed: tuple[str, ...]
+    patch_bytes: bytes
+    patch_sha256: str
+    checks_run: tuple[str, ...] = ()
+    check_output: str = ""
+
+
+class WorkspaceDriver(ABC):
+    """Dual-mode workspace isolation contract (GitWorktreeDriver & FolderSandboxDriver)."""
+
+    driver_name: str
+
+    @abstractmethod
+    def prepare(self, task_id: str, source_path: Path) -> SandboxInfo:
+        """Create an isolated sandbox without mutating source_path."""
+
+    @abstractmethod
+    def capture_and_verify(
+        self,
+        sandbox: SandboxInfo,
+        check_command: tuple[str, ...] | None = None,
+    ) -> VerificationArtifact:
+        """Verify source invariants, compute patch SHA-256, and run deterministic checks."""
+
+    @abstractmethod
+    def apply(self, sandbox: SandboxInfo) -> None:
+        """Safely promote verified sandbox changes to source_path."""
+
+    @abstractmethod
+    def rollback(self, sandbox: SandboxInfo) -> None:
+        """Time-machine revert: restore source_path to base_snapshot_ref."""

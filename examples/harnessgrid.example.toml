@@ -1,0 +1,38 @@
+# HarnessGrid Example Configuration (Zero hardcoded model lists)
+version = 1
+
+[server]
+host = "127.0.0.1"
+port = 47120
+
+[routing]
+mode = "auto"                           # auto | preference | pinned
+strategy = "quota_saver"                # balanced | quota_saver | quality_first | speed_first
+enforce_cross_family_review = true
+auto_discover_harnesses = true
+preferred_families = ["gemini", "openai", "deepseek"]
+on_all_routes_exhausted = "wait_reset"
+
+[workspace]
+default_driver = "auto"
+worktree_branch_prefix = "hgrid/"
+keep_worktree_on_pass = true
+
+[accounts.gemini_sub]
+kind = "subscription_oauth"
+family = "gemini"
+harness = "antigravity"
+
+[accounts.openai_plus]
+kind = "subscription_oauth"
+family = "openai"
+harness = "codex"
+
+[accounts.deepseek_api]
+kind = "metered_api"
+family = "deepseek"
+harness = "codex"
+secret_uri = "env://DEEPSEEK_API_KEY"
+currency = "USD"
+daily_budget = 3.00
+attempt_reserve = 0.08
