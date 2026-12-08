@@ -1,47 +1,175 @@
 # HarnessGrid (`hgrid`)
 
-**The quota-aware orchestration grid & autonomous workflow engine across AI coding harnesses.**
+**An autonomous multi-AI orchestration grid, quota router, and time-machine workflow engine.**
 
-> *Orca / T3 Code / Cursor / Antigravity are your interactive cockpits; **HarnessGrid** is the smart quota grid and contract-gated autopilot underneath — turning multiple AI subscriptions and APIs into a resilient, self-healing creation studio.*
+[中文文档 (README.zh-CN.md)](README.zh-CN.md) · [Security Model (SECURITY.md)](SECURITY.md)
 
 ---
 
-## Why HarnessGrid?
+## What Is HarnessGrid? (In Plain Language)
 
-- **Zero Hardcoded Model Lists (Autonomous Capability Routing)**: Auto-discovers installed local harnesses (`codex`, `antigravity`/`agy`, `claude-code`, `dsh`, `grok`, `opencode`), profiles models by capability tags (`reasoning`, `frontend_ui`, `backend_code`, `verification`), and enforces **cross-family verification** so no model rubber-stamps its own code.
-- **Seamless Quota Failover vs. Fail-Closed Quality Gates**: Rate limits (`429` / exhausted 5h windows / expired plans) automatically fail over across subscriptions or park in `waiting_quota` until reset; failing unit tests **never** hide behind model-switching — they trigger bounded auto-repair loops.
-- **Fail-Closed Atomic Budget Ledger**: SQLite WAL (`BEGIN IMMEDIATE`) budget reservations shared by billing domain; corrupted or unwritable state stores fail closed rather than resetting spend to zero.
-- **Dual-Mode Time-Machine Workspaces**: `GitWorktreeDriver` (named `hgrid/<task_id>` branches visible in Orca/Cursor, plus silent Git snapshots for non-technical app builders) and `FolderSandboxDriver` (isolated directory copies for research & ops tasks) — both with one-click `apply` and exact SHA-256 `rollback`.
-- **Host-Agnostic Skill + MCP + Local Daemon API**: Run `hgrid connect` once to invoke HarnessGrid natively inside Antigravity, Cursor, Orca, Codex, Claude Code, or DeepSeek Harness — backed by an authenticated local HTTP + SSE daemon ready for future Studio GUIs.
+If you use AI to write code, design products, or analyze complex decisions, you have probably run into four everyday frustrations:
+
+1. **Hitting a usage wall mid-task** — Your favorite AI subscription runs out of quota halfway through a job, forcing you to copy-paste context into another tool and start over.
+2. **Single-model blind spots** — Asking one AI to both write the solution *and* judge whether it is good is like letting a student grade their own exam.
+3. **Fear of breaking your real files** — Letting an AI edit your project directly can leave half-finished changes scattered across your folder.
+4. **Black-box execution** — You want to know *which* AI is doing *which* part of the job, especially when multiple models are analyzing in parallel.
+
+**HarnessGrid turns the AI CLIs and APIs already on your machine into one coordinated, self-healing studio.**
+
+Think of it as three simple ideas working together:
+
+- **A Smart Power Grid for AI Quotas**: Instead of locking a task to one model, HarnessGrid pools your local AI subscriptions and metered APIs. When one hits a rate limit (`429`) or quota window, it automatically switches to a healthy backup — or safely pauses until your quota resets and resumes right where it left off.
+- **A Multi-Expert Council with Transparent Roster**: For important architecture or product decisions, HarnessGrid dispatches **3 independent AI families in parallel** (blind to each other's answers) and then hands all three reports to a **synthesizer** to weigh trade-offs and produce one unified decision. Before running, it broadcasts the exact **Collaboration Roster** so you always know who is analyzing in parallel and who is making the final synthesis.
+- **A Time-Machine Sandbox**: Every code or document modification happens inside an isolated sandbox with cryptographic verification. You preview the verified result first, apply it in one command, and can roll back to the exact byte-for-byte pre-task state at any time.
+
+---
+
+## How It Works
+
+```text
+Your Goal / Prompt
+       │
+       ▼
+┌─────────────────────────────────────────────────────────────────────────┐
+│ 1. Autonomous Router (SmartSelector)                                    │
+│    • Auto-discovers installed local AI harnesses & models               │
+│    • Scores routes by capability, strategy, cost, cooldown & history    │
+│    • Broadcasts upfront Collaboration Roster (parallel vs synthesis)    │
+└─────────────────────────────────────────────────────────────────────────┘
+       │
+       ▼
+┌─────────────────────────────────────────────────────────────────────────┐
+│ 2. Playbook Execution Engine (WorkflowEngine)                           │
+│    • Parallel Blind Council (A/B/C -> D)  OR  Design -> Build -> Verify │
+│    • 3-Bucket Failure Isolation:                                        │
+│        - Quota / 429      ──► Auto-Failover or Checkpoint Wait          │
+│        - Test / Build Err ──► Bounded Self-Repair (never masked)        │
+│        - Safety Violation ──► Fail-Closed Immediate Halt                │
+└─────────────────────────────────────────────────────────────────────────┘
+       │
+       ▼
+┌─────────────────────────────────────────────────────────────────────────┐
+│ 3. Time-Machine Workspace & Signed Proof                                │
+│    • read_only_ref (zero-copy) | GitWorktreeDriver | FolderSandboxDriver│
+│    • Outputs SHA-256 signed deliverables.json, proof.md & council/*.md  │
+│    • One-command `hgrid apply` & exact `hgrid rollback`                 │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## Built-in Workflows (Playbooks)
+
+| Playbook | Workflow Pattern | Workspace Mode | Best For |
+| :--- | :--- | :--- | :--- |
+| **`council_decision`** | Parallel blind `analyst_a` + `analyst_b` + `analyst_c` → Synthesizer `decision` | `read_only_ref` (zero-copy) | Product design, architecture trade-offs, technical RFCs, strategic decisions |
+| **`code_strict`** | Design → Isolated Build ⇄ Bounded Auto-Repair → Cross-Family Verification | `git_worktree` (`hgrid/<task_id>`) | Production repos, feature iterations, bug fixes with test gates |
+| **`app_builder`** | Spec → Build ⇄ Smoke Repair → Verification | `git_worktree` (auto-init if no `.git`) | New prototypes and greenfield apps from an empty folder |
+| **`research_ops`** | Outline → Draft → Independent Fact-Check | `folder_sandbox` | Non-code folders, research reports, operational docs |
+
+---
+
+## Architecture & Engineering Highlights
+
+For engineers evaluating HarnessGrid's design, the core runtime is built in **zero-dependency Python `>=3.11`** (standard library only) around strict operational invariants:
+
+- **Capability-Driven 4-Signal Routing (`SmartSelector`)**:
+  - Dynamically probes installed local CLI harnesses and profiles models via declarative capability rules (`reasoning`, `architecture`, `frontend_ui`, `backend_code`, `verification`) — unseen future models automatically enter the pool with zero code changes.
+  - Ranks routes using four orthogonal signals: capability/tier fit, routing strategy (`quota_saver` / `balanced` / `quality_first` / `speed_first`), live cooldown & local scoreboard telemetry, and **cross-family verification enforcement** (the verifier must belong to a different model family from the implementer whenever available).
+  - Supports explicit per-stage pinning (`--pin stage=route_id`) whenever you want deterministic control.
+- **Strict 3-Bucket Failure Classifier**:
+  - `FAILOVER_ROUTE`: HTTP `429`, quota window exhaustion, expired plans, or transient network drops trigger per-account/per-route cooldowns and seamless failover (or `waiting_quota` checkpoint persistence until the earliest reset timestamp).
+  - `REPAIR_STAGE`: Failing unit tests, linter errors, or build failures **never** hide behind model switching; they feed deterministic diagnostics back into a bounded repair loop.
+  - `FAIL_CLOSED`: Path traversal, unauthorized `git commit`, secret literal leaks, or corrupted state stores immediately halt execution without touching the source workspace.
+- **Parallel Fan-Out / Fan-In with Quorum Degradation**:
+  - Enforces a single-writer safety invariant (parallel groups are strictly `read_only`) and automatically diversifies model families across unpinned analysts.
+  - Streams live human-readable events (starting with `execution_plan_announced`), persists every succeeded analyst report before evaluating failures, logs sanitized `stderr` to `stage_errors.log`, and gracefully degrades to synthesis when `>= 2` independent analysts succeed (`council_quorum_degraded`), transparently noting any absent seat.
+- **Fail-Closed Atomic Budget Ledger**:
+  - Backed by SQLite WAL (`BEGIN IMMEDIATE`) transactions sharing daily spend caps per billing domain. Concurrent reservations cannot overspend; an unreadable or corrupted ledger fails closed instead of resetting spend to zero.
+- **Secret URI Boundary**:
+  - Plaintext API keys are rejected in config files and blocked from logs/artifacts by a runtime secret scrubber. Credentials are resolved lazily at invocation time via `op://` (1Password), `env://`, `file://`, or `cmd://`.
+- **Protocol-First Integration Surface**:
+  - Ships with a CLI (`hgrid`), a JSON-RPC 2.0 `stdio` MCP server (`hgrid mcp`), an authenticated local HTTP + SSE daemon (`hgrid serve`, Bearer token + Origin CSRF protection), and `hgrid connect` for one-command skill installation.
 
 ---
 
 ## 60-Second Zero-API-Key Demo
 
-Requires Python `>=3.11` and `git` — **zero third-party runtime dependencies, zero API keys required**:
+Requires only Python `>=3.11` and `git` — **no API keys and no third-party packages required**:
 
 ```bash
-git clone <private-repo-url> harnessgrid
+git clone <repo-url> harnessgrid
 cd harnessgrid
 PYTHONPATH=src python3 -m harnessgrid demo
 ```
 
-Watch HarnessGrid simulate a primary `429 RESOURCE_EXHAUSTED` quota wall → instant failover to a secondary model family → buggy first patch caught by `unittest` → automatic self-repair passing tests → cross-family verification → SHA-256 signed `deliverables.json` & `proof.md`.
+The demo executes a real end-to-end simulation: primary `429 RESOURCE_EXHAUSTED` quota wall → instant failover to a secondary model family → buggy first patch caught by `unittest` → automatic self-repair passing tests → cross-family verification → SHA-256 signed `deliverables.json` & `proof.md`.
 
 ---
 
-## Daily Usage
+## Quick Start & CLI Reference
+
+### 1. Install Locally
 
 ```bash
-# 1. Inspect discovered local harnesses & active routes
-PYTHONPATH=src python3 -m harnessgrid doctor --json
-
-# 2. Inject unified SKILL.md + print MCP config for Antigravity / Cursor / Orca / Codex / Claude
-PYTHONPATH=src python3 -m harnessgrid connect --dry-run
-PYTHONPATH=src python3 -m harnessgrid connect
-
-# 3. Start local authenticated HTTP + SSE daemon (for Studio GUI / external integrations)
-PYTHONPATH=src python3 -m harnessgrid serve
+pip install -e .
+hgrid --version
 ```
 
-See [README.zh-CN.md](README.zh-CN.md) for Chinese documentation and [SECURITY.md](SECURITY.md) for isolation boundaries.
+### 2. Discover Harnesses & Verify Connectivity
+
+```bash
+hgrid doctor --json          # Inspect discovered local CLIs, routes, and state DB
+hgrid doctor --smoke         # Optional: run a lightweight live prompt check per active harness
+hgrid playbooks              # List built-in playbooks
+hgrid routes --role architect
+hgrid routes --role verifier --exclude-family gemini
+```
+
+### 3. Run a Multi-Model Council Decision (with Live Roster Broadcast)
+
+```bash
+hgrid run --playbook council_decision --workspace . \
+  "Should we use SQLite WAL or PostgreSQL for our local-first sync engine?"
+```
+
+Live terminal output immediately broadcasts the collaboration plan:
+
+```text
+[execution_plan_announced] 【HarnessGrid 协作排班｜council_decision（Multi-Model Council & Synthesis (A/B/C -> D)）】
+- 并行独立决策（analysts，互不干扰）：analyst_a=gemini-4-carbon (...) | analyst_b=gpt-6.2-astra (...) | analyst_c=claude-opus-5-5 (...)
+- 综合决策（汇总 analysts）（decision）：gemini-4-carbon (...)
+...
+Task tsk_xxxxxxxxxx -> ready_to_apply
+```
+
+### 4. Pin Specific Models, Inspect, Apply, or Roll Back
+
+```bash
+# Pin specific stages when you want explicit model assignment
+hgrid run --playbook code_strict --workspace /path/to/repo \
+  --pin design=<route_id> --pin implement=<route_id> --pin verify=<route_id> \
+  --check pytest \
+  "Implement rate-limit retry with exponential backoff"
+
+hgrid status <task_id>       # View full event trail & diagnostics
+hgrid apply <task_id>        # Promote verified sandbox changes to workspace
+hgrid rollback <task_id>     # Time-machine revert to exact pre-task snapshot
+hgrid resume                 # Resume any paused waiting_quota tasks
+```
+
+### 5. Connect as MCP Server or Local Daemon
+
+```bash
+hgrid connect --dry-run      # Preview unified SKILL.md installation & MCP JSON snippet
+hgrid connect                # Install unified SKILL.md locally
+hgrid mcp                    # Start JSON-RPC 2.0 stdio MCP server
+hgrid serve                  # Start authenticated local HTTP + SSE daemon
+```
+
+---
+
+## License
+
+Apache-2.0 — see [LICENSE](LICENSE) and [SECURITY.md](SECURITY.md).
