@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "harnessgrid"
-version = "0.1.0a1"
+version = "0.1.2a0"
 description = "Quota-aware orchestration grid and autonomous assistant engine across AI coding harnesses."
 readme = "README.md"
 license = { text = "Apache-2.0" }

@@ -13,12 +13,12 @@ def default_adapter_registry() -> dict[str, HarnessAdapter]:
         "claude-code": ClaudeCodeAdapter(),
         "antigravity": GenericCLIAdapter(
             "antigravity",
-            ["agy", "--model", "{model}", "{prompt}"],
+            ["agy", "--model", "{model}", "-p", "{prompt}"],
             default_models=("gemini-4-carbon", "gemini-4-neon"),
         ),
         "dsh": GenericCLIAdapter(
             "dsh",
-            ["dsh", "--model", "{model}", "{prompt}"],
+            ["dsh", "--profile", "headless", "{prompt}"],
             default_models=("deepseek-v4-flash", "deepseek-v4-pro"),
         ),
         "grok": GenericCLIAdapter(

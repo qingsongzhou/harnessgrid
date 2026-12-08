@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from harnessgrid.config import ConfigError, SecretResolver, load_config
 from harnessgrid.security import (
@@ -74,7 +76,8 @@ class TestM1SecurityAndConfig(unittest.TestCase):
     def test_config_loader_supports_zero_config_toml_json_and_rejects_plaintext_key(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             empty_dir = Path(tmp)
-            default_cfg = load_config(cwd=empty_dir)
+            with mock.patch.dict(os.environ, {"HOME": str(empty_dir), "XDG_CONFIG_HOME": str(empty_dir / ".config")}):
+                default_cfg = load_config(cwd=empty_dir)
             self.assertEqual(default_cfg.routing.mode, "auto")
             self.assertEqual(default_cfg.routing.strategy, "quota_saver")
             self.assertTrue(default_cfg.routing.enforce_cross_family_review)

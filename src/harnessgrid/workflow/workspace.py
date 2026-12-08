@@ -272,7 +272,18 @@ class FolderSandboxDriver(WorkspaceDriver):
             shutil.copytree(
                 source_path,
                 target,
-                ignore=shutil.ignore_patterns(".git", "__pycache__", ".hgrid-runs", ".DS_Store"),
+                ignore=shutil.ignore_patterns(
+                    ".git",
+                    "__pycache__",
+                    ".hgrid-runs",
+                    ".DS_Store",
+                    "node_modules",
+                    ".venv",
+                    "DerivedData",
+                    ".build",
+                    ".deriveddata",
+                    ".swiftpm",
+                ),
             )
         manifest = _snapshot_tree(base_copy)
         base_hash = sha256_bytes(json.dumps(manifest, sort_keys=True).encode("utf-8"))
@@ -369,3 +380,53 @@ class FolderSandboxDriver(WorkspaceDriver):
             dst = sandbox.source_path / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dst)
+
+
+class ReadOnlyWorkspaceDriver(WorkspaceDriver):
+    """Zero-copy read-only workspace driver for council_decision and advisory workflows."""
+
+    driver_name = "read_only_ref"
+
+    def __init__(self, runs_dir: Path) -> None:
+        self.runs_dir = ensure_secure_dir(runs_dir)
+
+    def prepare(self, task_id: str, source_path: Path) -> SandboxInfo:
+        source_path = source_path.resolve()
+        source_path.mkdir(parents=True, exist_ok=True)
+        ensure_secure_dir(self.runs_dir / task_id)
+        return SandboxInfo(
+            driver_name=self.driver_name,
+            source_path=source_path,
+            sandbox_path=source_path,
+            base_snapshot_ref="read_only_ref",
+            branch_name=None,
+        )
+
+    def capture_and_verify(
+        self,
+        sandbox: SandboxInfo,
+        check_command: tuple[str, ...] | None = None,
+    ) -> VerificationArtifact:
+        checks_run: tuple[str, ...] = ()
+        check_output = ""
+        verdict = "PASS"
+        if check_command:
+            checks_run = (" ".join(check_command),)
+            ok, check_output = _run_check(sandbox.sandbox_path, check_command)
+            if not ok:
+                verdict = "FAIL"
+        patch_bytes = b"{}"
+        return VerificationArtifact(
+            verdict=verdict,
+            files_changed=(),
+            patch_bytes=patch_bytes,
+            patch_sha256=sha256_bytes(patch_bytes),
+            checks_run=checks_run,
+            check_output=check_output,
+        )
+
+    def apply(self, sandbox: SandboxInfo) -> None:
+        _ = sandbox  # Read-only deliverables live under runs/<task_id>/
+
+    def rollback(self, sandbox: SandboxInfo) -> None:
+        _ = sandbox  # Nothing was mutated in source_path

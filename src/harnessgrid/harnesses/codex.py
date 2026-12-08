@@ -29,6 +29,7 @@ class CodexAdapter(HarnessAdapter):
         argv = [
             self.binary,
             "exec",
+            "--skip-git-repo-check",
             "--model",
             request.route.model,
             "--sandbox",
@@ -46,21 +47,35 @@ class CodexAdapter(HarnessAdapter):
 
         observed_model: str | None = None
         evidence = "cli_accepted"
+        extracted_messages: list[str] = []
         for line in stdout.splitlines():
             line = line.strip()
             if not line.startswith("{"):
                 continue
             try:
                 ev = json.loads(line)
-                if isinstance(ev, dict) and ev.get("model"):
+                if not isinstance(ev, dict):
+                    continue
+                if ev.get("model"):
                     observed_model = str(ev["model"])
                     evidence = "observed_metadata"
+                item = ev.get("item")
+                if (
+                    ev.get("type") == "item.completed"
+                    and isinstance(item, dict)
+                    and item.get("type") == "agent_message"
+                    and isinstance(item.get("text"), str)
+                    and item["text"].strip()
+                ):
+                    extracted_messages.append(item["text"].strip())
             except json.JSONDecodeError:
                 continue
 
+        clean_stdout = "\n\n".join(extracted_messages) if extracted_messages else stdout
+
         return HarnessResponse(
             exit_code=rc,
-            stdout=stdout,
+            stdout=clean_stdout,
             stderr=stderr,
             requested_model=request.route.model,
             observed_model=observed_model,

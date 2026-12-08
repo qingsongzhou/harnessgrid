@@ -246,6 +246,125 @@ class TestCouncilDecision(unittest.TestCase):
             self.assertEqual(res["status"], "failed")
             self.assertEqual(res["error_code"], "parallel_write_forbidden")
 
+    def test_roster_broadcast_live_callback_and_readonly_workspace(self) -> None:
+        """Upfront execution_plan_announced lists parallel vs synthesis models; read_only_ref never mutates source."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work = root / "readonly_repo"
+            work.mkdir()
+            (work / "README.md").write_text("original", encoding="utf-8")
+            db = StateDB(root / "state")
+            _seed_three_families(db)
+            cfg = GridConfig(routing=RoutingConfig(mode="auto", preferred_families=("gemini", "openai", "deepseek")))
+
+            streamed: list[dict] = []
+
+            def handler(req: HarnessRequest, _attempt: int) -> HarnessResponse:
+                return HarnessResponse(
+                    exit_code=0,
+                    stdout=f"OUTPUT_{req.stage_id}",
+                    stderr="",
+                    requested_model=req.route.model,
+                    observed_model=req.route.model,
+                )
+
+            engine = WorkflowEngine(
+                cfg,
+                db,
+                adapters={"mock": MockHarnessAdapter(handler)},
+                event_callback=streamed.append,
+            )
+            res = engine.run_task(goal="Design UX", workspace_path=work, playbook_id="council_decision")
+            self.assertEqual(res["status"], "ready_to_apply")
+            # Source workspace untouched (zero-copy read_only_ref)
+            self.assertFalse((work / "decision.md").exists())
+            # Upfront roster event streamed first
+            self.assertGreaterEqual(len(streamed), 5)
+            self.assertEqual(streamed[0]["event_type"], "execution_plan_announced")
+            self.assertIn("并行独立决策", streamed[0]["user_message"])
+            self.assertIn("综合决策", streamed[0]["user_message"])
+            self.assertIn("gemini-4-carbon", streamed[0]["user_message"])
+            self.assertIn("gpt-6.2-astra", streamed[0]["user_message"])
+            self.assertIn("deepseek-v4-pro", streamed[0]["user_message"])
+
+    def test_quorum_degradation_2_of_3_succeeds_and_notes_absent_seat(self) -> None:
+        """When 1 of 3 parallel analysts fails, quorum (>=2) proceeds to synthesis with transparent absent note."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work = root / "topic"
+            work.mkdir()
+            db = StateDB(root / "state")
+            _seed_three_families(db)
+            cfg = GridConfig(routing=RoutingConfig(mode="auto", preferred_families=("gemini", "openai", "deepseek")))
+            seen_d_prompt = ""
+
+            def handler(req: HarnessRequest, _attempt: int) -> HarnessResponse:
+                nonlocal seen_d_prompt
+                if req.stage_id == "analyst_b":
+                    return HarnessResponse(
+                        exit_code=1,
+                        stdout="",
+                        stderr="mock cli error on analyst_b",
+                        requested_model=req.route.model,
+                    )
+                if req.stage_id == "decision":
+                    seen_d_prompt = req.prompt
+                return HarnessResponse(
+                    exit_code=0,
+                    stdout=f"OK_{req.stage_id}",
+                    stderr="",
+                    requested_model=req.route.model,
+                    observed_model=req.route.model,
+                )
+
+            engine = WorkflowEngine(cfg, db, adapters={"mock": MockHarnessAdapter(handler)})
+            res = engine.run_task(goal="Quorum test", workspace_path=work, playbook_id="council_decision")
+            self.assertEqual(res["status"], "ready_to_apply")
+            events = db.list_events(res["task_id"])
+            ev_types = [e["event_type"] for e in events]
+            self.assertIn("stage_failed", ev_types)
+            self.assertIn("council_quorum_degraded", ev_types)
+            self.assertIn("ABSENT ANALYSTS", seen_d_prompt)
+            self.assertIn("analyst_b", seen_d_prompt)
+            run_dir = Path(res["deliverables_path"]).parent
+            self.assertTrue((run_dir / "stage_errors.log").is_file())
+            self.assertTrue((run_dir / "council" / "analyst_a.md").is_file())
+            self.assertTrue((run_dir / "council" / "analyst_c.md").is_file())
+
+    def test_insufficient_quorum_preserves_succeeded_report_and_error_log(self) -> None:
+        """When 2 of 3 fail, the 1 succeeded analyst report is still persisted alongside stage_errors.log."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work = root / "topic"
+            work.mkdir()
+            db = StateDB(root / "state")
+            _seed_three_families(db)
+            cfg = GridConfig(routing=RoutingConfig(mode="auto", preferred_families=("gemini", "openai", "deepseek")))
+
+            def handler(req: HarnessRequest, _attempt: int) -> HarnessResponse:
+                if req.stage_id in {"analyst_a", "analyst_b"}:
+                    return HarnessResponse(
+                        exit_code=2,
+                        stdout="",
+                        stderr=f"fatal_arg_error_{req.stage_id}",
+                        requested_model=req.route.model,
+                    )
+                return HarnessResponse(
+                    exit_code=0,
+                    stdout="PRESERVED_ANALYST_C_REPORT",
+                    stderr="",
+                    requested_model=req.route.model,
+                )
+
+            engine = WorkflowEngine(cfg, db, adapters={"mock": MockHarnessAdapter(handler)})
+            res = engine.run_task(goal="Insufficient quorum", workspace_path=work, playbook_id="council_decision")
+            self.assertEqual(res["status"], "failed")
+            self.assertEqual(len(res["failed_stages"]), 2)
+            run_dir = engine.runs_dir / res["task_id"]
+            self.assertTrue((run_dir / "council" / "analyst_c.md").is_file())
+            self.assertIn("PRESERVED_ANALYST_C_REPORT", (run_dir / "council" / "analyst_c.md").read_text(encoding="utf-8"))
+            self.assertIn("fatal_arg_error_analyst_a", (run_dir / "stage_errors.log").read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

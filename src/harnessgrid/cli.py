@@ -11,7 +11,7 @@ from typing import Sequence
 from . import __version__
 from .config import ConfigError, default_state_dir, load_config
 from .connect import connect_local_hosts
-from .contracts import ModelTier, StageRequirement
+from .contracts import HarnessRequest, ModelTier, StageRequirement
 from .demo import run_zero_key_demo
 from .mcp_server import HarnessGridMCPServer
 from .router.discovery import probe_local_harnesses, sync_discovered_routes
@@ -37,6 +37,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_check.add_argument("--json", action="store_true")
 
     p_doc = sub.add_parser("doctor", help="Probe local harnesses, state ledger, and active route pool")
+    p_doc.add_argument("--smoke", action="store_true", help="Run a lightweight real CLI smoke prompt per active harness")
     p_doc.add_argument("--json", action="store_true")
 
     p_routes = sub.add_parser("routes", help="List and simulate autonomous route ranking for a stage")
@@ -61,6 +62,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--design-context", default=None, help="Optional frozen design text from host chat")
     p_run.add_argument("--pin", action="append", default=[], help="Pin a stage to a route_id (format: stage=route_id)")
     p_run.add_argument("--check", nargs="+", default=None, help="Deterministic test/check command")
+    p_run.add_argument("--quiet", action="store_true", help="Suppress live event streaming on stdout")
     p_run.add_argument("--json", action="store_true")
 
     p_status = sub.add_parser("status", help="Inspect task status, deliverables, and events")
@@ -173,8 +175,40 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "doctor":
         probed = probe_local_harnesses()
         synced = sync_discovered_routes(cfg, db, probe_report=probed)
+        smoke_results: list[dict[str, object]] = []
+        if args.smoke:
+            tmp_engine = WorkflowEngine(cfg, db)
+            seen_harnesses: set[str] = set()
+            for r in synced:
+                if not r.usable or r.harness in seen_harnesses:
+                    continue
+                adapter = tmp_engine.adapters.get(r.harness)
+                if adapter is None:
+                    continue
+                seen_harnesses.add(r.harness)
+                req = HarnessRequest(
+                    task_id="smoke",
+                    stage_id="doctor_smoke",
+                    route=r,
+                    prompt="Reply with exactly one word: OK",
+                    cwd=Path.cwd(),
+                    write_mode="read_only",
+                    timeout_seconds=30,
+                    extra_env=tmp_engine._build_env_for_account(r.account_id),
+                )
+                resp = adapter.invoke(req)
+                smoke_results.append(
+                    {
+                        "harness": r.harness,
+                        "route_id": r.route_id,
+                        "ok": resp.exit_code == 0,
+                        "exit_code": resp.exit_code,
+                        "duration_ms": resp.duration_ms,
+                        "stderr_excerpt": (resp.stderr or "")[:200],
+                    }
+                )
         payload = {
-            "ok": True,
+            "ok": all(item["ok"] for item in smoke_results) if smoke_results else True,
             "version": __version__,
             "state_db": str(db.db_path),
             "routing": {
@@ -184,13 +218,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             },
             "harnesses": probed,
             "usable_routes": [r.route_id for r in synced if r.usable],
+            "smoke": smoke_results,
         }
         if args.json:
-            print(json.dumps(payload, indent=2))
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
         else:
             installed = [k for k, v in probed.items() if v.get("installed")]
             print(f"HarnessGrid Doctor OK | installed_harnesses={installed} | usable_routes={len(payload['usable_routes'])}")
-        return 0
+            for item in smoke_results:
+                mark = "PASS" if item["ok"] else f"FAIL(exit={item['exit_code']})"
+                print(f"  smoke [{mark}] {item['route_id']} ({item['duration_ms']}ms) {item['stderr_excerpt']}")
+        return 0 if payload["ok"] else 1
 
     if args.command == "routes":
         probed = probe_local_harnesses()
@@ -253,6 +291,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return 2
             stage_key, route_val = item.split("=", 1)
             pinned[stage_key.strip()] = route_val.strip()
+
+        if not args.json and not args.quiet:
+            engine = WorkflowEngine(
+                cfg,
+                db,
+                event_callback=lambda ev: print(f"[{ev['event_type']}] {ev['user_message']}", flush=True),
+            )
+
         res = engine.run_task(
             goal=args.goal,
             workspace_path=args.workspace,
@@ -270,8 +316,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not task:
             print(json.dumps({"ok": False, "error": "task_not_found"}) if args.json else f"Task not found: {args.task_id}", file=sys.stderr)
             return 1
-        payload = {"ok": True, "task": task, "events": db.list_events(args.task_id)}
-        print(json.dumps(payload, ensure_ascii=False, indent=2) if args.json else f"{task['task_id']} | status={task['status']} | events={len(payload['events'])}")
+        events = db.list_events(args.task_id)
+        payload = {"ok": True, "task": task, "events": events}
+        if args.json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            print(f"{task['task_id']} | playbook={task['playbook_id']} | status={task['status']} | events={len(events)}")
+            for ev in events:
+                print(f"  [{ev['seq']}] ({ev['event_type']}) {ev['user_message']}")
         return 0
 
     if args.command == "apply":

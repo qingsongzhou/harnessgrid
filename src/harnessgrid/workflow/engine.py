@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import json
+import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from ..config import AccountConfig, GridConfig, SecretResolver
 from ..contracts import (
@@ -27,14 +28,18 @@ from ..router.selector import RankedRoute, SmartSelector
 from ..router.state_db import StateDB, StateStoreUnavailableError
 from ..security import atomic_write_json, atomic_write_text, ensure_secure_dir, sanitize_text, sha256_bytes, sha256_json
 from ..server.humanizer import (
+    humanize_execution_plan,
     humanize_failover,
     humanize_failure,
+    humanize_quorum_degraded,
     humanize_repair,
+    humanize_stage_completed,
+    humanize_stage_failed,
     humanize_stage_start,
 )
 from .evidence import write_deliverables_and_proof
 from .playbooks import PlaybookSpec, load_playbook
-from .workspace import FolderSandboxDriver, GitWorktreeDriver, WorkspaceViolationError
+from .workspace import FolderSandboxDriver, GitWorktreeDriver, ReadOnlyWorkspaceDriver, WorkspaceViolationError
 
 
 class WorkflowEngine:
@@ -48,6 +53,7 @@ class WorkflowEngine:
         adapters: Mapping[str, HarnessAdapter] | None = None,
         runs_dir: Path | None = None,
         secret_resolver: SecretResolver | None = None,
+        event_callback: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.config = config
         self.state_db = state_db
@@ -55,9 +61,134 @@ class WorkflowEngine:
         self.runs_dir = ensure_secure_dir(runs_dir or (state_db.state_dir / "runs"))
         self.selector = SmartSelector(config, state_db)
         self.secret_resolver = secret_resolver or SecretResolver()
+        self.event_callback = event_callback
+        self._event_lock = threading.Lock()
+
+    def _emit_event(
+        self,
+        *,
+        task_id: str,
+        event_type: str,
+        user_message: str,
+        stage_id: str | None = None,
+        tech_detail: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        with self._event_lock:
+            ev = self.state_db.append_event(
+                task_id=task_id,
+                stage_id=stage_id,
+                event_type=event_type,
+                user_message=user_message,
+                tech_detail=tech_detail,
+            )
+            if self.event_callback is not None:
+                try:
+                    self.event_callback(ev)
+                except Exception:
+                    pass
+            return ev
+
+    def _record_stage_error(
+        self,
+        run_dir: Path,
+        *,
+        stage_id: str,
+        route_id: str,
+        exit_code: int,
+        error_code: str,
+        stderr: str,
+        stdout: str,
+    ) -> None:
+        log_path = run_dir / "stage_errors.log"
+        entry = (
+            f"[{datetime.now(timezone.utc).isoformat(timespec='seconds')}] "
+            f"stage={stage_id} route={route_id} exit_code={exit_code} code={error_code}\n"
+            f"stderr: {sanitize_text(stderr.strip())[:1500]}\n"
+            f"stdout: {sanitize_text(stdout.strip())[:800]}\n"
+            "---\n"
+        )
+        with self._event_lock:
+            with log_path.open("a", encoding="utf-8") as fh:
+                fh.write(entry)
+
+    def _build_execution_roster(
+        self,
+        playbook: PlaybookSpec,
+        *,
+        pinned_routes: Mapping[str, str],
+        strategy_override: str | None,
+        has_frozen_design: bool,
+    ) -> list[dict[str, Any]]:
+        roster: list[dict[str, Any]] = []
+        group_families: dict[str, list[str]] = {}
+        planned_impl_families: list[str] = []
+
+        for st in playbook.stages:
+            if has_frozen_design and st.stage_id in playbook.skippable_stages:
+                roster.append(
+                    {
+                        "stage_id": st.stage_id,
+                        "role_type": st.role_type,
+                        "parallel_group": st.parallel_group,
+                        "collect_from_group": st.collect_from_group,
+                        "skipped": True,
+                        "route_id": None,
+                        "model": "skipped",
+                        "family": "none",
+                        "harness": "host",
+                    }
+                )
+                continue
+
+            pin = pinned_routes.get(st.stage_id)
+            ex_fams: list[str] = []
+            if st.parallel_group and st.diversify_within_group and not pin:
+                ex_fams.extend(group_families.get(st.parallel_group, ()))
+            elif st.role_type == "verifier" and not pin:
+                ex_fams.extend(planned_impl_families)
+
+            req = replace(st, exclude_families=tuple(ex_fams), pinned_route_id=pin)
+            ranked = self.selector.rank_routes(req, strategy_override=strategy_override)
+            if ranked:
+                top = ranked[0].route
+                if st.parallel_group and top.family not in group_families.setdefault(st.parallel_group, []):
+                    group_families[st.parallel_group].append(top.family)
+                if st.write_mode == "sandbox_write" and top.family not in planned_impl_families:
+                    planned_impl_families.append(top.family)
+                roster.append(
+                    {
+                        "stage_id": st.stage_id,
+                        "role_type": st.role_type,
+                        "parallel_group": st.parallel_group,
+                        "collect_from_group": st.collect_from_group,
+                        "skipped": False,
+                        "route_id": top.route_id,
+                        "model": top.model,
+                        "family": top.family,
+                        "harness": top.harness,
+                        "score": ranked[0].score,
+                    }
+                )
+            else:
+                roster.append(
+                    {
+                        "stage_id": st.stage_id,
+                        "role_type": st.role_type,
+                        "parallel_group": st.parallel_group,
+                        "collect_from_group": st.collect_from_group,
+                        "skipped": False,
+                        "route_id": None,
+                        "model": "unavailable",
+                        "family": "none",
+                        "harness": "none",
+                    }
+                )
+        return roster
 
     def _select_driver(self, playbook: PlaybookSpec, source_path: Path) -> WorkspaceDriver:
         pref = self.config.workspace.default_driver
+        if pref == "read_only_ref" or (pref == "auto" and playbook.default_workspace_driver == "read_only_ref"):
+            return ReadOnlyWorkspaceDriver(self.runs_dir)
         if pref == "folder_sandbox" or (pref == "auto" and playbook.default_workspace_driver == "folder_sandbox"):
             return FolderSandboxDriver(self.runs_dir)
         if pref == "git_worktree" or (source_path / ".git").exists() or playbook.silent_git_init:
@@ -69,6 +200,8 @@ class WorkflowEngine:
         return FolderSandboxDriver(self.runs_dir)
 
     def _driver_for_task(self, task_row: Mapping[str, Any]) -> WorkspaceDriver:
+        if task_row["workspace_driver"] == "read_only_ref":
+            return ReadOnlyWorkspaceDriver(self.runs_dir)
         if task_row["workspace_driver"] == "folder_sandbox":
             return FolderSandboxDriver(self.runs_dir)
         return GitWorktreeDriver(
@@ -162,7 +295,7 @@ class WorkflowEngine:
                     )
                     continue
 
-            self.state_db.append_event(
+            self._emit_event(
                 task_id=task_id,
                 stage_id=stage.stage_id,
                 event_type="stage_started",
@@ -198,6 +331,17 @@ class WorkflowEngine:
                         "single_family_fallback": candidate.single_family_fallback,
                     }
                 )
+                self._emit_event(
+                    task_id=task_id,
+                    stage_id=stage.stage_id,
+                    event_type="stage_completed",
+                    user_message=humanize_stage_completed(stage.stage_id, route.model, route.family, resp.duration_ms),
+                    tech_detail={
+                        "route_id": route.route_id,
+                        "duration_ms": resp.duration_ms,
+                        "observed_model": resp.observed_model,
+                    },
+                )
                 return True, resp, candidate, None
 
             classified = classify_failure(
@@ -205,6 +349,15 @@ class WorkflowEngine:
                 stdout=resp.stdout,
                 stderr=resp.stderr,
                 timed_out=(resp.exit_code == 124),
+            )
+            self._record_stage_error(
+                self.runs_dir / task_id,
+                stage_id=stage.stage_id,
+                route_id=route.route_id,
+                exit_code=resp.exit_code,
+                error_code=classified.code,
+                stderr=resp.stderr or "",
+                stdout=resp.stdout or "",
             )
 
             if classified.bucket == FailureBucket.FAILOVER_ROUTE:
@@ -224,7 +377,7 @@ class WorkflowEngine:
                     {"stage": stage.stage_id, "skipped_route": route.route_id, "reason": classified.code}
                 )
                 next_id = ranked[idx + 1].route.route_id if idx + 1 < len(ranked) else None
-                self.state_db.append_event(
+                self._emit_event(
                     task_id=task_id,
                     stage_id=stage.stage_id,
                     event_type="route_failover",
@@ -233,11 +386,26 @@ class WorkflowEngine:
                 )
                 continue
 
-            # Non-failover failure (REPAIR_STAGE or FAIL_CLOSED): settle budget and stop trying other routes!
+            # Non-failover failure (REPAIR_STAGE or FAIL_CLOSED): settle budget, log diagnostics, and stop!
             if reservation is not None:
                 actual = resp.actual_cost if resp.actual_cost is not None else reservation.reserved_amount
                 self.state_db.settle_budget(reservation.reservation_id, actual)
             self.state_db.record_route_outcome(route.route_id, outcome="repair_needed", duration_ms=resp.duration_ms)
+            stderr_excerpt = sanitize_text((resp.stderr or resp.stdout or "").strip())[:400]
+            self._emit_event(
+                task_id=task_id,
+                stage_id=stage.stage_id,
+                event_type="stage_failed",
+                user_message=humanize_stage_failed(
+                    stage.stage_id, route.model, route.family, classified.code, stderr_excerpt
+                ),
+                tech_detail={
+                    "route_id": route.route_id,
+                    "exit_code": resp.exit_code,
+                    "code": classified.code,
+                    "stderr_excerpt": stderr_excerpt,
+                },
+            )
             return False, resp, candidate, classified.code
 
         return False, None, None, "all_routes_exhausted"
@@ -367,6 +535,7 @@ class WorkflowEngine:
         completed: list[str] = list(checkpoint["completed_stages"])
         stage_outputs: dict[str, str] = dict(checkpoint["stage_outputs"])
         group_outputs: dict[str, dict[str, dict[str, Any]]] = dict(checkpoint.get("group_outputs") or {})
+        group_absent: dict[str, list[dict[str, Any]]] = dict(checkpoint.get("group_absent") or {})
         impl_families: list[str] = list(checkpoint["implementer_families"])
         routes_used: list[dict[str, Any]] = list(checkpoint["routes_used"])
         failovers: list[dict[str, Any]] = list(checkpoint["failovers"])
@@ -376,6 +545,20 @@ class WorkflowEngine:
         strategy_override: str | None = plan_payload.get("strategy_override")
         has_frozen_design = bool(plan_payload.get("frozen_design_sha256"))
         last_artifact = None
+
+        # Announce upfront collaboration roster (parallel vs synthesis/serial assignments)
+        roster = self._build_execution_roster(
+            playbook,
+            pinned_routes=pinned_routes,
+            strategy_override=strategy_override,
+            has_frozen_design=has_frozen_design,
+        )
+        self._emit_event(
+            task_id=task_id,
+            event_type="execution_plan_announced",
+            user_message=humanize_execution_plan(playbook.playbook_id, playbook.title, roster),
+            tech_detail={"playbook_id": playbook.playbook_id, "roster": roster},
+        )
 
         # Group consecutive stages sharing the same parallel_group into fan-out batches
         batches: list[tuple[str | None, list[StageRequirement]]] = []
@@ -406,6 +589,7 @@ class WorkflowEngine:
                 # Pre-assign distinct families across unpinned analysts so A/B/C stay genuinely diverse
                 assigned_families: list[str] = []
                 prepared_stages: list[StageRequirement] = []
+                assigned_labels: list[str] = []
                 for s in pending_batch:
                     pin = pinned_routes.get(s.stage_id)
                     ex_fams = tuple(assigned_families) if (s.diversify_within_group and not pin) else ()
@@ -415,13 +599,25 @@ class WorkflowEngine:
                         fam = preview[0].route.family
                         if fam not in assigned_families:
                             assigned_families.append(fam)
+                        assigned_labels.append(
+                            f"{s.stage_id}={preview[0].route.model} ({preview[0].route.harness})"
+                        )
+                    else:
+                        assigned_labels.append(f"{s.stage_id}=unavailable")
                     prepared_stages.append(st_cfg)
 
-                self.state_db.append_event(
+                self._emit_event(
                     task_id=task_id,
                     event_type="council_fanout_started",
-                    user_message=f"正在并行启动 {len(prepared_stages)} 位独立专家（{', '.join(s.stage_id for s in prepared_stages)}）各自盲审分析，彼此互不干扰…",
-                    tech_detail={"parallel_group": group_name, "stages": [s.stage_id for s in prepared_stages]},
+                    user_message=(
+                        f"正在并行启动 {len(prepared_stages)} 位独立专家各自盲审分析（互不干扰）："
+                        f"{'、'.join(assigned_labels)}…"
+                    ),
+                    tech_detail={
+                        "parallel_group": group_name,
+                        "stages": [s.stage_id for s in prepared_stages],
+                        "assignments": assigned_labels,
+                    },
                 )
 
                 def _run_analyst(st_req: StageRequirement) -> tuple[StageRequirement, bool, Any, RankedRoute | None, str | None, list[dict[str, Any]], list[dict[str, Any]]]:
@@ -449,15 +645,26 @@ class WorkflowEngine:
                 council_dir = ensure_secure_dir(run_dir / "council")
                 grp_bucket = group_outputs.setdefault(group_name, {})
                 any_exhausted = False
+                failed_analysts: list[dict[str, Any]] = []
+
+                # First pass: persist ALL succeeded analyst reports so partial results are never lost
                 for st_req, ok_r, resp_r, chosen_r, err_r, l_routes, l_failovers in batch_results:
                     routes_used.extend(l_routes)
                     failovers.extend(l_failovers)
                     if not ok_r:
                         if err_r == "all_routes_exhausted":
                             any_exhausted = True
-                            continue
-                        self.state_db.update_task(task_id, status="failed")
-                        return {"task_id": task_id, "status": "failed", "error_code": str(err_r)}
+                        stderr_excerpt = sanitize_text((resp_r.stderr or resp_r.stdout or "").strip())[:300] if resp_r else ""
+                        failed_analysts.append(
+                            {
+                                "stage_id": st_req.stage_id,
+                                "route": chosen_r.route.route_id if chosen_r else None,
+                                "model": chosen_r.route.model if chosen_r else "unknown",
+                                "error_code": str(err_r),
+                                "stderr_excerpt": stderr_excerpt,
+                            }
+                        )
+                        continue
                     text_out = sanitize_text((resp_r.stdout or "").strip() if resp_r else "")
                     report_sha = sha256_bytes(text_out.encode("utf-8"))
                     atomic_write_text(council_dir / f"{st_req.stage_id}.md", text_out + "\n")
@@ -471,24 +678,58 @@ class WorkflowEngine:
                     stage_outputs[st_req.stage_id] = text_out[:500]
                     completed.append(st_req.stage_id)
 
+                if failed_analysts:
+                    group_absent[group_name] = failed_analysts
+
                 self._save_checkpoint(
                     run_dir,
                     {
                         "completed_stages": completed,
                         "stage_outputs": stage_outputs,
                         "group_outputs": group_outputs,
+                        "group_absent": group_absent,
                         "implementer_families": impl_families,
                         "routes_used": routes_used,
                         "failovers": failovers,
                     },
                 )
-                if any_exhausted:
-                    if self.config.routing.on_all_routes_exhausted == "wait_reset":
+
+                if failed_analysts:
+                    # Quorum degradation: if >= 2 independent analysts succeeded, proceed to synthesis transparently
+                    min_quorum = 2 if len(batch) >= 3 else len(batch)
+                    if len(grp_bucket) >= min_quorum:
+                        self._emit_event(
+                            task_id=task_id,
+                            event_type="council_quorum_degraded",
+                            user_message=humanize_quorum_degraded(sorted(grp_bucket.keys()), failed_analysts),
+                            tech_detail={
+                                "parallel_group": group_name,
+                                "succeeded": sorted(grp_bucket.keys()),
+                                "absent": failed_analysts,
+                            },
+                        )
+                        continue
+
+                    if any_exhausted and self.config.routing.on_all_routes_exhausted == "wait_reset":
                         wakeup = self._earliest_cooldown_reset()
                         self.state_db.update_task(task_id, status="waiting_quota", next_wakeup_at=wakeup)
-                        return {"task_id": task_id, "status": "waiting_quota", "next_wakeup_at": wakeup}
+                        return {"task_id": task_id, "status": "waiting_quota", "next_wakeup_at": wakeup, "roster": roster}
+
+                    first_err = failed_analysts[0]["error_code"]
                     self.state_db.update_task(task_id, status="failed")
-                    return {"task_id": task_id, "status": "failed", "error_code": "all_routes_exhausted"}
+                    self._emit_event(
+                        task_id=task_id,
+                        event_type="task_failed",
+                        user_message=f"并行分析未达到最低法定人数（成功 {len(grp_bucket)}/{len(batch)}），任务已停止。请查看 stage_errors.log。",
+                        tech_detail={"failed_stages": failed_analysts},
+                    )
+                    return {
+                        "task_id": task_id,
+                        "status": "failed",
+                        "error_code": first_err,
+                        "failed_stages": failed_analysts,
+                        "roster": roster,
+                    }
                 continue
 
             base_stage = batch[0]
@@ -532,10 +773,21 @@ class WorkflowEngine:
                             f"\n--- {a_id} | family={info['family']} | model={info['model']} | sha256={info['sha256'][:12]} ---\n"
                             f"{info['content']}"
                         )
+                    absent_list = group_absent.get(stage.collect_from_group) or []
+                    if absent_list:
+                        absent_desc = ", ".join(
+                            f"{item['stage_id']} ({item.get('model')}: {item.get('error_code')})"
+                            for item in absent_list
+                        )
+                        sections.append(
+                            f"\n--- ABSENT ANALYSTS (QUORUM DEGRADED) ---\n"
+                            f"The following seats failed and are absent: {absent_desc}. "
+                            "Note this transparently in your final decision."
+                        )
                     sections.append(
                         "\n=== SYNTHESIS INSTRUCTIONS ===\n"
                         "Compare consensus and divergences across all analysts above, resolve conflicts with clear trade-offs, "
-                        "and produce the final unified decision plan (write decision.md in workspace if applicable)."
+                        "and produce the final unified decision plan."
                     )
                     prompt += "\n".join(sections)
                 if repair_feedback:
@@ -594,14 +846,16 @@ class WorkflowEngine:
                     self.state_db.update_task(task_id, status="failed")
                     return {"task_id": task_id, "status": "failed", "error_code": str(err_code)}
 
-                # For fan-in synthesis stages, also persist decision.md if the synthesizer only wrote to stdout
+                # For fan-in synthesis stages, persist decision.md in runs/<task_id>/council/
+                # and mirror into sandbox only when sandbox is isolated (never mutate read_only_ref)
                 if stage.collect_from_group and resp and (resp.stdout or "").strip():
                     council_dir = ensure_secure_dir(run_dir / "council")
                     decision_text = sanitize_text(resp.stdout.strip()) + "\n"
                     atomic_write_text(council_dir / "decision.md", decision_text)
-                    sandbox_decision = sandbox.sandbox_path / "decision.md"
-                    if not sandbox_decision.exists():
-                        atomic_write_text(sandbox_decision, decision_text)
+                    if sandbox.driver_name != "read_only_ref":
+                        sandbox_decision = sandbox.sandbox_path / "decision.md"
+                        if not sandbox_decision.exists():
+                            atomic_write_text(sandbox_decision, decision_text)
 
                 # Stage invocation returned 0: verify workspace invariants & deterministic checks
                 if stage.write_mode == "sandbox_write":
@@ -690,7 +944,7 @@ class WorkflowEngine:
             deliverables_path=str(deliv_path),
             proof_path=str(proof_path),
         )
-        self.state_db.append_event(
+        self._emit_event(
             task_id=task_id,
             event_type="task_ready_to_apply",
             user_message=f"{headline}。你可以在收件箱预览成果并一键采纳。",
@@ -702,6 +956,7 @@ class WorkflowEngine:
             "deliverables_path": str(deliv_path),
             "proof_path": str(proof_path),
             "worktree_branch": sandbox.branch_name,
+            "roster": roster,
         }
 
     def apply_task(self, task_id: str) -> dict[str, Any]:
