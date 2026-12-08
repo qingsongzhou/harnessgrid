@@ -21,13 +21,13 @@ from .workflow.playbooks import list_playbooks
 
 INLINE_UI_META = {"ui": {"resourceUri": APP_HTML_URI}}
 CONSOLE_UI_META = {
-    "ui": {"resourceUri": APP_HTML_URI, "visibility": ["app"]},
+    "ui": {"resourceUri": APP_HTML_URI},
     "com.google.antigravity/ui": {
         "entrypoints": [{"type": "global", "title": "HarnessGrid"}],
     },
 }
 MONITOR_UI_META = {
-    "ui": {"resourceUri": APP_HTML_URI, "visibility": ["app"]},
+    "ui": {"resourceUri": APP_HTML_URI},
     "com.google.antigravity/ui": {
         "entrypoints": [{"type": "aux_pane", "title": "HarnessGrid"}],
     },
