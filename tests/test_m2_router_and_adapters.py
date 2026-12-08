@@ -187,6 +187,64 @@ class TestM2RouterAndAdapters(unittest.TestCase):
             self.assertTrue(payload["ok"])
             self.assertIn("harnesses", payload)
 
+    def test_subscription_strictly_outranks_metered_api_until_exhausted(self) -> None:
+        """Subscription-First, Metered-API-Last: healthy subscriptions always beat metered APIs in balanced/speed_first."""
+        with tempfile.TemporaryDirectory() as tmp:
+            db = StateDB(Path(tmp))
+            sub_route = RouteSpec(
+                node="local",
+                harness="codex",
+                account_id="codex_sub",
+                family="openai",
+                model="gpt-6.2-sol",
+                tier=ModelTier.BALANCED,
+                capabilities=("backend_code", "fast_edit"),
+                cost_mode=CostMode.SUBSCRIPTION_QUOTA,
+            )
+            metered_fast = RouteSpec(
+                node="local",
+                harness="dsh",
+                account_id="deepseek_api",
+                family="deepseek",
+                model="deepseek-v4-flash",
+                tier=ModelTier.ECONOMY_FAST,
+                capabilities=("backend_code", "fast_edit"),
+                cost_mode=CostMode.METERED_API,
+            )
+            db.upsert_route(sub_route)
+            db.upsert_route(metered_fast)
+
+            cfg = GridConfig(
+                routing=RoutingConfig(
+                    mode="auto",
+                    strategy="balanced",
+                    prefer_subscription_over_metered=True,
+                    preferred_families=("deepseek", "openai"),
+                )
+            )
+            selector = SmartSelector(cfg, db)
+            stage = StageRequirement(
+                stage_id="implement",
+                role_type="implementer",
+                required_capabilities=("backend_code",),
+            )
+            # Even when preferred_families puts deepseek first and strategy is speed_first, subscription still wins!
+            for strat in ("balanced", "speed_first", "quota_saver"):
+                ranked = selector.rank_routes(stage, strategy_override=strat)
+                self.assertEqual(ranked[0].route.route_id, sub_route.route_id, msg=f"failed for {strat}")
+                self.assertEqual(ranked[1].route.route_id, metered_fast.route_id)
+
+            # Once the subscription is in cooldown, metered API seamlessly steps in as backup
+            db.set_cooldown(
+                f"account:{sub_route.account_id}",
+                failure_class="rate_limit_429",
+                reason="quota exhausted",
+                reset_at="2099-01-01T00:00:00+00:00",
+            )
+            ranked_after = selector.rank_routes(stage, strategy_override="balanced")
+            self.assertEqual(len(ranked_after), 1)
+            self.assertEqual(ranked_after[0].route.route_id, metered_fast.route_id)
+
 
 if __name__ == "__main__":
     unittest.main()

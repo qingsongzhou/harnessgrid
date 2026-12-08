@@ -164,11 +164,15 @@ class SmartSelector:
                 )
             )
 
-        # Hard guarantee: when cross-family verification is active and diverse routes exist,
-        # diverse-family routes ALWAYS outrank same-family routes.
+        # Hard guarantees:
+        # 1. When cross-family verification is active and diverse routes exist, diverse families outrank same-family.
+        # 2. When prefer_subscription_over_metered is enabled, healthy subscription plans strictly outrank metered APIs
+        #    so zero-marginal-cost subscriptions are exhausted before paid per-token APIs step in as backup.
+        prefer_sub = self.config.routing.prefer_subscription_over_metered
         ranked.sort(
             key=lambda item: (
                 1 if (enforce_div and has_diverse_candidate and item.route.family not in excluded_set) else 0,
+                1 if (prefer_sub and item.route.cost_mode == CostMode.SUBSCRIPTION_QUOTA) else 0,
                 item.score,
                 item.route.route_id,
             ),

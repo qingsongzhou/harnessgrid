@@ -786,8 +786,9 @@ class WorkflowEngine:
                         )
                     sections.append(
                         "\n=== SYNTHESIS INSTRUCTIONS ===\n"
-                        "Compare consensus and divergences across all analysts above, resolve conflicts with clear trade-offs, "
-                        "and produce the final unified decision plan."
+                        "Synthesize directly from the independent analyst reports above—do NOT spend time re-scanning the repository.\n"
+                        "Compare consensus and divergences across all analysts, resolve conflicts with clear trade-offs, "
+                        "and output the final unified decision plan directly in Markdown."
                     )
                     prompt += "\n".join(sections)
                 if repair_feedback:
@@ -895,6 +896,11 @@ class WorkflowEngine:
                 if stage.role_type == "verifier" and resp and "VERDICT:FAIL" in resp.stdout.upper():
                     self.state_db.update_task(task_id, status="failed")
                     return {"task_id": task_id, "status": "failed", "error_code": "reviewer_rejected"}
+
+                # Persist full sanitized stage output to runs/<task_id>/stages/<stage_id>.md (never truncated)
+                if resp and (resp.stdout or "").strip():
+                    stages_dir = ensure_secure_dir(run_dir / "stages")
+                    atomic_write_text(stages_dir / f"{stage.stage_id}.md", sanitize_text(resp.stdout.strip()) + "\n")
 
                 stage_outputs[stage.stage_id] = sanitize_text(resp.stdout[:500] if resp else "OK")
                 completed.append(stage.stage_id)

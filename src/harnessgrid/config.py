@@ -38,6 +38,7 @@ class RoutingConfig:
     mode: str = "auto"
     strategy: str = "quota_saver"
     enforce_cross_family_review: bool = True
+    prefer_subscription_over_metered: bool = True
     auto_discover_harnesses: bool = True
     preferred_families: tuple[str, ...] = ()
     on_all_routes_exhausted: str = "wait_reset"
@@ -121,6 +122,7 @@ def parse_config_mapping(raw: Mapping[str, Any]) -> GridConfig:
         mode=mode,
         strategy=strategy,
         enforce_cross_family_review=bool(rt_raw.get("enforce_cross_family_review", True)),
+        prefer_subscription_over_metered=bool(rt_raw.get("prefer_subscription_over_metered", True)),
         auto_discover_harnesses=bool(rt_raw.get("auto_discover_harnesses", True)),
         preferred_families=tuple(x.strip() for x in prefs if x.strip()),
         on_all_routes_exhausted=exhausted,

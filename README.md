@@ -77,6 +77,7 @@ For engineers evaluating HarnessGrid's design, the core runtime is built in **ze
 - **Capability-Driven 4-Signal Routing (`SmartSelector`)**:
   - Dynamically probes installed local CLI harnesses and profiles models via declarative capability rules (`reasoning`, `architecture`, `frontend_ui`, `backend_code`, `verification`) — unseen future models automatically enter the pool with zero code changes.
   - Ranks routes using four orthogonal signals: capability/tier fit, routing strategy (`quota_saver` / `balanced` / `quality_first` / `speed_first`), live cooldown & local scoreboard telemetry, and **cross-family verification enforcement** (the verifier must belong to a different model family from the implementer whenever available).
+  - Enforces **Subscription-First, Metered-API-Last** (`prefer_subscription_over_metered = true` by default): healthy flat-rate subscription plans are strictly prioritized ahead of pay-per-token APIs, so paid APIs only step in as resilient backup when subscriptions hit limits or when explicitly pinned.
   - Supports explicit per-stage pinning (`--pin stage=route_id`) whenever you want deterministic control.
 - **Strict 3-Bucket Failure Classifier**:
   - `FAILOVER_ROUTE`: HTTP `429`, quota window exhaustion, expired plans, or transient network drops trigger per-account/per-route cooldowns and seamless failover (or `waiting_quota` checkpoint persistence until the earliest reset timestamp).

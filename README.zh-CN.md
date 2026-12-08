@@ -77,6 +77,7 @@ HarnessGrid 核心运行时基于 **零第三方依赖的纯 Python `>=3.11` 标
 - **四信号动态自主选路（`SmartSelector`）**：
   - 自动探测本机已装 CLI 执行器，并通过声明式能力规则（`reasoning`、`architecture`、`frontend_ui`、`backend_code`、`verification`）对模型自动画像；未来新发布模型无需改动代码即可入池参与调度。
   - 按四维信号实时排序：阶段能力与档位匹配、路由策略（`quota_saver` / `balanced` / `quality_first` / `speed_first`）、实时冷却表与本地历史表现记分板、以及**跨家族异构验收约束**（验收阶段自动排除实现阶段所用模型家族）。
+  - 默认内置**「订阅套餐优先，按量 API 垫底接力」硬原则**（`prefer_subscription_over_metered = true`）：所有健康可用的包月订阅通道严格排在按量付费 API 之前，确保先用满零边际成本的订阅额度，仅当订阅全部限流/冷却耗尽或显式 `--pin` 时才由按量 API 无缝顶班。
   - 同时支持通过 `--pin stage=route_id` 按阶段显式锁定模型，兼顾自动化与可控性。
 - **严格三桶故障分类器（3-Bucket Failure Isolation）**：
   - `FAILOVER_ROUTE`：仅对 `429` 限流、周期配额耗尽、套餐到期或瞬时网络故障触发账号/路由级冷却与自动故障转移；全部耗尽时按策略进入 `waiting_quota` 持久化检查点，到点可无损续跑。

@@ -365,6 +365,33 @@ class TestCouncilDecision(unittest.TestCase):
             self.assertIn("PRESERVED_ANALYST_C_REPORT", (run_dir / "council" / "analyst_c.md").read_text(encoding="utf-8"))
             self.assertIn("fatal_arg_error_analyst_a", (run_dir / "stage_errors.log").read_text(encoding="utf-8"))
 
+    def test_full_serial_stage_output_persisted_without_truncation(self) -> None:
+        """Serial stages (e.g. research_ops) persist full stdout >500 chars to stages/<stage_id>.md."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work = root / "notes"
+            work.mkdir()
+            db = StateDB(root / "state")
+            _seed_three_families(db)
+            cfg = GridConfig(routing=RoutingConfig(mode="auto"))
+            long_marker = "END_OF_LONG_REPORT_MARKER_9999"
+            long_body = ("A" * 1200) + "\n" + long_marker
+
+            def handler(req: HarnessRequest, _attempt: int) -> HarnessResponse:
+                return HarnessResponse(
+                    exit_code=0,
+                    stdout=f"# {req.stage_id}\n{long_body}",
+                    stderr="",
+                    requested_model=req.route.model,
+                )
+
+            engine = WorkflowEngine(cfg, db, adapters={"mock": MockHarnessAdapter(handler)})
+            res = engine.run_task(goal="Long research", workspace_path=work, playbook_id="research_ops")
+            self.assertEqual(res["status"], "ready_to_apply")
+            run_dir = Path(res["deliverables_path"]).parent
+            outline_md = (run_dir / "stages" / "outline.md").read_text(encoding="utf-8")
+            self.assertIn(long_marker, outline_md)
+
 
 if __name__ == "__main__":
     unittest.main()

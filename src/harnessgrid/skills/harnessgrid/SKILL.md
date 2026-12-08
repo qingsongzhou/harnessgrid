@@ -51,7 +51,8 @@ Use this skill whenever the user mentions **HarnessGrid** / **`hgrid`**, asks to
   - For **`code_strict` / `app_builder` / `research_ops`**: explicitly list which model is assigned to architecture/design, implementation, and cross-family verification.
 - **Report runtime events honestly**: if a route fails over (`route_failover`), triggers quorum degradation (`council_quorum_degraded`), or fails (`stage_failed`), surface the exact affected stage, model, and reason to the user. Never present a host fallback as a completed HarnessGrid multi-model run.
 
-## 5. Safety Rules
+## 5. Safety & Cost Rules
 
+- **Subscription-First, Metered-API-Last**: Always let HarnessGrid exhaust healthy subscription plans (`subscription_oauth`) before falling back to paid per-token APIs (`metered_api`, e.g., direct DeepSeek API). Only pin a metered API explicitly if the user specifically requests it.
 - Never hardcode model IDs unless the user explicitly names them; let HarnessGrid's autonomous `SmartSelector` choose across available families and fail over on `429`.
 - Never auto-apply sandbox changes without presenting the verification summary (`verdict`, `files_changed`, `failovers`, or `decision.md`) to the user first unless explicitly authorized.
