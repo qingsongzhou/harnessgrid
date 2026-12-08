@@ -396,17 +396,29 @@
       const routing = (d && d.routing) || {};
       const existing = (routing[group] && routing[group][slot]) || [];
       if (existing.length) return existing.slice();
-      const routes = (d && d.routes) || [];
-      const usable = routes.filter(r => r.usable).map(r => r.model);
-      const uniq = [...new Set(usable)];
-      if (!uniq.length) return [];
-      if (group === "council_chains") {
-        const idxMap = { analyst_a: 0, analyst_b: 1, analyst_c: 2, decision: 0 };
-        const start = idxMap[slot] || 0;
-        const rotated = uniq.slice(start).concat(uniq.slice(0, start));
-        return rotated.slice(0, 3);
+      const preview = (d && d.route_preview) || {};
+      if (group === "role_chains" && Array.isArray(preview[slot]) && preview[slot].length) {
+        return [...new Set(preview[slot].map(x => x.model))].slice(0, 4);
       }
-      return uniq.slice(0, 3);
+      const archList = (Array.isArray(preview.architect) && preview.architect.length)
+        ? preview.architect
+        : ((d && d.routes) || []).filter(r => r.usable);
+      if (group === "council_chains" && archList.length) {
+        // Pick distinct families for A/B/C by default
+        const distinct = [];
+        const seenFam = new Set();
+        for (const item of archList) {
+          if (!seenFam.has(item.family)) {
+            seenFam.add(item.family);
+            distinct.push(item.model);
+          }
+        }
+        const fallbackPool = [...new Set(archList.map(x => x.model))];
+        const idxMap = { analyst_a: 0, analyst_b: 1, analyst_c: 2, decision: 0 };
+        const primary = distinct[idxMap[slot] || 0] || fallbackPool[0];
+        return [primary].concat(fallbackPool.filter(m => m !== primary)).slice(0, 3);
+      }
+      return [...new Set(((d && d.routes) || []).filter(r => r.usable).map(r => r.model))].slice(0, 3);
     }
 
     function renderChainEditorBlock(d, group, slots, title) {

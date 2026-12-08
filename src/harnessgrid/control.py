@@ -368,13 +368,20 @@ class ControlService:
     def _route_preview(self) -> dict[str, list[dict[str, Any]]]:
         selector = SmartSelector(self.config, self.state_db)
         previews: dict[str, list[dict[str, Any]]] = {}
+        impl_family: str | None = None
         for role in ("architect", "implementer", "verifier"):
+            caps = ("reasoning", "architecture") if role == "architect" else (("backend_code",) if role == "implementer" else ("verification",))
+            ex_fams = (impl_family,) if (role == "verifier" and impl_family) else ()
             stage = StageRequirement(
                 stage_id=f"preview_{role}",
                 role_type=role,
+                required_capabilities=caps,
                 preferred_tier=ModelTier.FLAGSHIP if role == "architect" else ModelTier.BALANCED,
+                exclude_families=ex_fams,
             )
             ranked = selector.rank_routes(stage)
+            if role == "implementer" and ranked:
+                impl_family = ranked[0].route.family
             previews[role] = [
                 {
                     "route_id": item.route.route_id,
