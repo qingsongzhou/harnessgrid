@@ -32,6 +32,13 @@ def mcp_config_snippet(*, ui_always: bool = False) -> dict[str, Any]:
     }
     if ui_always:
         server_cfg["env"] = {"HGRID_MCP_UI": "always"}
+        server_cfg["tools"] = {
+            "hgrid_capabilities": {"eager": True},
+            "hgrid_run": {"eager": True},
+            "hgrid_status": {"eager": True},
+            "hgrid_apply": {"eager": True},
+            "hgrid_rollback": {"eager": True},
+        }
     return {"mcpServers": {"harnessgrid": server_cfg}}
 
 
@@ -54,7 +61,7 @@ def _install_antigravity_plugin(
         return {"target": "antigravity_plugin", "path": str(plugin_dir), "action": "skip_unmanaged"}
 
     if not dry_run:
-        (plugin_dir / "skills" / "harnessgrid").mkdir(parents=True, exist_ok=True)
+        plugin_dir.mkdir(parents=True, exist_ok=True)
         (plugin_dir / "assets").mkdir(parents=True, exist_ok=True)
 
         plugin_json = {
@@ -72,7 +79,15 @@ def _install_antigravity_plugin(
             json.dumps(mcp_config_snippet(ui_always=True), ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8",
         )
-        (plugin_dir / "skills" / "harnessgrid" / "SKILL.md").write_text(skill_text, encoding="utf-8")
+        # Avoid duplicate `/harnessgrid` skill when universal ~/.agents/skills/harnessgrid already exists
+        universal_skill = home / ".agents" / "skills" / "harnessgrid" / "SKILL.md"
+        plugin_skills_dir = plugin_dir / "skills"
+        if universal_skill.is_file():
+            if plugin_skills_dir.exists():
+                shutil.rmtree(plugin_skills_dir, ignore_errors=True)
+        else:
+            (plugin_skills_dir / "harnessgrid").mkdir(parents=True, exist_ok=True)
+            (plugin_skills_dir / "harnessgrid" / "SKILL.md").write_text(skill_text, encoding="utf-8")
         (plugin_dir / "assets" / "logo.svg").write_text(LOGO_SVG, encoding="utf-8")
         marker.write_text(f"managed_by=harnessgrid\ninstalled_at={timestamp}\n", encoding="utf-8")
 

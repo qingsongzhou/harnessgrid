@@ -23,9 +23,11 @@ Use this skill whenever the user mentions **HarnessGrid** / **`hgrid`**, asks to
 | `research_ops` | Outline -> Draft (Folder Sandbox) -> Fact-Check | Non-code folders, reports, PM/ops documents |
 | `council_decision` | **Parallel blind `analyst_a`, `analyst_b`, `analyst_c` -> Synthesizer `decision` (D)** | Architecture trade-offs, product/strategy decisions needing 3 independent perspectives before D decides |
 
-## 3. Running Workflows via MCP (Preferred) or CLI
+## 3. Running Workflows via MCP (Preferred — Renders Interactive UI Card!) or CLI
 
-1. **MCP Tools (`hgrid mcp`)**:
+> **IMPORTANT**: Whenever `harnessgrid` / `harnessgrid_harnessgrid` MCP tools (`hgrid_run`, `hgrid_status`, `hgrid_capabilities`, `hgrid_apply`, `hgrid_rollback`) are available in the host (e.g. Antigravity), **ALWAYS call the MCP tools instead of shell `hgrid ...`**. Calling MCP `hgrid_run` / `hgrid_status` automatically renders the interactive **HarnessGrid MCP App card** inline in the conversation; running shell `hgrid` via `run_command` only prints plain terminal text and will NOT open the UI card!
+
+1. **MCP Tools (`hgrid mcp` / `harnessgrid_harnessgrid`)**:
    - Call `hgrid_run(goal=..., workspace_path=..., playbook=..., design_context=..., strategy=..., pinned_routes=...)`.
    - For **A/B/C -> D Council Mode**:
      - Default diverse families (no pinned models): `hgrid_run(playbook="council_decision", goal=..., workspace_path=...)` — HarnessGrid automatically spreads `analyst_a`, `analyst_b`, `analyst_c` across distinct model families in parallel (none sees the others' output), then feeds all 3 reports to `decision` (D).
