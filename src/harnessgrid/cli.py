@@ -90,7 +90,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("mcp", help="Run JSON-RPC 2.0 stdio MCP Server")
 
-    p_conn = sub.add_parser("connect", help="Install or uninstall unified HarnessGrid Skill & MCP config")
+    p_conn = sub.add_parser("connect", help="Install or uninstall unified HarnessGrid Skill & Antigravity Plugin")
+    p_conn.add_argument(
+        "--target",
+        default="skills",
+        choices=["skills", "antigravity-plugin", "all"],
+        help="Target integration bundle to install or uninstall",
+    )
     p_conn.add_argument("--dry-run", action="store_true")
     p_conn.add_argument("--uninstall", action="store_true")
     p_conn.add_argument("--home", default=None, help="Override target HOME directory (useful for testing)")
@@ -121,7 +127,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "connect":
         home_override = Path(args.home) if args.home else None
-        res = connect_local_hosts(home_dir=home_override, dry_run=args.dry_run, uninstall=args.uninstall)
+        res = connect_local_hosts(
+            home_dir=home_override,
+            target=args.target,
+            dry_run=args.dry_run,
+            uninstall=args.uninstall,
+        )
         if args.json:
             print(json.dumps(res, ensure_ascii=False, indent=2))
         else:

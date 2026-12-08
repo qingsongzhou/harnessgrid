@@ -1,18 +1,38 @@
-"""Zero-dependency JSON-RPC 2.0 stdio MCP Server for Antigravity, Cursor, Orca, Codex, and Claude Code."""
+"""Zero-dependency JSON-RPC 2.0 stdio MCP Server with SEP-1865 MCP App UI support."""
 
 from __future__ import annotations
 
 import json
+import os
 import sys
+import threading
 from pathlib import Path
 from typing import Any, Mapping, TextIO
 
 from . import __version__
 from .config import GridConfig
+from .control import ControlService, MAX_MCP_PAYLOAD_BYTES, enforce_response_size_guard
 from .router.discovery import probe_local_harnesses, sync_discovered_routes
 from .router.state_db import StateDB
+from .security import sanitize_text
+from .ui_assets import APP_HTML_MIME, APP_HTML_URI, load_app_html
 from .workflow.engine import WorkflowEngine
 from .workflow.playbooks import list_playbooks
+
+INLINE_UI_META = {"ui": {"resourceUri": APP_HTML_URI}}
+CONSOLE_UI_META = {
+    "ui": {"resourceUri": APP_HTML_URI, "visibility": ["app"]},
+    "com.google.antigravity/ui": {
+        "entrypoints": [{"type": "global", "title": "HarnessGrid"}],
+    },
+}
+MONITOR_UI_META = {
+    "ui": {"resourceUri": APP_HTML_URI, "visibility": ["app"]},
+    "com.google.antigravity/ui": {
+        "entrypoints": [{"type": "aux_pane", "title": "HarnessGrid"}],
+    },
+}
+APP_ONLY_META = {"ui": {"visibility": ["app"]}}
 
 TOOLS_MANIFEST: list[dict[str, Any]] = [
     {
@@ -36,10 +56,11 @@ TOOLS_MANIFEST: list[dict[str, Any]] = [
                 },
                 "design_context": {"type": "string"},
                 "strategy": {"type": "string"},
+                "async_mode": {"type": "string", "enum": ["auto", "true", "false"], "default": "auto"},
                 "pinned_routes": {
                     "type": "object",
                     "additionalProperties": {"type": "string"},
-                    "description": "Optional stage_id -> route_id overrides (e.g. analyst_a/analyst_b/analyst_c/decision or design/implement/verify).",
+                    "description": "Optional stage_id -> route_id overrides.",
                 },
                 "check_command": {"type": "array", "items": {"type": "string"}},
             },
@@ -74,6 +95,142 @@ TOOLS_MANIFEST: list[dict[str, Any]] = [
     },
 ]
 
+UI_TOOLS_MANIFEST: list[dict[str, Any]] = [
+    {
+        "name": "hgrid_ui_open_console",
+        "title": "HarnessGrid",
+        "description": "Open the global HarnessGrid control plane (pool, rosters, budgets, backups).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"tab": {"type": "string", "enum": ["rosters", "pool"]}},
+        },
+        "_meta": CONSOLE_UI_META,
+    },
+    {
+        "name": "hgrid_ui_open_monitor",
+        "title": "HarnessGrid Monitor",
+        "description": "Open the read-only HarnessGrid side-pane task monitor.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"task_id": {"type": "string"}},
+        },
+        "_meta": MONITOR_UI_META,
+    },
+    {
+        "name": "hgrid_ui_poll_events",
+        "description": "App-only incremental cursor polling for task events.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["task_id"],
+            "properties": {
+                "task_id": {"type": "string"},
+                "after_seq": {"type": "integer", "default": 0},
+                "limit": {"type": "integer", "default": 100},
+            },
+        },
+        "_meta": APP_ONLY_META,
+    },
+    {
+        "name": "hgrid_ui_read_artifact",
+        "description": "App-only chunked reader for analyst/decision/proof/diff artifacts.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["task_id", "artifact"],
+            "properties": {
+                "task_id": {"type": "string"},
+                "artifact": {"type": "string"},
+                "offset_bytes": {"type": "integer", "default": 0},
+                "max_bytes": {"type": "integer", "default": 131072},
+            },
+        },
+        "_meta": APP_ONLY_META,
+    },
+    {
+        "name": "hgrid_ui_patch_config",
+        "description": "App-only whitelist atomic TOML config patcher with etag optimistic locking.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["expected_etag", "patch"],
+            "properties": {
+                "expected_etag": {"type": "string"},
+                "patch": {"type": "object"},
+            },
+        },
+        "_meta": APP_ONLY_META,
+    },
+    {
+        "name": "hgrid_ui_run_smoke",
+        "description": "App-only tiered smoke check (subscription_only by default).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "scope": {"type": "string", "default": "subscription_only"},
+                "route_ids": {"type": "array", "items": {"type": "string"}},
+                "allow_metered_cost": {"type": "boolean", "default": False},
+            },
+        },
+        "_meta": APP_ONLY_META,
+    },
+    {
+        "name": "hgrid_ui_task_action",
+        "description": "App-only deterministic task action (preview_apply, apply, rollback, spawn_code_strict).",
+        "inputSchema": {
+            "type": "object",
+            "required": ["action", "task_id"],
+            "properties": {
+                "action": {"type": "string"},
+                "task_id": {"type": "string"},
+                "expected_artifact_sha256": {"type": "string"},
+                "idempotency_key": {"type": "string"},
+            },
+        },
+        "_meta": APP_ONLY_META,
+    },
+]
+
+RESOURCES_MANIFEST: list[dict[str, Any]] = [
+    {
+        "uri": APP_HTML_URI,
+        "name": "HarnessGrid Console App",
+        "description": "Self-contained SEP-1865 interactive UI for HarnessGrid.",
+        "mimeType": APP_HTML_MIME,
+        "_meta": {"ui": {"prefersBorder": False}},
+    }
+]
+
+
+UI_EXTENSION_KEYS = frozenset(
+    {
+        "io.modelcontextprotocol/ui",
+        "com.google.antigravity/ui",
+        "mcp-app-ui",
+        "ext-apps",
+    }
+)
+
+
+def _client_supports_ui(init_params: Mapping[str, Any]) -> bool:
+    env_mode = os.environ.get("HGRID_MCP_UI", "auto").strip().lower()
+    if env_mode == "always":
+        return True
+    if env_mode == "never":
+        return False
+    caps = init_params.get("capabilities") or {}
+    if not isinstance(caps, Mapping):
+        return False
+    for key in ("experimental", "extensions"):
+        sub = caps.get(key)
+        if isinstance(sub, Mapping):
+            for ext_key in sub.keys():
+                if str(ext_key).strip().lower() in UI_EXTENSION_KEYS:
+                    return True
+    client_info = init_params.get("clientInfo") or {}
+    if isinstance(client_info, Mapping):
+        cname = str(client_info.get("name", "")).lower()
+        if "antigravity" in cname:
+            return True
+    return False
+
 
 class HarnessGridMCPServer:
     def __init__(
@@ -82,25 +239,52 @@ class HarnessGridMCPServer:
         state_db: StateDB,
         *,
         engine: WorkflowEngine | None = None,
+        config_path: Path | None = None,
+        ui_enabled: bool | None = None,
     ) -> None:
         self.config = config
         self.state_db = state_db
         self.engine = engine or WorkflowEngine(config, state_db)
+        self.control = ControlService(config, state_db, engine=self.engine, config_path=config_path)
+        env_mode = os.environ.get("HGRID_MCP_UI", "auto").strip().lower()
+        if ui_enabled is not None:
+            self.ui_enabled = ui_enabled
+        elif env_mode == "always":
+            self.ui_enabled = True
+        else:
+            self.ui_enabled = False
+
+    def _tools_for_client(self) -> list[dict[str, Any]]:
+        if not self.ui_enabled:
+            return TOOLS_MANIFEST
+        enriched: list[dict[str, Any]] = []
+        for tool in TOOLS_MANIFEST:
+            item = dict(tool)
+            if item["name"] in {"hgrid_run", "hgrid_status"}:
+                item["_meta"] = INLINE_UI_META
+            enriched.append(item)
+        enriched.extend(UI_TOOLS_MANIFEST)
+        return enriched
 
     def _call_tool(self, name: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
         if name == "hgrid_capabilities":
             probed = probe_local_harnesses()
             synced = sync_discovered_routes(self.config, self.state_db, probe_report=probed)
-            return {
-                "version": __version__,
-                "routing_mode": self.config.routing.mode,
-                "strategy": self.config.routing.strategy,
-                "playbooks": [p.playbook_id for p in list_playbooks()],
-                "usable_routes": [r.route_id for r in synced if r.usable],
-            }
+            return enforce_response_size_guard(
+                {
+                    "version": __version__,
+                    "routing_mode": self.config.routing.mode,
+                    "strategy": self.config.routing.strategy,
+                    "prefer_subscription_over_metered": self.config.routing.prefer_subscription_over_metered,
+                    "playbooks": [p.playbook_id for p in list_playbooks()],
+                    "usable_routes": [r.route_id for r in synced if r.usable],
+                }
+            )
 
         if name == "hgrid_run":
-            return self.engine.run_task(
+            async_mode = str(arguments.get("async_mode", "auto"))
+            run_async = async_mode == "true" or (async_mode == "auto" and self.ui_enabled)
+            run_kwargs = dict(
                 goal=str(arguments["goal"]),
                 workspace_path=str(arguments["workspace_path"]),
                 playbook_id=str(arguments.get("playbook", "code_strict")),
@@ -109,6 +293,33 @@ class HarnessGridMCPServer:
                 pinned_routes=arguments.get("pinned_routes"),
                 check_command=arguments.get("check_command"),
             )
+            if run_async:
+                started_box: dict[str, Any] = {}
+                ready_ev = threading.Event()
+
+                def _bg() -> None:
+                    res = self.engine.run_task(**run_kwargs)
+                    started_box["final"] = res
+                    ready_ev.set()
+
+                th = threading.Thread(target=_bg, daemon=True)
+                th.start()
+                ready_ev.wait(timeout=0.35)
+                if "final" in started_box:
+                    return enforce_response_size_guard({"view": "run", **started_box["final"]})
+                recent = self.control._list_recent_tasks(1)
+                tid = recent[0]["task_id"] if recent else "pending"
+                return enforce_response_size_guard(
+                    {
+                        "view": "run",
+                        "task_id": tid,
+                        "playbook_id": run_kwargs["playbook_id"],
+                        "status": "running",
+                        "last_seq": 0,
+                    }
+                )
+            res = self.engine.run_task(**run_kwargs)
+            return enforce_response_size_guard({"view": "run", **res})
 
         if name == "hgrid_status":
             task_id = str(arguments["task_id"])
@@ -122,19 +333,71 @@ class HarnessGridMCPServer:
                 deliverables = json.loads(deliv_path.read_text(encoding="utf-8"))
                 decision_file = deliv_path.parent / "council" / "decision.md"
                 if decision_file.is_file():
-                    council_decision_md = decision_file.read_text(encoding="utf-8")
-            return {
-                "task": task,
-                "deliverables": deliverables,
-                "council_decision_markdown": council_decision_md,
-                "events": self.state_db.list_events(task_id),
-            }
+                    council_decision_md = decision_file.read_text(encoding="utf-8")[:65536]
+            events = self.state_db.list_events(task_id)[-100:]
+            return enforce_response_size_guard(
+                {
+                    "view": "decision" if council_decision_md else "run",
+                    "task_id": task_id,
+                    "status": task["status"],
+                    "playbook_id": task["playbook_id"],
+                    "task": task,
+                    "deliverables": deliverables,
+                    "council_decision_markdown": council_decision_md,
+                    "council_decision_summary": (council_decision_md[:1200] if council_decision_md else None),
+                    "events": events,
+                    "last_seq": events[-1]["seq"] if events else 0,
+                }
+            )
 
         if name == "hgrid_apply":
-            return self.engine.apply_task(str(arguments["task_id"]))
+            return enforce_response_size_guard(self.engine.apply_task(str(arguments["task_id"])))
 
         if name == "hgrid_rollback":
-            return self.engine.rollback_task(str(arguments["task_id"]))
+            return enforce_response_size_guard(self.engine.rollback_task(str(arguments["task_id"])))
+
+        # --- UI / App-only tools (guarded by ui_enabled or explicit call) ---
+        if name == "hgrid_ui_open_console":
+            return self.control.get_console_snapshot(tab=arguments.get("tab"))
+
+        if name == "hgrid_ui_open_monitor":
+            return self.control.get_monitor_snapshot(task_id=arguments.get("task_id"))
+
+        if name == "hgrid_ui_poll_events":
+            return self.control.poll_events(
+                task_id=str(arguments["task_id"]),
+                after_seq=int(arguments.get("after_seq", 0)),
+                limit=int(arguments.get("limit", 100)),
+            )
+
+        if name == "hgrid_ui_read_artifact":
+            return self.control.read_artifact(
+                task_id=str(arguments["task_id"]),
+                artifact=str(arguments["artifact"]),
+                offset_bytes=int(arguments.get("offset_bytes", 0)),
+                max_bytes=int(arguments.get("max_bytes", 131072)),
+            )
+
+        if name == "hgrid_ui_patch_config":
+            return self.control.patch_config(
+                expected_etag=str(arguments["expected_etag"]),
+                patch=arguments["patch"],
+            )
+
+        if name == "hgrid_ui_run_smoke":
+            return self.control.run_smoke(
+                scope=str(arguments.get("scope", "subscription_only")),
+                route_ids=arguments.get("route_ids"),
+                allow_metered_cost=bool(arguments.get("allow_metered_cost", False)),
+            )
+
+        if name == "hgrid_ui_task_action":
+            return self.control.task_action(
+                action=str(arguments["action"]),
+                task_id=str(arguments["task_id"]),
+                expected_artifact_sha256=arguments.get("expected_artifact_sha256"),
+                idempotency_key=arguments.get("idempotency_key"),
+            )
 
         raise ValueError(f"Unknown MCP tool: {name}")
 
@@ -146,39 +409,94 @@ class HarnessGridMCPServer:
             return None
 
         if method == "initialize":
+            params = msg.get("params") or {}
+            if isinstance(params, Mapping) and not self.ui_enabled:
+                self.ui_enabled = _client_supports_ui(params)
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "result": {
                     "protocolVersion": "2024-11-05",
                     "serverInfo": {"name": "harnessgrid", "version": __version__},
-                    "capabilities": {"tools": {}},
+                    "capabilities": {"tools": {}, "resources": {}},
+                },
+            }
+
+        if method == "resources/list":
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"resources": RESOURCES_MANIFEST}}
+
+        if method == "resources/read":
+            params = msg.get("params") or {}
+            uri = str(params.get("uri", ""))
+            if uri != APP_HTML_URI:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32602, "message": f"Unknown resource URI: {uri}"},
+                }
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "contents": [
+                        {
+                            "uri": APP_HTML_URI,
+                            "mimeType": APP_HTML_MIME,
+                            "text": load_app_html(),
+                        }
+                    ]
                 },
             }
 
         if method == "tools/list":
-            return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS_MANIFEST}}
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": self._tools_for_client()}}
 
         if method == "tools/call":
             params = msg.get("params") or {}
             tool_name = str(params.get("name", ""))
             args = params.get("arguments") or {}
             try:
-                data = self._call_tool(tool_name, args)
-                return {
+                data = enforce_response_size_guard(self._call_tool(tool_name, args))
+                # Keep wire envelope strictly <= MAX_MCP_PAYLOAD_BYTES (512 KiB)
+                compact_text = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+                envelope: dict[str, Any] = {
                     "jsonrpc": "2.0",
                     "id": req_id,
                     "result": {
-                        "content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False, indent=2)}],
+                        "content": [{"type": "text", "text": compact_text}],
+                        "structuredContent": data,
                         "isError": False,
                     },
                 }
+                wire_len = len(json.dumps(envelope, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+                if wire_len > MAX_MCP_PAYLOAD_BYTES:
+                    # Keep structuredContent intact (already <= 512 KiB) and summarize text content
+                    summary_obj = {
+                        "ok": data.get("ok", True),
+                        "view": data.get("view"),
+                        "task_id": data.get("task_id"),
+                        "status": data.get("status"),
+                        "truncated_text_summary": True,
+                    }
+                    envelope["result"]["content"] = [
+                        {"type": "text", "text": json.dumps(summary_obj, ensure_ascii=False)}
+                    ]
+                    if len(json.dumps(envelope, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) > MAX_MCP_PAYLOAD_BYTES:
+                        fallback = {
+                            "ok": False,
+                            "error": "response_payload_too_large",
+                            "max_bytes": MAX_MCP_PAYLOAD_BYTES,
+                        }
+                        envelope["result"]["content"] = [{"type": "text", "text": json.dumps(fallback)}]
+                        envelope["result"]["structuredContent"] = fallback
+                return envelope
             except Exception as exc:
+                safe_err = sanitize_text(str(exc))
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
                     "result": {
-                        "content": [{"type": "text", "text": json.dumps({"error": str(exc)}, ensure_ascii=False)}],
+                        "content": [{"type": "text", "text": json.dumps({"error": safe_err}, ensure_ascii=False)}],
                         "isError": True,
                     },
                 }

@@ -763,6 +763,20 @@ class WorkflowEngine:
 
             for attempt in range(1, max_attempts + 1):
                 prompt = f"Goal: {plan_payload['goal']}\nStage: {stage.stage_id} ({stage.role_type})"
+                if has_frozen_design and (run_dir / "frozen_design.json").is_file():
+                    try:
+                        fd_obj = json.loads((run_dir / "frozen_design.json").read_text(encoding="utf-8"))
+                        fd_content = str(fd_obj.get("content", "")).strip()
+                        if fd_content:
+                            prompt += f"\n\n=== FROZEN DESIGN CONTEXT ===\n{fd_content[:12000]}"
+                    except Exception:
+                        pass
+                if stage.role_type == "verifier":
+                    prompt += (
+                        "\n\n=== VERIFICATION CONTRACT ===\n"
+                        "Inspect the workspace diff and verify against the goal/frozen design. "
+                        "You MUST include either `VERDICT:PASS` or `VERDICT:FAIL` in your response."
+                    )
                 if stage.collect_from_group and stage.collect_from_group in group_outputs:
                     collected = group_outputs[stage.collect_from_group]
                     sections = [
@@ -892,10 +906,12 @@ class WorkflowEngine:
                         self.state_db.update_task(task_id, status="failed")
                         return {"task_id": task_id, "status": "failed", "error_code": "acceptance_test_failed"}
 
-                # Verifier stage: check if reviewer explicitly returned FAIL
-                if stage.role_type == "verifier" and resp and "VERDICT:FAIL" in resp.stdout.upper():
-                    self.state_db.update_task(task_id, status="failed")
-                    return {"task_id": task_id, "status": "failed", "error_code": "reviewer_rejected"}
+                # Verifier stage: check if reviewer explicitly returned FAIL (English or Chinese rejection)
+                if stage.role_type == "verifier" and resp:
+                    ver_upper = resp.stdout.upper()
+                    if "VERDICT:FAIL" in ver_upper or "验收未通过" in resp.stdout or "不通过" in resp.stdout[:300]:
+                        self.state_db.update_task(task_id, status="failed")
+                        return {"task_id": task_id, "status": "failed", "error_code": "reviewer_rejected"}
 
                 # Persist full sanitized stage output to runs/<task_id>/stages/<stage_id>.md (never truncated)
                 if resp and (resp.stdout or "").strip():

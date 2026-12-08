@@ -1,0 +1,520 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>HarnessGrid Console</title>
+  <style>
+    :root {
+      --bg-canvas: #F7F8FA;
+      --bg-surface: #FFFFFF;
+      --bg-subtle: #F1F3F6;
+      --border-hairline: rgba(0, 0, 0, 0.08);
+      --border-strong: rgba(0, 0, 0, 0.14);
+      --text-primary: #18191B;
+      --text-secondary: #5A6069;
+      --text-muted: #8C929C;
+      --accent: #2563EB;
+      --accent-hover: #1D4ED8;
+      --dot-green: #16A34A;
+      --dot-amber: #D97706;
+      --dot-red: #DC2626;
+      --amber-tint: rgba(217, 119, 6, 0.09);
+      --sans: -apple-system, BlinkMacSystemFont, "Inter", "PingFang SC", sans-serif;
+      --mono: ui-monospace, "SF Mono", Menlo, monospace;
+    }
+    [data-theme="dark"] {
+      --bg-canvas: #141517;
+      --bg-surface: #1C1D21;
+      --bg-subtle: #23252A;
+      --border-hairline: rgba(255, 255, 255, 0.08);
+      --border-strong: rgba(255, 255, 255, 0.16);
+      --text-primary: #F2F3F5;
+      --text-secondary: #9CA2AC;
+      --text-muted: #686E78;
+      --accent: #3B82F6;
+      --accent-hover: #2563EB;
+      --dot-green: #22C55E;
+      --dot-amber: #F59E0B;
+      --dot-red: #EF4444;
+      --amber-tint: rgba(245, 158, 11, 0.12);
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; font-family: var(--sans); background: var(--bg-canvas); color: var(--text-primary);
+      font-size: 13px; line-height: 1.5; font-variant-numeric: tabular-nums;
+    }
+    .mono { font-family: var(--mono); }
+    .dot { width: 6px; height: 6px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
+    .dot-green { background: var(--dot-green); }
+    .dot-amber { background: var(--dot-amber); }
+    .dot-red { background: var(--dot-red); }
+    .dot-blue { background: var(--accent); }
+    .dot-muted { background: var(--text-muted); }
+    .btn-primary {
+      height: 30px; padding: 0 12px; border-radius: 7px; border: 0; background: var(--accent); color: #fff;
+      font-size: 12.5px; font-weight: 500; cursor: pointer; display: inline-flex; align-items: center; gap: 6px;
+    }
+    .btn-primary:hover { background: var(--accent-hover); }
+    .btn-primary:disabled { opacity: .45; cursor: not-allowed; }
+    .btn-secondary {
+      height: 30px; padding: 0 10px; border-radius: 7px; border: 1px solid var(--border-hairline);
+      background: transparent; color: var(--text-primary); font-size: 12.5px; font-weight: 500;
+      cursor: pointer; display: inline-flex; align-items: center; gap: 5px;
+    }
+    .btn-secondary:hover { background: var(--bg-subtle); }
+    .btn-tertiary {
+      border: 0; background: transparent; color: var(--text-secondary); padding: 4px 7px; border-radius: 6px;
+      font-size: 12px; font-weight: 500; cursor: pointer; display: inline-flex; align-items: center; gap: 4px;
+    }
+    .btn-tertiary:hover { color: var(--text-primary); background: var(--bg-subtle); }
+    .icon-btn {
+      width: 24px; height: 24px; border-radius: 5px; border: 0; background: transparent;
+      color: var(--text-secondary); cursor: pointer; display: grid; place-items: center; font-size: 12px;
+    }
+    .icon-btn:hover { background: var(--bg-subtle); color: var(--text-primary); }
+    .icon-btn:disabled { opacity: .3; cursor: not-allowed; }
+    .seg { display: inline-flex; padding: 3px; border-radius: 8px; background: var(--bg-subtle); border: 1px solid var(--border-hairline); }
+    .seg button {
+      border: 0; background: transparent; color: var(--text-secondary); padding: 4px 11px; border-radius: 6px;
+      font-size: 12px; font-weight: 500; cursor: pointer;
+    }
+    .seg button.active { background: var(--bg-surface); color: var(--text-primary); box-shadow: 0 1px 2px rgba(0,0,0,.08); }
+    .card { background: var(--bg-surface); border: 1px solid var(--border-hairline); border-radius: 12px; overflow: hidden; }
+    .pad { padding: 14px 16px; }
+    .hdr { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; }
+    .ftr { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 16px; border-top: 1px solid var(--border-hairline); }
+    .roster-2x2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 14px; }
+    .roster-cell { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
+    .drawer { background: var(--bg-subtle); border-top: 1px solid var(--border-hairline); padding: 12px 16px; }
+    .utabs { display: flex; gap: 16px; border-bottom: 1px solid var(--border-hairline); margin-bottom: 10px; }
+    .utab {
+      border: 0; background: transparent; color: var(--text-secondary); padding: 5px 2px 7px; font-size: 12.5px;
+      font-weight: 500; cursor: pointer; border-bottom: 2px solid transparent; margin-bottom: -1px;
+    }
+    .utab.active { color: var(--text-primary); border-bottom-color: var(--accent); font-weight: 600; }
+    .row {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      min-height: 46px; padding: 10px 16px; border-bottom: 1px solid var(--border-hairline);
+    }
+    .row:last-child { border-bottom: 0; }
+    .shell { max-width: 880px; margin: 0 auto; padding: 16px; }
+    .toggle { position: relative; width: 34px; height: 19px; display: inline-block; flex-shrink: 0; }
+    .toggle input { opacity: 0; width: 0; height: 0; }
+    .toggle span {
+      position: absolute; inset: 0; border-radius: 999px; background: var(--border-strong); cursor: pointer; transition: .15s;
+    }
+    .toggle span:before {
+      content: ""; position: absolute; width: 15px; height: 15px; left: 2px; top: 2px;
+      border-radius: 50%; background: #fff; transition: .15s;
+    }
+    .toggle input:checked + span { background: var(--accent); }
+    .toggle input:checked + span:before { transform: translateX(15px); }
+    pre.code {
+      margin: 0; padding: 10px 12px; border-radius: 8px; background: var(--bg-surface);
+      border: 1px solid var(--border-hairline); font-family: var(--mono); font-size: 11.5px;
+      white-space: pre-wrap; word-break: break-word; max-height: 260px; overflow-y: auto;
+    }
+    .toast {
+      position: fixed; right: 14px; bottom: 14px; background: var(--text-primary); color: var(--bg-surface);
+      padding: 8px 12px; border-radius: 8px; font-size: 12px; display: none; z-index: 99;
+    }
+    select.clean {
+      height: 30px; padding: 0 8px; border-radius: 7px; border: 1px solid var(--border-hairline);
+      background: var(--bg-surface); color: var(--text-primary); font-size: 12px;
+    }
+  </style>
+</head>
+<body>
+  <div id="root"><div class="shell" style="color:var(--text-muted);">正在连接 HarnessGrid 控制面…</div></div>
+  <div id="toast" class="toast"></div>
+
+  <script>
+    // --- Minimal SEP-1865 JSON-RPC postMessage Bridge (Zero external runtime deps) ---
+    class HostBridge {
+      constructor() {
+        this._nextId = 1;
+        this._pending = new Map();
+        this.hostCapabilities = {};
+        this.hostContext = {};
+        this.onToolResult = null;
+        window.addEventListener("message", (ev) => this._handleMessage(ev.data));
+      }
+      _post(msg) {
+        if (window.parent && window.parent !== window) {
+          window.parent.postMessage(msg, "*");
+        }
+      }
+      request(method, params = {}) {
+        const id = this._nextId++;
+        return new Promise((resolve, reject) => {
+          this._pending.set(id, { resolve, reject });
+          this._post({ jsonrpc: "2.0", id, method, params });
+          setTimeout(() => {
+            if (this._pending.has(id)) {
+              this._pending.delete(id);
+              reject(new Error("RPC timeout: " + method));
+            }
+          }, 20000);
+        });
+      }
+      notify(method, params = {}) {
+        this._post({ jsonrpc: "2.0", method, params });
+      }
+      _handleMessage(msg) {
+        if (!msg || typeof msg !== "object") return;
+        if (msg.id !== undefined && this._pending.has(msg.id)) {
+          const { resolve, reject } = this._pending.get(msg.id);
+          this._pending.delete(msg.id);
+          if (msg.error) reject(new Error(msg.error.message || "RPC error"));
+          else resolve(msg.result);
+          return;
+        }
+        if (msg.method === "ui/notifications/tool-result" && this.onToolResult) {
+          this.onToolResult(msg.params);
+        } else if (msg.method === "ui/notifications/host-context-changed" && msg.params) {
+          this.applyHostContext(msg.params);
+        }
+      }
+      applyHostContext(ctx) {
+        this.hostContext = Object.assign({}, this.hostContext, ctx || {});
+        if (ctx && ctx.theme) {
+          document.documentElement.dataset.theme = ctx.theme === "dark" ? "dark" : "light";
+        }
+      }
+      async connect() {
+        try {
+          const res = await this.request("ui/initialize", {
+            appInfo: { name: "HarnessGrid", version: "0.2.0" },
+            protocolVersion: "2026-01-26",
+            appCapabilities: {},
+          });
+          this.hostCapabilities = (res && res.hostCapabilities) || {};
+          if (res && res.hostContext) this.applyHostContext(res.hostContext);
+          this.notify("ui/notifications/initialized", {});
+        } catch (_) {
+          // Standalone fallback when opened outside MCP host
+        }
+      }
+      async callTool(name, args = {}) {
+        const res = await this.request("tools/call", { name, arguments: args });
+        if (res && res.structuredContent) return res.structuredContent;
+        if (res && Array.isArray(res.content) && res.content[0] && res.content[0].text) {
+          try { return JSON.parse(res.content[0].text); } catch (_) { return { text: res.content[0].text }; }
+        }
+        return res || {};
+      }
+      async sendMessage(text) {
+        if (!this.hostCapabilities || !this.hostCapabilities.message) return false;
+        await this.request("ui/message", { role: "user", content: [{ type: "text", text }] });
+        return true;
+      }
+    }
+
+    const bridge = new HostBridge();
+    const state = {
+      view: "console",
+      data: null,
+      consoleTab: "rosters",
+      expertOpen: false,
+      smokeText: "",
+      activeArtifact: "decision",
+      artifactCache: {},
+      pollTimer: null,
+    };
+
+    let toastTimer = null;
+    function showToast(msg) {
+      const el = document.getElementById("toast");
+      el.textContent = msg;
+      el.style.display = "block";
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => { el.style.display = "none"; }, 2800);
+    }
+
+    function esc(s) {
+      return String(s == null ? "" : s)
+        .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    }
+
+    function startPolling(taskId, afterSeq) {
+      stopPolling();
+      let seq = afterSeq || 0;
+      state.pollTimer = setInterval(async () => {
+        if (document.hidden) return;
+        try {
+          const res = await bridge.callTool("hgrid_ui_poll_events", { task_id: taskId, after_seq: seq, limit: 50 });
+          if (res && res.ok) {
+            seq = res.next_seq || seq;
+            if (state.data) {
+              state.data.status = res.status;
+              state.data.events = (state.data.events || []).concat(res.events || []);
+              state.data.artifacts_manifest = res.artifacts_manifest || state.data.artifacts_manifest;
+            }
+            render();
+            if (["ready_to_apply", "completed", "failed", "rolled_back"].includes(res.status)) {
+              stopPolling();
+            }
+          }
+        } catch (_) {}
+      }, 1800);
+    }
+    function stopPolling() {
+      if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; }
+    }
+
+    async function loadArtifact(taskId, artifact) {
+      state.activeArtifact = artifact;
+      const key = taskId + ":" + artifact;
+      if (!state.artifactCache[key]) {
+        state.artifactCache[key] = "加载中…";
+        render();
+        try {
+          const res = await bridge.callTool("hgrid_ui_read_artifact", { task_id: taskId, artifact });
+          state.artifactCache[key] = res.ok ? res.chunk_utf8 : ("未找到产物: " + (res.error || artifact));
+        } catch (err) {
+          state.artifactCache[key] = "拉取失败: " + err.message;
+        }
+      }
+      render();
+    }
+
+    async function patchConfig(patchObj, label) {
+      if (!state.data || !state.data.config_etag) return;
+      try {
+        const res = await bridge.callTool("hgrid_ui_patch_config", {
+          expected_etag: state.data.config_etag,
+          patch: patchObj,
+        });
+        if (!res.ok) {
+          showToast("更新失败: " + (res.error || "unknown"));
+          return;
+        }
+        state.data.config_etag = res.new_etag;
+        if (res.route_preview) state.data.route_preview = res.route_preview;
+        if (res.config_toml_redacted) state.data.config_toml_redacted = res.config_toml_redacted;
+        showToast("已保存: " + label);
+        render();
+      } catch (err) {
+        showToast("写入失败: " + err.message);
+      }
+    }
+
+    async function triggerTaskAction(action, taskId) {
+      try {
+        const res = await bridge.callTool("hgrid_ui_task_action", {
+          action,
+          task_id: taskId,
+          idempotency_key: action + "_" + taskId + "_" + Date.now(),
+        });
+        showToast(res.ok ? ("操作成功: " + action) : ("操作失败: " + (res.error || "")));
+        if (res.ok && res.task_status && state.data) {
+          state.data.status = res.task_status;
+          render();
+        }
+      } catch (err) {
+        showToast("执行异常: " + err.message);
+      }
+    }
+
+    function renderInlineCard(d) {
+      const taskId = d.task_id || (d.task && d.task.task_id) || "unknown";
+      const status = d.status || (d.task && d.task.status) || "running";
+      const roster = d.roster || [];
+      const dotCls = status === "failed" ? "dot-red" : (status === "running" ? "dot-blue" : "dot-green");
+      const canMsg = Boolean(bridge.hostCapabilities && bridge.hostCapabilities.message);
+      const artKey = taskId + ":" + state.activeArtifact;
+      const artBody = state.artifactCache[artKey] || d.council_decision_summary || d.headline || "点击上方 Tab 按需加载完整报告（零对话 Token）";
+
+      return `
+        <div class="shell" style="max-width:660px;padding:8px;">
+          <div class="card">
+            <div class="pad">
+              <div class="hdr">
+                <div style="display:flex;align-items:center;gap:8px;font-weight:600;">
+                  <span class="dot ${dotCls}"></span>
+                  <span>${esc(d.playbook_id || "HarnessGrid")} · <span class="mono">${esc(taskId)}</span></span>
+                </div>
+                <span style="font-size:12px;color:var(--text-secondary);">${esc(status)}</span>
+              </div>
+              ${roster.length ? `
+                <div class="roster-2x2" style="margin-bottom:10px;">
+                  ${roster.map(r => `
+                    <div class="roster-cell">
+                      <span style="font-size:11px;color:var(--text-muted);">${esc(r.stage_id)}</span>
+                      <span style="font-weight:500;">${esc(r.model)}</span>
+                      <span style="font-size:11px;color:var(--text-muted);">(${esc(r.harness)})</span>
+                    </div>`).join("")}
+                </div>` : ""}
+              <div class="utabs">
+                ${["decision", "analyst_a", "analyst_b", "analyst_c"].map(a => `
+                  <button class="utab ${state.activeArtifact === a ? "active" : ""}" onclick="window._loadArt('${esc(taskId)}','${a}')">${esc(a)}</button>
+                `).join("")}
+              </div>
+              <pre class="code">${esc(artBody)}</pre>
+            </div>
+            <div class="ftr">
+              <button class="btn-primary" onclick="window._taskAct('apply','${esc(taskId)}')">✓ Apply 采纳</button>
+              <div style="display:flex;gap:6px;">
+                <button class="btn-tertiary" onclick="window._taskAct('rollback','${esc(taskId)}')">Rollback</button>
+                ${canMsg ? `<button class="btn-tertiary" onclick="window._sendSummary('${esc(taskId)}')">发送摘要到对话</button>` : ""}
+              </div>
+            </div>
+          </div>
+        </div>`;
+    }
+
+    function renderMonitor(d) {
+      const task = d.active_task || {};
+      const events = d.events || [];
+      return `
+        <div class="shell" style="max-width:460px;padding:10px;">
+          <div class="card">
+            <div class="row" style="background:var(--bg-subtle);min-height:38px;padding:8px 14px;">
+              <span style="font-size:12px;"><span class="dot dot-green"></span> 订阅优先: ${d.pool_mini_bar && d.pool_mini_bar.prefer_subscription_over_metered ? "开" : "关"} · 冷却 ${d.pool_mini_bar ? d.pool_mini_bar.active_cooldowns : 0}</span>
+              <span style="font-size:11px;color:var(--text-muted);">只读监控</span>
+            </div>
+            <div class="pad">
+              <div class="hdr">
+                <strong>${esc(task.task_id || "暂无任务")}</strong>
+                <span style="font-size:12px;color:var(--text-secondary);">${esc(task.status || "")}</span>
+              </div>
+              ${events.map(ev => `
+                <div style="padding:6px 0;border-bottom:1px solid var(--border-hairline);font-size:12px;">
+                  <span class="mono" style="color:var(--text-muted);">#${ev.seq}</span> ${esc(ev.user_message)}
+                </div>`).join("") || `<div style="color:var(--text-muted);font-size:12px;">暂无事件</div>`}
+            </div>
+          </div>
+        </div>`;
+    }
+
+    function renderConsole(d) {
+      const routing = d.routing || {};
+      const fams = routing.preferred_families || [];
+      const accounts = d.accounts || [];
+      const budgets = d.budgets || [];
+      return `
+        <div class="shell">
+          <div class="hdr" style="margin-bottom:18px;">
+            <strong style="font-size:16px;">HarnessGrid <span style="font-size:11.5px;color:var(--text-muted);font-weight:400;">v${esc(d.version || "0.2.0")}</span></strong>
+            <div class="seg">
+              <button class="${state.consoleTab === "rosters" ? "active" : ""}" onclick="window._setTab('rosters')">默认排班</button>
+              <button class="${state.consoleTab === "pool" ? "active" : ""}" onclick="window._setTab('pool')">算力与额度</button>
+            </div>
+            <button class="btn-secondary" onclick="window._smokeSub()">健康探活 (¥0)</button>
+          </div>
+          ${state.smokeText ? `<div class="card pad" style="margin-bottom:14px;font-size:12px;">${esc(state.smokeText)}</div>` : ""}
+
+          ${state.consoleTab === "rosters" ? `
+            <div class="card" style="margin-bottom:18px;">
+              <div class="row">
+                <div>
+                  <div style="font-weight:500;">包月订阅优先，按量 API 垫底</div>
+                  <div style="font-size:12px;color:var(--text-secondary);">prefer_subscription_over_metered</div>
+                </div>
+                <label class="toggle"><input type="checkbox" ${routing.prefer_subscription_over_metered ? "checked" : ""} onchange="window._patchBool('prefer_subscription_over_metered', this.checked)" /><span></span></label>
+              </div>
+              <div class="row">
+                <div>
+                  <div style="font-weight:500;">校验席强制跨家族隔离</div>
+                  <div style="font-size:12px;color:var(--text-secondary);">enforce_cross_family_review</div>
+                </div>
+                <label class="toggle"><input type="checkbox" ${routing.enforce_cross_family_review ? "checked" : ""} onchange="window._patchBool('enforce_cross_family_review', this.checked)" /><span></span></label>
+              </div>
+              <div class="row">
+                <div>
+                  <div style="font-weight:500;">全局家族优先级</div>
+                  <div style="font-size:12px;color:var(--text-secondary);">${esc(fams.join(" → ") || "自动默认")}</div>
+                </div>
+              </div>
+            </div>` : `
+            <div class="card" style="margin-bottom:18px;">
+              ${budgets.map(b => `
+                <div class="row">
+                  <div><strong>${esc(b.account_id)}</strong> (${esc(b.currency)})</div>
+                  <div class="mono" style="font-size:12px;">已结算 ${b.settled} + 预留 ${b.reserved} / 上限 ${b.daily_budget ?? "∞"}</div>
+                </div>`).join("") || `<div class="row" style="color:var(--text-muted);">当前无按量 API 计费账号</div>`}
+            </div>
+            <div class="card" style="margin-bottom:18px;">
+              ${accounts.map(a => `
+                <div class="row">
+                  <div style="display:flex;align-items:center;gap:8px;">
+                    <span class="dot ${a.enabled ? "dot-green" : "dot-muted"}"></span>
+                    <div>
+                      <div style="font-weight:500;">${esc(a.account_id)} <span style="font-size:11.5px;color:var(--text-muted);">(${esc(a.harness)} · ${esc(a.credential_type)})</span></div>
+                      <div style="font-size:11.5px;color:var(--text-secondary);">${esc((a.models || []).join(", "))}</div>
+                    </div>
+                  </div>
+                  <label class="toggle"><input type="checkbox" ${a.enabled ? "checked" : ""} onchange="window._toggleAcc('${esc(a.account_id)}', this.checked)" /><span></span></label>
+                </div>`).join("")}
+            </div>`}
+
+          <div class="card">
+            <div class="row" style="cursor:pointer;" onclick="window._toggleExpert()">
+              <span style="font-size:12.5px;color:var(--text-secondary);">${state.expertOpen ? "▾" : "▸"} 高级与底层配置（config.toml 只读预览 · 备份）</span>
+              <span class="mono" style="font-size:11px;color:var(--text-muted);">etag: ${esc(d.config_etag || "-")}</span>
+            </div>
+            ${state.expertOpen ? `<div class="drawer"><pre class="code">${esc(d.config_toml_redacted || "")}</pre></div>` : ""}
+          </div>
+        </div>`;
+    }
+
+    function render() {
+      const root = document.getElementById("root");
+      if (!state.data) return;
+      if (state.view === "monitor") root.innerHTML = renderMonitor(state.data);
+      else if (state.view === "run" || state.view === "decision") root.innerHTML = renderInlineCard(state.data);
+      else root.innerHTML = renderConsole(state.data);
+    }
+
+    window._setTab = (t) => { state.consoleTab = t; render(); };
+    window._toggleExpert = () => { state.expertOpen = !state.expertOpen; render(); };
+    window._loadArt = (tid, art) => loadArtifact(tid, art);
+    window._taskAct = (act, tid) => triggerTaskAction(act, tid);
+    window._patchBool = (k, v) => {
+      if (state.data && state.data.routing) state.data.routing[k] = v;
+      patchConfig({ [k]: v }, k);
+    };
+    window._toggleAcc = (id, v) => patchConfig({ account_enabled: { [id]: v } }, id);
+    window._smokeSub = async () => {
+      state.smokeText = "正在探活包月订阅线路（¥0）…"; render();
+      try {
+        const res = await bridge.callTool("hgrid_ui_run_smoke", { scope: "subscription_only" });
+        const items = (res.results || []).map(r => `${r.ok ? "✓" : "✕"} ${r.route_id} (${r.latency_ms || 0}ms)`).join(" · ");
+        state.smokeText = items || "未发现可探活订阅路线";
+      } catch (err) {
+        state.smokeText = "探活失败: " + err.message;
+      }
+      render();
+    };
+    window._sendSummary = async (tid) => {
+      const ok = await bridge.sendMessage("请基于 HarnessGrid 任务 " + tid + " 的终审结论继续下一步。");
+      showToast(ok ? "已发送摘要到当前对话" : "当前全屏模式不支持发送对话消息");
+    };
+
+    bridge.onToolResult = (res) => {
+      const sc = (res && res.structuredContent) || res || {};
+      state.data = sc;
+      state.view = sc.view || (sc.task_id ? "run" : "console");
+      render();
+      if (sc.task_id && sc.status === "running") {
+        startPolling(sc.task_id, sc.last_seq || 0);
+      }
+    };
+
+    (async () => {
+      await bridge.connect();
+      if (!state.data) {
+        try {
+          const snap = await bridge.callTool("hgrid_ui_open_console", {});
+          if (snap && snap.ok) {
+            state.data = snap;
+            state.view = "console";
+            render();
+          }
+        } catch (_) {}
+      }
+    })();
+  </script>
+</body>
+</html>

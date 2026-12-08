@@ -38,6 +38,10 @@ class GenericCLIAdapter(HarnessAdapter):
             "write_mode": request.write_mode,
         }
         argv = [part.format(**mapping) for part in self.command_template]
+        # Grant non-interactive write permission in isolated sandbox_write stages for agy
+        if self.harness_name == "antigravity" and request.write_mode == "sandbox_write":
+            if "--dangerously-skip-permissions" not in argv:
+                argv.insert(1, "--dangerously-skip-permissions")
         env = build_clean_subprocess_env(request.extra_env)
         rc, stdout, stderr, duration_ms, _ = run_subprocess_isolated(
             argv,

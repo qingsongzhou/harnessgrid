@@ -42,6 +42,8 @@ class RoutingConfig:
     auto_discover_harnesses: bool = True
     preferred_families: tuple[str, ...] = ()
     on_all_routes_exhausted: str = "wait_reset"
+    role_chains: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    council_chains: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -118,6 +120,18 @@ def parse_config_mapping(raw: Mapping[str, Any]) -> GridConfig:
     prefs = rt_raw.get("preferred_families", ())
     if not isinstance(prefs, (list, tuple)) or not all(isinstance(x, str) for x in prefs):
         raise ConfigError("routing.preferred_families must be a list of strings")
+    def _parse_chains(raw_map: Any, label: str) -> dict[str, tuple[str, ...]]:
+        if not raw_map:
+            return {}
+        if not isinstance(raw_map, Mapping):
+            raise ConfigError(f"routing.{label} must be a table/object")
+        out: dict[str, tuple[str, ...]] = {}
+        for k, v in raw_map.items():
+            if not isinstance(v, (list, tuple)) or not all(isinstance(x, str) for x in v):
+                raise ConfigError(f"routing.{label}.{k} must be a list of strings")
+            out[str(k)] = tuple(x.strip() for x in v if x.strip())
+        return out
+
     routing = RoutingConfig(
         mode=mode,
         strategy=strategy,
@@ -126,6 +140,8 @@ def parse_config_mapping(raw: Mapping[str, Any]) -> GridConfig:
         auto_discover_harnesses=bool(rt_raw.get("auto_discover_harnesses", True)),
         preferred_families=tuple(x.strip() for x in prefs if x.strip()),
         on_all_routes_exhausted=exhausted,
+        role_chains=_parse_chains(rt_raw.get("role_chains"), "role_chains"),
+        council_chains=_parse_chains(rt_raw.get("council_chains"), "council_chains"),
     )
 
     ws_raw = raw.get("workspace") or {}
