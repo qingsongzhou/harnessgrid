@@ -217,6 +217,10 @@
       data: null,
       consoleTab: "rosters",
       expertOpen: false,
+      famOrderOpen: false,
+      openPlaybook: null,
+      editSeat: null,
+      draftChains: {},
       smokeText: "",
       activeArtifact: "decision",
       artifactCache: {},
@@ -388,11 +392,98 @@
         </div>`;
     }
 
+    function defaultChainFor(d, group, slot) {
+      const routing = (d && d.routing) || {};
+      const existing = (routing[group] && routing[group][slot]) || [];
+      if (existing.length) return existing.slice();
+      const routes = (d && d.routes) || [];
+      const usable = routes.filter(r => r.usable).map(r => r.model);
+      const uniq = [...new Set(usable)];
+      if (!uniq.length) return [];
+      if (group === "council_chains") {
+        const idxMap = { analyst_a: 0, analyst_b: 1, analyst_c: 2, decision: 0 };
+        const start = idxMap[slot] || 0;
+        const rotated = uniq.slice(start).concat(uniq.slice(0, start));
+        return rotated.slice(0, 3);
+      }
+      return uniq.slice(0, 3);
+    }
+
+    function renderChainEditorBlock(d, group, slots, title) {
+      const allModels = [...new Set(((d && d.routes) || []).map(r => r.model))];
+      const curSlot = (state.editSeat && slots.some(s => s.key === state.editSeat)) ? state.editSeat : slots[0].key;
+      state.editSeat = curSlot;
+      if (!state.draftChains[group]) {
+        state.draftChains[group] = {};
+        slots.forEach(s => { state.draftChains[group][s.key] = defaultChainFor(d, group, s.key); });
+      }
+      const chain = state.draftChains[group][curSlot] || [];
+      const primary = chain[0] || "";
+      const fallbacks = chain.slice(1);
+      const availToAdd = allModels.filter(m => !chain.includes(m));
+
+      return `
+        <div class="drawer">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+            <div class="seg">
+              ${slots.map(s => `<button class="${curSlot === s.key ? "active" : ""}" onclick="window._pickSeat('${s.key}')">${esc(s.label)}</button>`).join("")}
+            </div>
+            <span style="font-size:11.5px;color:var(--text-muted);">${esc(title)}</span>
+          </div>
+
+          <div style="display:flex;align-items:center;gap:10px;margin-bottom:10px;">
+            <span style="width:56px;font-size:12px;color:var(--text-secondary);">主模型</span>
+            <select class="clean" style="flex:1;" onchange="window._setPrimary('${group}','${curSlot}',this.value)">
+              ${allModels.map(m => `<option value="${esc(m)}" ${m === primary ? "selected" : ""}>${esc(m)}</option>`).join("")}
+            </select>
+          </div>
+
+          <div style="font-size:11.5px;color:var(--text-secondary);margin-bottom:6px;">替补接力链（遇 429 限流按序接力）</div>
+          <div class="card" style="margin-bottom:8px;">
+            ${fallbacks.map((m, idx) => `
+              <div class="row" style="min-height:36px;padding:6px 10px;">
+                <span><span style="color:var(--text-muted);margin-right:6px;">${idx + 1}.</span>${esc(m)}</span>
+                <div style="display:flex;gap:2px;">
+                  <button class="icon-btn" ${idx === 0 ? "disabled" : ""} onclick="window._moveFb('${group}','${curSlot}',${idx},-1)">↑</button>
+                  <button class="icon-btn" ${idx === fallbacks.length - 1 ? "disabled" : ""} onclick="window._moveFb('${group}','${curSlot}',${idx},1)">↓</button>
+                  <button class="icon-btn" onclick="window._delFb('${group}','${curSlot}',${idx})">×</button>
+                </div>
+              </div>`).join("") || `<div class="row" style="min-height:36px;padding:6px 10px;color:var(--text-muted);font-size:12px;">暂无替补，点击下方添加</div>`}
+          </div>
+
+          <div style="display:flex;gap:8px;margin-bottom:12px;">
+            <select id="add-fb-${group}" class="clean" style="flex:1;">
+              ${availToAdd.length ? availToAdd.map(m => `<option value="${esc(m)}">${esc(m)}</option>`).join("") : `<option value="">已包含全部模型</option>`}
+            </select>
+            <button class="btn-secondary" ${availToAdd.length ? "" : "disabled"} onclick="window._addFb('${group}','${curSlot}')">+ 添加替补</button>
+          </div>
+
+          <div style="display:flex;justify-content:flex-end;gap:8px;padding-top:8px;border-top:1px solid var(--border-hairline);">
+            <button class="btn-tertiary" onclick="window._closePb()">取消</button>
+            <button class="btn-primary" onclick="window._saveChains('${group}')">保存为默认</button>
+          </div>
+        </div>`;
+    }
+
     function renderConsole(d) {
       const routing = d.routing || {};
       const fams = routing.preferred_families || [];
       const accounts = d.accounts || [];
       const budgets = d.budgets || [];
+      const councilSlots = [
+        { key: "analyst_a", label: "A 评审" },
+        { key: "analyst_b", label: "B 评审" },
+        { key: "analyst_c", label: "C 评审" },
+        { key: "decision", label: "D 终审" },
+      ];
+      const roleSlots = [
+        { key: "architect", label: "架构设计" },
+        { key: "implementer", label: "编码实现" },
+        { key: "verifier", label: "跨家族验收" },
+      ];
+      const cSummary = councilSlots.map(s => `${s.label.split(" ")[0]} ${(defaultChainFor(d, "council_chains", s.key)[0] || "auto")}`).join(" · ");
+      const rSummary = roleSlots.map(s => `${s.label} ${(defaultChainFor(d, "role_chains", s.key)[0] || "auto")}`).join(" → ");
+
       return `
         <div class="shell">
           <div class="hdr" style="margin-bottom:18px;">
@@ -406,6 +497,28 @@
           ${state.smokeText ? `<div class="card pad" style="margin-bottom:14px;font-size:12px;">${esc(state.smokeText)}</div>` : ""}
 
           ${state.consoleTab === "rosters" ? `
+            <div style="font-size:12px;font-weight:600;color:var(--text-secondary);margin:0 0 8px 4px;">工作流默认排班（点击「编辑」指定主模型与替补顺序）</div>
+            <div class="card" style="margin-bottom:18px;">
+              <div class="row">
+                <div>
+                  <div style="font-weight:500;">并行评审 (council_decision · A/B/C → D)</div>
+                  <div style="font-size:12px;color:var(--text-secondary);">${esc(cSummary)}</div>
+                </div>
+                <button class="btn-tertiary" onclick="window._togglePb('council_chains')">${state.openPlaybook === "council_chains" ? "收起 ▾" : "编辑 ▸"}</button>
+              </div>
+              ${state.openPlaybook === "council_chains" ? renderChainEditorBlock(d, "council_chains", councilSlots, "写回 [routing.council_chains]") : ""}
+
+              <div class="row">
+                <div>
+                  <div style="font-weight:500;">研发与通用角色 (code_strict / app_builder / research_ops)</div>
+                  <div style="font-size:12px;color:var(--text-secondary);">${esc(rSummary)}</div>
+                </div>
+                <button class="btn-tertiary" onclick="window._togglePb('role_chains')">${state.openPlaybook === "role_chains" ? "收起 ▾" : "编辑 ▸"}</button>
+              </div>
+              ${state.openPlaybook === "role_chains" ? renderChainEditorBlock(d, "role_chains", roleSlots, "写回 [routing.role_chains]") : ""}
+            </div>
+
+            <div style="font-size:12px;font-weight:600;color:var(--text-secondary);margin:0 0 8px 4px;">全局路由护栏</div>
             <div class="card" style="margin-bottom:18px;">
               <div class="row">
                 <div>
@@ -423,10 +536,22 @@
               </div>
               <div class="row">
                 <div>
-                  <div style="font-weight:500;">全局家族优先级</div>
+                  <div style="font-weight:500;">全局家族替补优先级</div>
                   <div style="font-size:12px;color:var(--text-secondary);">${esc(fams.join(" → ") || "自动默认")}</div>
                 </div>
+                <button class="btn-tertiary" onclick="window._toggleFamOrder()">${state.famOrderOpen ? "收起 ▾" : "调整顺序 ▸"}</button>
               </div>
+              ${state.famOrderOpen ? `
+                <div class="drawer">
+                  ${fams.map((f, idx) => `
+                    <div class="row" style="min-height:36px;padding:6px 10px;background:var(--bg-surface);border-radius:6px;margin-bottom:6px;border:1px solid var(--border-hairline);">
+                      <span><span style="color:var(--text-muted);margin-right:6px;">#${idx + 1}</span><strong>${esc(f)}</strong></span>
+                      <div style="display:flex;gap:2px;">
+                        <button class="icon-btn" ${idx === 0 ? "disabled" : ""} onclick="window._moveFam(${idx},-1)">↑</button>
+                        <button class="icon-btn" ${idx === fams.length - 1 ? "disabled" : ""} onclick="window._moveFam(${idx},1)">↓</button>
+                      </div>
+                    </div>`).join("") || `<div style="font-size:12px;color:var(--text-muted);">未配置 preferred_families</div>`}
+                </div>` : ""}
             </div>` : `
             <div class="card" style="margin-bottom:18px;">
               ${budgets.map(b => `
@@ -469,6 +594,61 @@
 
     window._setTab = (t) => { state.consoleTab = t; render(); };
     window._toggleExpert = () => { state.expertOpen = !state.expertOpen; render(); };
+    window._toggleFamOrder = () => { state.famOrderOpen = !state.famOrderOpen; render(); };
+    window._moveFam = (idx, delta) => {
+      if (!state.data || !state.data.routing) return;
+      const arr = (state.data.routing.preferred_families || []).slice();
+      const target = idx + delta;
+      if (target < 0 || target >= arr.length) return;
+      [arr[idx], arr[target]] = [arr[target], arr[idx]];
+      state.data.routing.preferred_families = arr;
+      patchConfig({ preferred_families: arr }, "全局家族优先级");
+    };
+    window._togglePb = (group) => {
+      if (state.openPlaybook === group) {
+        state.openPlaybook = null;
+      } else {
+        state.openPlaybook = group;
+        state.editSeat = null;
+        delete state.draftChains[group];
+      }
+      render();
+    };
+    window._closePb = () => { state.openPlaybook = null; render(); };
+    window._pickSeat = (seatKey) => { state.editSeat = seatKey; render(); };
+    window._setPrimary = (group, slot, model) => {
+      const arr = (state.draftChains[group][slot] || []).filter(m => m !== model);
+      state.draftChains[group][slot] = [model].concat(arr);
+      render();
+    };
+    window._moveFb = (group, slot, fbIdx, delta) => {
+      const chain = state.draftChains[group][slot] || [];
+      const a = fbIdx + 1, b = fbIdx + 1 + delta;
+      if (b < 1 || b >= chain.length) return;
+      [chain[a], chain[b]] = [chain[b], chain[a]];
+      render();
+    };
+    window._delFb = (group, slot, fbIdx) => {
+      const chain = state.draftChains[group][slot] || [];
+      chain.splice(fbIdx + 1, 1);
+      render();
+    };
+    window._addFb = (group, slot) => {
+      const sel = document.getElementById("add-fb-" + group);
+      if (!sel || !sel.value) return;
+      const chain = state.draftChains[group][slot] || [];
+      if (!chain.includes(sel.value)) chain.push(sel.value);
+      render();
+    };
+    window._saveChains = async (group) => {
+      const payload = state.draftChains[group] || {};
+      if (state.data && state.data.routing) {
+        state.data.routing[group] = JSON.parse(JSON.stringify(payload));
+      }
+      await patchConfig({ [group]: payload }, group === "council_chains" ? "并行评审默认排班" : "研发角色默认排班");
+      state.openPlaybook = null;
+      render();
+    };
     window._loadArt = (tid, art) => loadArtifact(tid, art);
     window._taskAct = (act, tid) => triggerTaskAction(act, tid);
     window._patchBool = (k, v) => {
