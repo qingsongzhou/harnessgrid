@@ -28,14 +28,22 @@ from ..router.selector import RankedRoute, SmartSelector
 from ..router.state_db import StateDB, StateStoreUnavailableError
 from ..security import atomic_write_json, atomic_write_text, ensure_secure_dir, sanitize_text, sha256_bytes, sha256_json
 from ..server.humanizer import (
+    humanize_applied,
+    humanize_council_fanout,
     humanize_execution_plan,
     humanize_failover,
     humanize_failure,
+    humanize_frozen_design_skipped,
     humanize_quorum_degraded,
+    humanize_quorum_insufficient,
     humanize_repair,
+    humanize_rolled_back,
     humanize_stage_completed,
     humanize_stage_failed,
     humanize_stage_start,
+    humanize_task_headline,
+    humanize_task_ready,
+    humanize_waiting_quota,
 )
 from .evidence import write_deliverables_and_proof
 from .playbooks import PlaybookSpec, load_playbook
@@ -635,10 +643,7 @@ class WorkflowEngine:
                 self._emit_event(
                     task_id=task_id,
                     event_type="council_fanout_started",
-                    user_message=(
-                        f"正在并行启动 {len(prepared_stages)} 位独立专家各自盲审分析（互不干扰）："
-                        f"{'、'.join(assigned_labels)}…"
-                    ),
+                    user_message=humanize_council_fanout(len(prepared_stages), assigned_labels),
                     tech_detail={
                         "parallel_group": group_name,
                         "stages": [s.stage_id for s in prepared_stages],
@@ -746,7 +751,7 @@ class WorkflowEngine:
                     self._emit_event(
                         task_id=task_id,
                         event_type="task_failed",
-                        user_message=f"并行分析未达到最低法定人数（成功 {len(grp_bucket)}/{len(batch)}），任务已停止。请查看 stage_errors.log。",
+                        user_message=humanize_quorum_insufficient(len(grp_bucket), len(active_batch)),
                         tech_detail={"failed_stages": failed_analysts},
                     )
                     return {
@@ -769,7 +774,7 @@ class WorkflowEngine:
                     task_id=task_id,
                     stage_id=base_stage.stage_id,
                     event_type="stage_skipped_frozen_design",
-                    user_message="已直接沿用主会话确认的冻结设计方案，跳过重复规划。",
+                    user_message=humanize_frozen_design_skipped(),
                     tech_detail={"frozen_design_sha256": plan_payload["frozen_design_sha256"]},
                 )
                 checkpoint.update({"completed_stages": completed, "stage_outputs": stage_outputs})
@@ -866,7 +871,7 @@ class WorkflowEngine:
                             task_id=task_id,
                             stage_id=stage.stage_id,
                             event_type="waiting_quota",
-                            user_message="所有 AI 通道暂时都在冷却期，任务已安全挂起，将在额度恢复后自动继续。",
+                            user_message=humanize_waiting_quota(),
                             tech_detail={"next_wakeup_at": wakeup},
                         )
                         return {"task_id": task_id, "status": "waiting_quota", "next_wakeup_at": wakeup}
@@ -971,7 +976,7 @@ class WorkflowEngine:
         if last_artifact is None:
             last_artifact = driver.capture_and_verify(sandbox, check_command=check_cmd)
 
-        headline = f"已完成「{plan_payload['goal'][:48]}」并通过全部自动验收门禁"
+        headline = humanize_task_headline(plan_payload["goal"][:48])
         deliv_path, proof_path = write_deliverables_and_proof(
             run_dir,
             task_id=task_id,
@@ -995,7 +1000,7 @@ class WorkflowEngine:
         self._emit_event(
             task_id=task_id,
             event_type="task_ready_to_apply",
-            user_message=f"{headline}。你可以在收件箱预览成果并一键采纳。",
+            user_message=humanize_task_ready(headline),
             tech_detail={"patch_sha256": last_artifact.patch_sha256, "files_changed": list(last_artifact.files_changed)},
         )
         return {
@@ -1018,7 +1023,7 @@ class WorkflowEngine:
         self.state_db.append_event(
             task_id=task_id,
             event_type="task_applied",
-            user_message="已安全采纳本次成果到你的目标目录（随时支持一键时光机撤回）。",
+            user_message=humanize_applied(),
             tech_detail={"source_path": str(sandbox.source_path)},
         )
         return {"task_id": task_id, "status": "completed"}
@@ -1034,7 +1039,7 @@ class WorkflowEngine:
         self.state_db.append_event(
             task_id=task_id,
             event_type="task_rolled_back",
-            user_message="已通过时光机一键撤回改动，目标目录已完整恢复到任务前状态。",
+            user_message=humanize_rolled_back(),
             tech_detail={"base_snapshot_ref": sandbox.base_snapshot_ref},
         )
         return {"task_id": task_id, "status": "rolled_back"}
