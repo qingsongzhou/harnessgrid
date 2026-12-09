@@ -222,6 +222,24 @@ def sync_discovered_routes(
     probe_report: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> list[RouteSpec]:
     routes = build_routes_from_config(config, probe_report=probe_report)
+    active_ids = {r.route_id for r in routes}
     for route in routes:
         state_db.upsert_route(route)
+    # Mark stale non-mock routes (e.g. removed or disabled accounts) as unusable
+    for existing in state_db.list_routes():
+        if existing.harness != "mock" and existing.usable and existing.route_id not in active_ids:
+            state_db.upsert_route(
+                RouteSpec(
+                    node=existing.node,
+                    harness=existing.harness,
+                    account_id=existing.account_id,
+                    family=existing.family,
+                    model=existing.model,
+                    tier=existing.tier,
+                    capabilities=existing.capabilities,
+                    cost_mode=existing.cost_mode,
+                    source=existing.source,
+                    usable=False,
+                )
+            )
     return routes
