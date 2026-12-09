@@ -406,8 +406,10 @@ class ControlService:
             routes_view.append(
                 {
                     "route_id": r.route_id,
+                    "node": r.node,
                     "harness": r.harness,
                     "account_id": r.account_id,
+                    "channel_label": self._channel_label(r.harness, r.account_id),
                     "family": r.family,
                     "model": r.model,
                     "tier": r.tier.value,
@@ -423,6 +425,8 @@ class ControlService:
             accounts_view.append(
                 {
                     "account_id": acc_id,
+                    "display_name": acc.display_name,
+                    "channel_label": self._channel_label(acc.harness, acc_id),
                     "kind": acc.kind,
                     "family": acc.family,
                     "harness": acc.harness,

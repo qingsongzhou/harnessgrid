@@ -255,6 +255,7 @@
       openPlaybook: null,
       editSeat: null,
       draftChains: {},
+      consoleChannelOverride: {},
       smokeText: "",
       activeArtifact: "decision",
       artifactCache: {},
@@ -528,12 +529,14 @@
                 <span style="font-size:12px;color:var(--text-secondary);">${esc(status)}</span>
               </div>
               ${roster.length ? `
-                <div class="roster-2x2" style="margin-bottom:10px;">
+                <div class="plan-list" style="margin-bottom:10px;">
                   ${roster.map(r => `
-                    <div class="roster-cell">
-                      <span style="font-size:11px;color:var(--text-muted);">${esc(r.stage_id)}</span>
-                      <span style="font-weight:500;">${esc(r.model)}</span>
-                      <span style="font-size:11px;color:var(--text-muted);">(${esc(r.harness)})</span>
+                    <div class="plan-seat-row">
+                      <div class="plan-seat-main">
+                        <span style="font-size:11.5px;font-weight:600;color:var(--text-muted);min-width:70px;">${esc(r.stage_id)}</span>
+                        <span style="font-weight:600;">${esc(r.model)}</span>
+                        <span class="via-tag">· via ${esc(_channelLabel(r))}</span>
+                      </div>
                     </div>`).join("")}
                 </div>` : ""}
               <div class="utabs">
@@ -578,37 +581,46 @@
         </div>`;
     }
 
+    function _formatChainEntry(entry, byRouteId) {
+      if (!entry) return "auto";
+      const r = byRouteId.get(entry);
+      if (r) return `${r.model} · via ${_channelLabel(r)}`;
+      return entry;
+    }
+
     function defaultChainFor(d, group, slot) {
       const routing = (d && d.routing) || {};
       const existing = (routing[group] && routing[group][slot]) || [];
       if (existing.length) return existing.slice();
       const preview = (d && d.route_preview) || {};
+      const usableRoutes = ((d && d.routes) || []).filter(r => r.usable);
       if (group === "role_chains" && Array.isArray(preview[slot]) && preview[slot].length) {
-        return [...new Set(preview[slot].map(x => x.model))].slice(0, 4);
+        return [...new Set(preview[slot].map(x => x.route_id || x.model))].slice(0, 4);
       }
       const archList = (Array.isArray(preview.architect) && preview.architect.length)
         ? preview.architect
-        : ((d && d.routes) || []).filter(r => r.usable);
+        : usableRoutes;
       if (group === "council_chains" && archList.length) {
-        // Pick distinct families for A/B/C by default
         const distinct = [];
         const seenFam = new Set();
         for (const item of archList) {
           if (!seenFam.has(item.family)) {
             seenFam.add(item.family);
-            distinct.push(item.model);
+            distinct.push(item.route_id || item.model);
           }
         }
-        const fallbackPool = [...new Set(archList.map(x => x.model))];
+        const fallbackPool = [...new Set(archList.map(x => x.route_id || x.model))];
         const idxMap = { analyst_a: 0, analyst_b: 1, analyst_c: 2, decision: 0 };
         const primary = distinct[idxMap[slot] || 0] || fallbackPool[0];
         return [primary].concat(fallbackPool.filter(m => m !== primary)).slice(0, 3);
       }
-      return [...new Set(((d && d.routes) || []).filter(r => r.usable).map(r => r.model))].slice(0, 3);
+      return [...new Set(usableRoutes.map(r => r.route_id))].slice(0, 3);
     }
 
     function renderChainEditorBlock(d, group, slots, title) {
-      const allModels = [...new Set(((d && d.routes) || []).map(r => r.model))];
+      const usableRoutes = ((d && d.routes) || []).filter(r => r.usable);
+      const byRouteId = new Map(usableRoutes.map(r => [r.route_id, r]));
+      const channels = _groupChannels(usableRoutes);
       const curSlot = (state.editSeat && slots.some(s => s.key === state.editSeat)) ? state.editSeat : slots[0].key;
       state.editSeat = curSlot;
       if (!state.draftChains[group]) {
@@ -617,8 +629,15 @@
       }
       const chain = state.draftChains[group][curSlot] || [];
       const primary = chain[0] || "";
+      const primaryRoute = byRouteId.get(primary) || usableRoutes.find(r => r.model === primary) || null;
+      const chOverrideKey = `${group}:${curSlot}`;
+      const selectedChannelKey = state.consoleChannelOverride[chOverrideKey]
+        || (primaryRoute ? _channelKey(primaryRoute) : (channels[0] ? channels[0].key : ""));
+      const activeChannel = channels.find(c => c.key === selectedChannelKey) || channels[0] || null;
+      const channelRoutes = activeChannel ? activeChannel.routes : [];
+
       const fallbacks = chain.slice(1);
-      const availToAdd = allModels.filter(m => !chain.includes(m));
+      const availToAdd = usableRoutes.filter(r => !chain.includes(r.route_id) && !chain.includes(r.model));
 
       return `
         <div class="drawer">
@@ -629,10 +648,23 @@
             <span style="font-size:11.5px;color:var(--text-muted);">${esc(title)}</span>
           </div>
 
+          <div style="display:flex;align-items:center;gap:10px;margin-bottom:8px;">
+            <span style="width:56px;font-size:12px;color:var(--text-secondary);">主渠道</span>
+            <select class="clean" style="flex:1;" onchange="window._setPrimaryChannel('${group}','${curSlot}',this.value)">
+              ${channels.map(ch => {
+                const billing = ch.cost_mode === "subscription_quota" ? "订阅" : "按量";
+                return `<option value="${esc(ch.key)}" ${activeChannel && activeChannel.key === ch.key ? "selected" : ""}>${esc(ch.channel_label)} · ${billing} (${ch.routes.length} 模型)</option>`;
+              }).join("")}
+            </select>
+          </div>
+
           <div style="display:flex;align-items:center;gap:10px;margin-bottom:10px;">
             <span style="width:56px;font-size:12px;color:var(--text-secondary);">主模型</span>
             <select class="clean" style="flex:1;" onchange="window._setPrimary('${group}','${curSlot}',this.value)">
-              ${allModels.map(m => `<option value="${esc(m)}" ${m === primary ? "selected" : ""}>${esc(m)}</option>`).join("")}
+              ${channelRoutes.map(m => {
+                const isSel = primaryRoute ? (primaryRoute.route_id === m.route_id) : (m.route_id === primary);
+                return `<option value="${esc(m.route_id)}" ${isSel ? "selected" : ""}>${esc(m.model)} (${esc(m.family)})</option>`;
+              }).join("")}
             </select>
           </div>
 
@@ -640,7 +672,7 @@
           <div class="card" style="margin-bottom:8px;">
             ${fallbacks.map((m, idx) => `
               <div class="row" style="min-height:36px;padding:6px 10px;">
-                <span><span style="color:var(--text-muted);margin-right:6px;">${idx + 1}.</span>${esc(m)}</span>
+                <span><span style="color:var(--text-muted);margin-right:6px;">${idx + 1}.</span>${esc(_formatChainEntry(m, byRouteId))}</span>
                 <div style="display:flex;gap:2px;">
                   <button class="icon-btn" ${idx === 0 ? "disabled" : ""} onclick="window._moveFb('${group}','${curSlot}',${idx},-1)">↑</button>
                   <button class="icon-btn" ${idx === fallbacks.length - 1 ? "disabled" : ""} onclick="window._moveFb('${group}','${curSlot}',${idx},1)">↓</button>
@@ -651,7 +683,7 @@
 
           <div style="display:flex;gap:8px;margin-bottom:12px;">
             <select id="add-fb-${group}" class="clean" style="flex:1;">
-              ${availToAdd.length ? availToAdd.map(m => `<option value="${esc(m)}">${esc(m)}</option>`).join("") : `<option value="">已包含全部模型</option>`}
+              ${availToAdd.length ? availToAdd.map(m => `<option value="${esc(m.route_id)}">${esc(m.model)} · via ${esc(_channelLabel(m))}</option>`).join("") : `<option value="">已包含全部路线</option>`}
             </select>
             <button class="btn-secondary" ${availToAdd.length ? "" : "disabled"} onclick="window._addFb('${group}','${curSlot}')">+ 添加替补</button>
           </div>
@@ -668,6 +700,7 @@
       const fams = routing.preferred_families || [];
       const accounts = d.accounts || [];
       const budgets = d.budgets || [];
+      const byRouteId = new Map(((d && d.routes) || []).map(r => [r.route_id, r]));
       const councilSlots = [
         { key: "analyst_a", label: "A 评审" },
         { key: "analyst_b", label: "B 评审" },
@@ -679,18 +712,21 @@
         { key: "implementer", label: "编码实现" },
         { key: "verifier", label: "跨家族验收" },
       ];
-      const cSummary = councilSlots.map(s => `${s.label.split(" ")[0]} ${(defaultChainFor(d, "council_chains", s.key)[0] || "auto")}`).join(" · ");
-      const rSummary = roleSlots.map(s => `${s.label} ${(defaultChainFor(d, "role_chains", s.key)[0] || "auto")}`).join(" → ");
+      const cSummary = councilSlots.map(s => `${s.label.split(" ")[0]} ${_formatChainEntry(defaultChainFor(d, "council_chains", s.key)[0], byRouteId)}`).join(" · ");
+      const rSummary = roleSlots.map(s => `${s.label} ${_formatChainEntry(defaultChainFor(d, "role_chains", s.key)[0], byRouteId)}`).join(" → ");
 
       return `
         <div class="shell">
-          <div class="hdr" style="margin-bottom:18px;">
+          <div class="hdr" style="margin-bottom:18px;flex-wrap:wrap;gap:8px;">
             <strong style="font-size:16px;">HarnessGrid <span style="font-size:11.5px;color:var(--text-muted);font-weight:400;">v${esc(d.version || "0.2.0")}</span></strong>
             <div class="seg">
               <button class="${state.consoleTab === "rosters" ? "active" : ""}" onclick="window._setTab('rosters')">默认排班</button>
               <button class="${state.consoleTab === "pool" ? "active" : ""}" onclick="window._setTab('pool')">算力与额度</button>
             </div>
-            <button class="btn-secondary" onclick="window._smokeSub()">健康探活 (¥0)</button>
+            <div style="display:flex;gap:6px;">
+              <button class="btn-secondary" onclick="window._refreshConsole()">刷新配置</button>
+              <button class="btn-secondary" onclick="window._smokeSub()">健康探活 (仅订阅)</button>
+            </div>
           </div>
           ${state.smokeText ? `<div class="card pad" style="margin-bottom:14px;font-size:12px;">${esc(state.smokeText)}</div>` : ""}
 
@@ -764,7 +800,7 @@
                   <div style="display:flex;align-items:center;gap:8px;">
                     <span class="dot ${a.enabled ? "dot-green" : "dot-muted"}"></span>
                     <div>
-                      <div style="font-weight:500;">${esc(a.account_id)} <span style="font-size:11.5px;color:var(--text-muted);">(${esc(a.harness)} · ${esc(a.credential_type)})</span></div>
+                      <div style="font-weight:500;">${esc(a.channel_label || a.account_id)} <span style="font-size:11.5px;color:var(--text-muted);">(${esc(a.account_id)} · ${esc(a.harness)} · ${a.kind === "metered_api" ? "按量" : "订阅"})</span></div>
                       <div style="font-size:11.5px;color:var(--text-secondary);">${esc((a.models || []).join(", "))}</div>
                     </div>
                   </div>
@@ -882,10 +918,37 @@
     };
     window._closePb = () => { state.openPlaybook = null; render(); };
     window._pickSeat = (seatKey) => { state.editSeat = seatKey; render(); };
-    window._setPrimary = (group, slot, model) => {
-      const arr = (state.draftChains[group][slot] || []).filter(m => m !== model);
-      state.draftChains[group][slot] = [model].concat(arr);
+    window._setPrimaryChannel = (group, slot, chKey) => {
+      state.consoleChannelOverride[`${group}:${slot}`] = chKey;
+      const usableRoutes = ((state.data && state.data.routes) || []).filter(r => r.usable);
+      const firstInCh = usableRoutes.find(r => _channelKey(r) === chKey);
+      if (firstInCh) {
+        const arr = (state.draftChains[group][slot] || []).filter(m => m !== firstInCh.route_id);
+        state.draftChains[group][slot] = [firstInCh.route_id].concat(arr);
+      }
       render();
+    };
+    window._setPrimary = (group, slot, routeId) => {
+      const usableRoutes = ((state.data && state.data.routes) || []).filter(r => r.usable);
+      const found = usableRoutes.find(r => r.route_id === routeId);
+      if (found) state.consoleChannelOverride[`${group}:${slot}`] = _channelKey(found);
+      const arr = (state.draftChains[group][slot] || []).filter(m => m !== routeId);
+      state.draftChains[group][slot] = [routeId].concat(arr);
+      render();
+    };
+    window._refreshConsole = async () => {
+      try {
+        const snap = await bridge.callTool("hgrid_ui_open_console", { tab: state.consoleTab });
+        if (snap && snap.ok) {
+          state.data = snap;
+          state.draftChains = {};
+          state.consoleChannelOverride = {};
+          render();
+          showToast("已刷新最新渠道与模型配置");
+        }
+      } catch (err) {
+        showToast("刷新失败: " + err.message);
+      }
     };
     window._moveFb = (group, slot, fbIdx, delta) => {
       const chain = state.draftChains[group][slot] || [];
