@@ -90,8 +90,10 @@ For engineers evaluating HarnessGrid's design, the core runtime is built in **ze
   - Backed by SQLite WAL (`BEGIN IMMEDIATE`) transactions sharing daily spend caps per billing domain. Concurrent reservations cannot overspend; an unreadable or corrupted ledger fails closed instead of resetting spend to zero.
 - **Secret URI Boundary**:
   - Plaintext API keys are rejected in config files and blocked from logs/artifacts by a runtime secret scrubber. Credentials are resolved lazily at invocation time via `op://` (1Password), `env://`, `file://`, or `cmd://`.
-- **Protocol-First Integration Surface**:
-  - Ships with a CLI (`hgrid`), a JSON-RPC 2.0 `stdio` MCP server (`hgrid mcp`), an authenticated local HTTP + SSE daemon (`hgrid serve`, Bearer token + Origin CSRF protection), and `hgrid connect` for one-command skill installation.
+- **Protocol-First Integration & Visual MCP App Console (SEP-1865)**:
+  - Ships with a CLI (`hgrid`), a zero-dependency JSON-RPC 2.0 `stdio` MCP server (`hgrid mcp`) with built-in **SEP-1865 MCP App interactive UI** (`ui://harnessgrid/app.html`, zero Node.js dependency), an authenticated local HTTP + SSE daemon (`hgrid serve`, Bearer token + Origin CSRF protection), and `hgrid connect --target all` for one-command skill & plugin installation.
+  - **Pre-run Plan Card (`hgrid_plan`)**: Before launching a task in UI-capable MCP hosts, renders an interactive topology card (2-seat `A+B → D` or 3-seat `A+B+C → D` parallel council, or 3-step `Design → Build → Verify` pipeline) where you can click any seat to switch **Channel (Subscription / Metered) → Model** for this run only (without mutating global config) and click **`▶ Run`** with **zero LLM tokens** via a detached OS background worker (`hgrid worker`).
+  - **Surgical TOML Patcher (`ControlService`)**: Global console edits (`default rosters`, `2-seat vs 3-seat council`, `channel toggles`, `family priority`) are applied in-place with `flock` + `etag` optimistic concurrency, whitelist-only keys, `tomllib` AST verification, `0600` rolling backups, and atomic `os.replace` — preserving all user comments and never exposing `secret_uri` values.
 
 ---
 
@@ -160,14 +162,19 @@ hgrid rollback <task_id>     # Time-machine revert to exact pre-task snapshot
 hgrid resume                 # Resume any paused waiting_quota tasks
 ```
 
-### 5. Connect as MCP Server or Local Daemon
+### 5. Connect as Visual MCP App Plugin, MCP Server, or Local Daemon
 
 ```bash
-hgrid connect --dry-run      # Preview unified SKILL.md installation & MCP JSON snippet
-hgrid connect                # Install unified SKILL.md locally
-hgrid mcp                    # Start JSON-RPC 2.0 stdio MCP server
-hgrid serve                  # Start authenticated local HTTP + SSE daemon
+hgrid connect --target all --dry-run   # Preview unified SKILL.md & visual MCP App plugin installation
+hgrid connect --target all             # Install unified SKILL.md + visual MCP App plugin locally
+hgrid connect --target antigravity-plugin  # Install only the visual MCP App plugin
+hgrid mcp                              # Start JSON-RPC 2.0 stdio MCP server (auto-detects SEP-1865 UI hosts)
+hgrid serve                            # Start authenticated local HTTP + SSE daemon
 ```
+
+When connected to a SEP-1865 MCP App host:
+- Calling `hgrid_plan` renders an inline **Pre-run Plan Card** with topology view (`A/B/C → D` or `2-seat A+B → D` toggle, `Design → Build → Verify`), color-coded **Channel → Model** pills, single-run overrides, and zero-token **`▶ Run`**.
+- Opening the global sidebar console lets you edit default rosters, toggle channels, inspect metered budgets, run subscription-only smoke tests, and review redacted `config.toml` safely.
 
 ---
 

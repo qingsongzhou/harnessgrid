@@ -1,0 +1,875 @@
+"""Transport-agnostic control plane (hgrid.control.v1) for MCP App (v0.2) and Studio GUI (v0.3)."""
+
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import json
+import os
+import re
+import tempfile
+import time
+import tomllib
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+from . import __version__
+from .config import ConfigError, GridConfig, default_config_path, load_config, parse_config_mapping
+from .contracts import CostMode, HarnessRequest, ModelTier, StageRequirement
+from .router.discovery import probe_local_harnesses, sync_discovered_routes
+from .router.selector import SmartSelector
+from .router.state_db import StateDB
+from .security import sanitize_mapping, sanitize_text, sha256_bytes
+from .workflow.engine import WorkflowEngine
+from .workflow.playbooks import list_playbooks
+
+CONTROL_SCHEMA_VERSION = "hgrid.control.v1"
+MAX_MCP_PAYLOAD_BYTES = 512 * 1024  # 512 KiB hard guard (50% headroom under host 1 MiB cap)
+DEFAULT_ARTIFACT_CHUNK_BYTES = 128 * 1024
+MAX_ROLLING_BACKUPS = 20
+
+WHITELIST_PATCH_KEYS = frozenset(
+    {
+        "prefer_subscription_over_metered",
+        "enforce_cross_family_review",
+        "preferred_families",
+        "account_enabled",
+        "role_chains",
+        "council_chains",
+    }
+)
+
+
+def enforce_response_size_guard(
+    payload: Mapping[str, Any],
+    *,
+    max_bytes: int = MAX_MCP_PAYLOAD_BYTES,
+) -> dict[str, Any]:
+    """Ensure no MCP tool response exceeds the 512 KiB hard safety ceiling."""
+    sanitized = sanitize_mapping(payload)
+    encoded = json.dumps(sanitized, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return sanitized
+    # Truncate gracefully if an oversized field slipped through
+    return {
+        "ok": False,
+        "schema": CONTROL_SCHEMA_VERSION,
+        "error": "response_payload_too_large",
+        "size_bytes": len(encoded),
+        "max_bytes": max_bytes,
+        "hint": "Use hgrid_ui_read_artifact for chunked reading or narrow poll limit.",
+    }
+
+
+def _toml_literal(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return str(value)
+    if isinstance(value, str):
+        escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+        return f'"{escaped}"'
+    if isinstance(value, (list, tuple)):
+        return "[" + ", ".join(_toml_literal(v) for v in value) + "]"
+    raise ConfigError(f"Unsupported TOML literal type: {type(value).__name__}")
+
+
+def _patch_section_key(text: str, section: str, key: str, literal_val: str) -> str:
+    """In-place replace `key = ...` inside `[section]` while preserving comments and formatting."""
+    lines = text.splitlines(keepends=True)
+    # Match both [table] and [[array_of_tables]] as section boundaries
+    sec_header_re = re.compile(r"^\s*\[{1,2}([^\]]+)\]{1,2}\s*(?:#.*)?$")
+    key_re = re.compile(rf"^(\s*){re.escape(key)}\s*=([^#\r\n]*)(#.*)?(\r?\n)?$")
+
+    in_target = False
+    sec_start: int | None = None
+    sec_end: int | None = None
+
+    for idx, line in enumerate(lines):
+        m_sec = sec_header_re.match(line)
+        if m_sec:
+            raw_stripped = line.lstrip()
+            is_array_table = raw_stripped.startswith("[[")
+            name = m_sec.group(1).strip()
+            if in_target:
+                sec_end = idx
+                break
+            if not is_array_table and name == section:
+                in_target = True
+                sec_start = idx
+                continue
+        if in_target:
+            m_key = key_re.match(line)
+            if m_key:
+                indent = m_key.group(1) or ""
+                comment = (" " + m_key.group(3).strip()) if m_key.group(3) else ""
+                nl = m_key.group(4) or "\n"
+                lines[idx] = f"{indent}{key} = {literal_val}{comment}{nl}"
+                return "".join(lines)
+
+    if sec_start is not None:
+        insert_at = sec_end if sec_end is not None else len(lines)
+        while insert_at > sec_start + 1 and not lines[insert_at - 1].strip():
+            insert_at -= 1
+        prefix_nl = "" if (insert_at > 0 and lines[insert_at - 1].endswith("\n")) else "\n"
+        lines.insert(insert_at, f"{prefix_nl}{key} = {literal_val}\n")
+        return "".join(lines)
+
+    # Section does not exist yet: append cleanly at EOF
+    sep = "\n" if (text and not text.endswith("\n")) else ""
+    lead = "\n" if text.strip() else ""
+    return f"{text}{sep}{lead}[{section}]\n{key} = {literal_val}\n"
+
+
+class SurgicalTomlPatcher:
+    """Zero-dependency whitelist-only atomic TOML patcher with flock, etag, AST guard & rolling backups."""
+
+    def __init__(self, config_path: Path | None = None) -> None:
+        self.config_path = (config_path or default_config_path()).expanduser()
+
+    def compute_etag(self) -> str:
+        if not self.config_path.is_file():
+            return "empty"
+        return hashlib.sha256(self.config_path.read_bytes()).hexdigest()[:16]
+
+    def read_redacted_text(self) -> str:
+        if not self.config_path.is_file():
+            return "# No config.toml yet (using zero-config defaults)\n"
+        raw = self.config_path.read_text(encoding="utf-8")
+        # Redact secret_uri values so even URI paths are masked in UI read-only preview
+        redacted = re.sub(
+            r'(secret_uri\s*=\s*)"[^"]*"',
+            r'\1"[REDACTED_SECRET_URI]"',
+            raw,
+        )
+        return sanitize_text(redacted)
+
+    def list_backups(self) -> list[dict[str, Any]]:
+        bdir = self.config_path.parent / "backups"
+        if not bdir.is_dir():
+            return []
+        items: list[dict[str, Any]] = []
+        for p in sorted(bdir.glob("config.*.toml"), reverse=True)[:MAX_ROLLING_BACKUPS]:
+            items.append(
+                {
+                    "backup_id": p.name,
+                    "size_bytes": p.stat().st_size,
+                    "mtime_ms": int(p.stat().st_mtime * 1000),
+                }
+            )
+        return items
+
+    def apply_patch(self, *, expected_etag: str, patch: Mapping[str, Any]) -> dict[str, Any]:
+        unknown = set(patch.keys()) - WHITELIST_PATCH_KEYS
+        if unknown:
+            return {
+                "ok": False,
+                "error": "non_whitelisted_patch_keys",
+                "rejected_keys": sorted(unknown),
+            }
+
+        self.config_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = self.config_path.parent / ".config.lock"
+        with lock_path.open("a+", encoding="utf-8") as lock_fh:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            try:
+                current_etag = self.compute_etag()
+                if expected_etag and expected_etag != current_etag:
+                    return {
+                        "ok": False,
+                        "error": "etag_conflict",
+                        "current_etag": current_etag,
+                    }
+
+                original_text = (
+                    self.config_path.read_text(encoding="utf-8")
+                    if self.config_path.is_file()
+                    else "version = 1\n\n[routing]\nmode = \"auto\"\n"
+                )
+                before_parsed = tomllib.loads(original_text)
+                patched_text = original_text
+
+                if "prefer_subscription_over_metered" in patch:
+                    val = patch["prefer_subscription_over_metered"]
+                    if not isinstance(val, bool):
+                        return {"ok": False, "error": "invalid_type:prefer_subscription_over_metered"}
+                    patched_text = _patch_section_key(
+                        patched_text, "routing", "prefer_subscription_over_metered", _toml_literal(val)
+                    )
+
+                if "enforce_cross_family_review" in patch:
+                    val = patch["enforce_cross_family_review"]
+                    if not isinstance(val, bool):
+                        return {"ok": False, "error": "invalid_type:enforce_cross_family_review"}
+                    patched_text = _patch_section_key(
+                        patched_text, "routing", "enforce_cross_family_review", _toml_literal(val)
+                    )
+
+                if "preferred_families" in patch:
+                    val = patch["preferred_families"]
+                    if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
+                        return {"ok": False, "error": "invalid_type:preferred_families"}
+                    patched_text = _patch_section_key(
+                        patched_text, "routing", "preferred_families", _toml_literal(val)
+                    )
+
+                if "account_enabled" in patch:
+                    acc_map = patch["account_enabled"]
+                    if not isinstance(acc_map, Mapping):
+                        return {"ok": False, "error": "invalid_type:account_enabled"}
+                    for acc_id, enabled in acc_map.items():
+                        if not isinstance(enabled, bool) or not re.match(r"^[A-Za-z0-9_-]+$", str(acc_id)):
+                            return {"ok": False, "error": f"invalid_account_patch:{acc_id}"}
+                        patched_text = _patch_section_key(
+                            patched_text, f"accounts.{acc_id}", "enabled", _toml_literal(enabled)
+                        )
+
+                for chain_field in ("role_chains", "council_chains"):
+                    if chain_field in patch:
+                        cmap = patch[chain_field]
+                        if not isinstance(cmap, Mapping):
+                            return {"ok": False, "error": f"invalid_type:{chain_field}"}
+                        for slot, models in cmap.items():
+                            if (
+                                not re.match(r"^[A-Za-z0-9_-]+$", str(slot))
+                                or not isinstance(models, list)
+                                or not all(isinstance(m, str) for m in models)
+                            ):
+                                return {"ok": False, "error": f"invalid_chain:{chain_field}.{slot}"}
+                            patched_text = _patch_section_key(
+                                patched_text, f"routing.{chain_field}", str(slot), _toml_literal(models)
+                            )
+
+                # Step 3: Syntax + semantic validation + non-whitelist AST guard
+                try:
+                    after_parsed = tomllib.loads(patched_text)
+                    parse_config_mapping(after_parsed)
+                except Exception as exc:
+                    return {"ok": False, "error": f"validation_failed:{exc}"}
+
+                # Verify no non-whitelisted top-level sections or protected account keys changed
+                for top_k in set(before_parsed.keys()) | set(after_parsed.keys()):
+                    if top_k not in {"routing", "accounts"} and before_parsed.get(top_k) != after_parsed.get(top_k):
+                        return {"ok": False, "error": f"ast_guard_violation:{top_k}"}
+                before_accs = before_parsed.get("accounts") or {}
+                after_accs = after_parsed.get("accounts") or {}
+                for acc_id, b_acc in before_accs.items():
+                    a_acc = after_accs.get(acc_id, {})
+                    for protected_key in ("kind", "family", "harness", "secret_uri", "daily_budget", "attempt_reserve"):
+                        if b_acc.get(protected_key) != a_acc.get(protected_key):
+                            return {"ok": False, "error": f"ast_guard_violation:{acc_id}.{protected_key}"}
+
+                # Step 4: Rolling 0600 backup
+                backup_id: str | None = None
+                if self.config_path.is_file():
+                    bdir = self.config_path.parent / "backups"
+                    bdir.mkdir(parents=True, exist_ok=True)
+                    os.chmod(bdir, 0o700)
+                    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+                    backup_id = f"config.{ts}.{current_etag[:8]}.toml"
+                    bpath = bdir / backup_id
+                    bpath.write_text(original_text, encoding="utf-8")
+                    os.chmod(bpath, 0o600)
+                    # Prune old backups beyond MAX_ROLLING_BACKUPS
+                    old = sorted(bdir.glob("config.*.toml"), reverse=True)[MAX_ROLLING_BACKUPS:]
+                    for stale in old:
+                        stale.unlink(missing_ok=True)
+
+                # Step 5: Private 0600 mkstemp write + fsync + os.replace
+                fd, tmp_name = tempfile.mkstemp(prefix=".config.toml.tmp.", dir=str(self.config_path.parent))
+                tmp_path = Path(tmp_name)
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as tfh:
+                        tfh.write(patched_text)
+                        tfh.flush()
+                        os.fsync(tfh.fileno())
+                    os.replace(tmp_path, self.config_path)
+                except Exception:
+                    tmp_path.unlink(missing_ok=True)
+                    raise
+
+                return {
+                    "ok": True,
+                    "new_etag": self.compute_etag(),
+                    "backup_id": backup_id,
+                }
+            finally:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+
+def _credential_type_for_account(kind: str, secret_uri: str | None) -> str:
+    if kind == "subscription_oauth":
+        return "cli_oauth"
+    if not secret_uri:
+        return "none"
+    prefix = secret_uri.split("://", 1)[0]
+    return {"op": "onepassword", "env": "env_var", "file": "file", "cmd": "command", "keychain": "keychain"}.get(
+        prefix, "uri_ref"
+    )
+
+
+class ControlService:
+    """Transport-agnostic control plane shared across MCP App (v0.2) and Studio GUI (v0.3)."""
+
+    def __init__(
+        self,
+        config: GridConfig,
+        state_db: StateDB,
+        *,
+        engine: WorkflowEngine | None = None,
+        config_path: Path | None = None,
+    ) -> None:
+        self.config = config
+        self.state_db = state_db
+        self.engine = engine or WorkflowEngine(config, state_db)
+        self.patcher = SurgicalTomlPatcher(config_path)
+        self._idempotency_cache: dict[str, dict[str, Any]] = {}
+
+    def _reload_config_if_present(self) -> None:
+        if self.patcher.config_path.is_file():
+            try:
+                self.config = load_config(self.patcher.config_path)
+                self.engine.config = self.config
+                self.engine.selector = SmartSelector(self.config, self.state_db)
+            except ConfigError:
+                pass
+
+    def _active_cooldowns(self) -> dict[str, dict[str, Any]]:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        out: dict[str, dict[str, Any]] = {}
+        with self.state_db.read_conn() as conn:
+            rows = conn.execute(
+                "SELECT scope_key, failure_class, reason, reset_at FROM cooldowns WHERE reset_at > ?",
+                (now_iso,),
+            ).fetchall()
+        for r in rows:
+            try:
+                reset_ms = int(datetime.fromisoformat(str(r["reset_at"])).timestamp() * 1000)
+            except ValueError:
+                reset_ms = 0
+            out[str(r["scope_key"])] = {
+                "failure_class": str(r["failure_class"]),
+                "reason": sanitize_text(str(r["reason"])),
+                "reset_at": str(r["reset_at"]),
+                "cooldown_until_ms": reset_ms,
+            }
+        return out
+
+    def _list_recent_tasks(self, limit: int = 12) -> list[dict[str, Any]]:
+        with self.state_db.read_conn() as conn:
+            rows = conn.execute(
+                "SELECT task_id, playbook_id, status, title, created_at, updated_at FROM tasks ORDER BY created_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def _route_preview(self) -> dict[str, list[dict[str, Any]]]:
+        selector = SmartSelector(self.config, self.state_db)
+        previews: dict[str, list[dict[str, Any]]] = {}
+        impl_family: str | None = None
+        for role in ("architect", "implementer", "verifier"):
+            caps = ("reasoning", "architecture") if role == "architect" else (("backend_code",) if role == "implementer" else ("verification",))
+            ex_fams = (impl_family,) if (role == "verifier" and impl_family) else ()
+            stage = StageRequirement(
+                stage_id=f"preview_{role}",
+                role_type=role,
+                required_capabilities=caps,
+                preferred_tier=ModelTier.FLAGSHIP if role == "architect" else ModelTier.BALANCED,
+                exclude_families=ex_fams,
+            )
+            ranked = selector.rank_routes(stage)
+            if role == "implementer" and ranked:
+                impl_family = ranked[0].route.family
+            previews[role] = [
+                {
+                    "route_id": item.route.route_id,
+                    "model": item.route.model,
+                    "family": item.route.family,
+                    "cost_mode": item.route.cost_mode.value,
+                    "score": item.score,
+                }
+                for item in ranked[:6]
+            ]
+        return previews
+
+    def get_console_snapshot(self, *, tab: str | None = None) -> dict[str, Any]:
+        self._reload_config_if_present()
+        probed = probe_local_harnesses()
+        synced = sync_discovered_routes(self.config, self.state_db, probe_report=probed)
+        cooldowns = self._active_cooldowns()
+
+        routes_view: list[dict[str, Any]] = []
+        for r in synced:
+            cd = cooldowns.get(f"route:{r.route_id}") or cooldowns.get(f"account:{r.account_id}")
+            routes_view.append(
+                {
+                    "route_id": r.route_id,
+                    "node": r.node,
+                    "harness": r.harness,
+                    "account_id": r.account_id,
+                    "channel_label": self._channel_label(r.harness, r.account_id),
+                    "family": r.family,
+                    "model": r.model,
+                    "tier": r.tier.value,
+                    "cost_mode": r.cost_mode.value,
+                    "usable": r.usable,
+                    "cooldown": cd,
+                }
+            )
+
+        accounts_view: list[dict[str, Any]] = []
+        budgets_view: list[dict[str, Any]] = []
+        for acc_id, acc in sorted(self.config.accounts.items()):
+            accounts_view.append(
+                {
+                    "account_id": acc_id,
+                    "display_name": acc.display_name,
+                    "channel_label": self._channel_label(acc.harness, acc_id),
+                    "kind": acc.kind,
+                    "family": acc.family,
+                    "harness": acc.harness,
+                    "enabled": acc.enabled,
+                    "credential_type": _credential_type_for_account(acc.kind, acc.secret_uri),
+                    "is_configured": bool(acc.kind == "subscription_oauth" or acc.secret_uri),
+                    "models": list(acc.models),
+                }
+            )
+            if acc.kind == "metered_api":
+                summary = self.state_db.get_daily_spend_summary(acc_id)
+                budgets_view.append(
+                    {
+                        "account_id": acc_id,
+                        "currency": acc.currency,
+                        "settled": round(float(summary["settled"]), 4),
+                        "reserved": round(float(summary["reserved"]), 4),
+                        "daily_budget": acc.daily_budget,
+                    }
+                )
+
+        return enforce_response_size_guard(
+            {
+                "ok": True,
+                "schema": CONTROL_SCHEMA_VERSION,
+                "view": "console",
+                "active_tab": tab or "rosters",
+                "version": __version__,
+                "server_epoch_ms": int(time.time() * 1000),
+                "config_etag": self.patcher.compute_etag(),
+                "routing": {
+                    "mode": self.config.routing.mode,
+                    "strategy": self.config.routing.strategy,
+                    "prefer_subscription_over_metered": self.config.routing.prefer_subscription_over_metered,
+                    "enforce_cross_family_review": self.config.routing.enforce_cross_family_review,
+                    "preferred_families": list(self.config.routing.preferred_families),
+                    "role_chains": {k: list(v) for k, v in self.config.routing.role_chains.items()},
+                    "council_chains": {k: list(v) for k, v in self.config.routing.council_chains.items()},
+                },
+                "playbooks": [{"id": p.playbook_id, "title": p.title} for p in list_playbooks()],
+                "routes": routes_view,
+                "accounts": accounts_view,
+                "budgets": budgets_view,
+                "route_preview": self._route_preview(),
+                "recent_tasks": self._list_recent_tasks(10),
+                "backups": self.patcher.list_backups(),
+                "config_toml_redacted": self.patcher.read_redacted_text(),
+            }
+        )
+
+    def get_monitor_snapshot(self, *, task_id: str | None = None) -> dict[str, Any]:
+        self._reload_config_if_present()
+        recent = self._list_recent_tasks(8)
+        target_id = task_id or (recent[0]["task_id"] if recent else None)
+        active_task = self.state_db.get_task(target_id) if target_id else None
+        events = self.state_db.list_events(target_id)[-50:] if target_id else []
+        artifacts_manifest = self._artifacts_manifest(target_id) if target_id else []
+        cooldowns = self._active_cooldowns()
+
+        return enforce_response_size_guard(
+            {
+                "ok": True,
+                "schema": CONTROL_SCHEMA_VERSION,
+                "view": "monitor",
+                "server_epoch_ms": int(time.time() * 1000),
+                "pool_mini_bar": {
+                    "active_cooldowns": len(cooldowns),
+                    "prefer_subscription_over_metered": self.config.routing.prefer_subscription_over_metered,
+                },
+                "active_task": active_task,
+                "events": events,
+                "last_seq": events[-1]["seq"] if events else 0,
+                "artifacts_manifest": artifacts_manifest,
+                "recent_tasks": recent,
+            }
+        )
+
+    def _artifacts_manifest(self, task_id: str) -> list[dict[str, Any]]:
+        run_dir = self.engine.runs_dir / task_id
+        manifest: list[dict[str, Any]] = []
+        candidates = [
+            ("decision", run_dir / "council" / "decision.md"),
+            ("analyst_a", run_dir / "council" / "analyst_a.md"),
+            ("analyst_b", run_dir / "council" / "analyst_b.md"),
+            ("analyst_c", run_dir / "council" / "analyst_c.md"),
+            ("proof", run_dir / "proof.md"),
+        ]
+        for key, path in candidates:
+            if path.is_file():
+                raw = path.read_bytes()
+                manifest.append(
+                    {
+                        "artifact": key,
+                        "size_bytes": len(raw),
+                        "sha256": sha256_bytes(raw),
+                    }
+                )
+        return manifest
+
+    def poll_events(self, *, task_id: str, after_seq: int = 0, limit: int = 100) -> dict[str, Any]:
+        task = self.state_db.get_task(task_id)
+        if not task:
+            return {"ok": False, "error": f"task_not_found:{task_id}"}
+        limit = max(1, min(int(limit), 100))
+        all_events = [ev for ev in self.state_db.list_events(task_id) if int(ev["seq"]) > int(after_seq)]
+        sliced = all_events[:limit]
+        next_seq = int(sliced[-1]["seq"]) if sliced else int(after_seq)
+        return enforce_response_size_guard(
+            {
+                "ok": True,
+                "schema": CONTROL_SCHEMA_VERSION,
+                "task_id": task_id,
+                "status": task["status"],
+                "events": sliced,
+                "next_seq": next_seq,
+                "has_more": len(all_events) > limit,
+                "artifacts_manifest": self._artifacts_manifest(task_id),
+            }
+        )
+
+    def read_artifact(
+        self,
+        *,
+        task_id: str,
+        artifact: str,
+        offset_bytes: int = 0,
+        max_bytes: int = DEFAULT_ARTIFACT_CHUNK_BYTES,
+    ) -> dict[str, Any]:
+        run_dir = self.engine.runs_dir / task_id
+        mapping = {
+            "analyst_a": run_dir / "council" / "analyst_a.md",
+            "analyst_b": run_dir / "council" / "analyst_b.md",
+            "analyst_c": run_dir / "council" / "analyst_c.md",
+            "decision": run_dir / "council" / "decision.md",
+            "proof": run_dir / "proof.md",
+            "stage_errors": run_dir / "stage_errors.log",
+        }
+        if artifact == "diff_summary":
+            deliv_path = run_dir / "deliverables.json"
+            if not deliv_path.is_file():
+                return {"ok": False, "error": "artifact_not_found:diff_summary"}
+            data = json.loads(deliv_path.read_text(encoding="utf-8"))
+            summary_text = json.dumps(
+                {
+                    "files_changed": data.get("preview", {}).get("files_changed", []),
+                    "verdict": data.get("verification", {}).get("verdict"),
+                    "patch_sha256": data.get("verification", {}).get("patch_sha256"),
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+            raw = summary_text.encode("utf-8")
+        else:
+            path = mapping.get(artifact)
+            if path is None or not path.is_file():
+                return {"ok": False, "error": f"artifact_not_found:{artifact}"}
+            raw = sanitize_text(path.read_text(encoding="utf-8", errors="replace")).encode("utf-8")
+
+        offset = max(0, int(offset_bytes))
+        chunk_limit = max(1024, min(int(max_bytes), DEFAULT_ARTIFACT_CHUNK_BYTES))
+        chunk = raw[offset : offset + chunk_limit]
+        next_offset = offset + len(chunk)
+        return enforce_response_size_guard(
+            {
+                "ok": True,
+                "schema": CONTROL_SCHEMA_VERSION,
+                "task_id": task_id,
+                "artifact": artifact,
+                "sha256": sha256_bytes(raw),
+                "total_bytes": len(raw),
+                "offset_bytes": offset,
+                "next_offset": next_offset,
+                "eof": next_offset >= len(raw),
+                "chunk_utf8": chunk.decode("utf-8", errors="replace"),
+            }
+        )
+
+    def patch_config(self, *, expected_etag: str, patch: Mapping[str, Any]) -> dict[str, Any]:
+        res = self.patcher.apply_patch(expected_etag=expected_etag, patch=patch)
+        if not res.get("ok"):
+            return enforce_response_size_guard({"schema": CONTROL_SCHEMA_VERSION, **res})
+        self._reload_config_if_present()
+        return enforce_response_size_guard(
+            {
+                "ok": True,
+                "schema": CONTROL_SCHEMA_VERSION,
+                "new_etag": res["new_etag"],
+                "backup_id": res["backup_id"],
+                "route_preview": self._route_preview(),
+                "config_toml_redacted": self.patcher.read_redacted_text(),
+            }
+        )
+
+    def run_smoke(
+        self,
+        *,
+        scope: str = "subscription_only",
+        route_ids: Sequence[str] | None = None,
+        allow_metered_cost: bool = False,
+    ) -> dict[str, Any]:
+        self._reload_config_if_present()
+        probed = probe_local_harnesses()
+        synced = sync_discovered_routes(self.config, self.state_db, probe_report=probed)
+        results: list[dict[str, Any]] = []
+        seen_harnesses: set[str] = set()
+        for r in synced:
+            if not r.usable:
+                continue
+            if route_ids and r.route_id not in route_ids:
+                continue
+            if scope == "subscription_only" and r.cost_mode != CostMode.SUBSCRIPTION_QUOTA:
+                continue
+            if r.cost_mode == CostMode.METERED_API and not allow_metered_cost:
+                results.append(
+                    {
+                        "route_id": r.route_id,
+                        "ok": False,
+                        "skipped": True,
+                        "reason": "metered_cost_confirmation_required",
+                    }
+                )
+                continue
+            if not route_ids and r.harness in seen_harnesses:
+                continue
+            adapter = self.engine.adapters.get(r.harness)
+            if adapter is None:
+                continue
+            seen_harnesses.add(r.harness)
+            req = HarnessRequest(
+                task_id=f"smoke_{uuid.uuid4().hex[:6]}",
+                stage_id="ui_smoke",
+                route=r,
+                prompt="Reply with exactly one word: OK",
+                cwd=Path.cwd(),
+                write_mode="read_only",
+                timeout_seconds=30,
+                extra_env=self.engine._build_env_for_account(r.account_id),
+            )
+            resp = adapter.invoke(req)
+            results.append(
+                {
+                    "route_id": r.route_id,
+                    "harness": r.harness,
+                    "cost_mode": r.cost_mode.value,
+                    "ok": resp.exit_code == 0,
+                    "latency_ms": resp.duration_ms,
+                    "error_code": None if resp.exit_code == 0 else f"exit_{resp.exit_code}",
+                }
+            )
+        return enforce_response_size_guard(
+            {
+                "ok": True,
+                "schema": CONTROL_SCHEMA_VERSION,
+                "scope": scope,
+                "results": results,
+            }
+        )
+
+    def task_action(
+        self,
+        *,
+        action: str,
+        task_id: str,
+        expected_artifact_sha256: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        if idempotency_key and idempotency_key in self._idempotency_cache:
+            return self._idempotency_cache[idempotency_key]
+
+        task = self.state_db.get_task(task_id)
+        if not task:
+            return {"ok": False, "error": f"task_not_found:{task_id}"}
+
+        result: dict[str, Any]
+        if action == "preview_apply":
+            diff_res = self.read_artifact(task_id=task_id, artifact="diff_summary")
+            result = {
+                "ok": bool(diff_res.get("ok")),
+                "schema": CONTROL_SCHEMA_VERSION,
+                "action": "preview_apply",
+                "task_id": task_id,
+                "task_status": task["status"],
+                "diff_preview": diff_res.get("chunk_utf8") if diff_res.get("ok") else None,
+            }
+        elif action == "apply":
+            res = self.engine.apply_task(task_id)
+            result = {"ok": True, "schema": CONTROL_SCHEMA_VERSION, "action": "apply", **res}
+        elif action == "rollback":
+            res = self.engine.rollback_task(task_id)
+            result = {"ok": True, "schema": CONTROL_SCHEMA_VERSION, "action": "rollback", **res}
+        elif action == "spawn_code_strict":
+            decision_path = self.engine.runs_dir / task_id / "council" / "decision.md"
+            if not decision_path.is_file():
+                return {"ok": False, "error": "decision_artifact_missing"}
+            raw_bytes = decision_path.read_bytes()
+            actual_sha = sha256_bytes(raw_bytes)
+            if expected_artifact_sha256 and actual_sha != expected_artifact_sha256:
+                return {"ok": False, "error": "artifact_sha256_mismatch", "actual_sha256": actual_sha}
+            child = self.engine.run_task(
+                goal=f"Implement approved council decision from {task_id}: {task['title']}",
+                workspace_path=str(task["source_path"]),
+                playbook_id="code_strict",
+                design_context=raw_bytes.decode("utf-8", errors="replace"),
+            )
+            result = {
+                "ok": True,
+                "schema": CONTROL_SCHEMA_VERSION,
+                "action": "spawn_code_strict",
+                "parent_task_id": task_id,
+                "child_task_id": child["task_id"],
+                "task_status": child["status"],
+            }
+        else:
+            return {"ok": False, "error": f"unsupported_action:{action}"}
+
+        guarded = enforce_response_size_guard(result)
+        if idempotency_key:
+            self._idempotency_cache[idempotency_key] = guarded
+        return guarded
+
+    def _channel_label(self, harness: str, account_id: str) -> str:
+        acc = self.config.accounts.get(account_id)
+        if acc and acc.display_name:
+            return acc.display_name
+        return f"{harness} / {account_id}"
+
+    def validate_plan_pins(
+        self,
+        plan_record: Mapping[str, Any],
+        pinned_routes: Mapping[str, str] | None,
+    ) -> tuple[bool, str | None]:
+        from .workflow.engine import OPTIONAL_SKIPPABLE_ANALYSTS, SKIP_ROUTE_SENTINEL
+
+        if not pinned_routes:
+            return True, None
+        valid_stages = {str(r.get("stage_id")) for r in (plan_record.get("roster") or [])}
+        usable_ids = {r.route_id for r in self.state_db.list_routes() if r.usable}
+        for stage_id, route_id in pinned_routes.items():
+            if valid_stages and stage_id not in valid_stages:
+                return False, f"invalid_plan_stage:{stage_id}"
+            if route_id == SKIP_ROUTE_SENTINEL:
+                if stage_id not in OPTIONAL_SKIPPABLE_ANALYSTS:
+                    return False, f"stage_not_skippable:{stage_id}"
+                continue
+            if route_id not in usable_ids:
+                return False, f"route_unavailable:{route_id}"
+        return True, None
+
+    def plan_task(
+        self,
+        *,
+        goal: str,
+        workspace_path: str,
+        playbook_id: str = "code_strict",
+        design_context: str | None = None,
+        strategy_override: str | None = None,
+        pinned_routes: Mapping[str, str] | None = None,
+        check_command: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        """Compute upfront collaboration roster & persist a pre-flight plan (0 tokens, 0 workspace mutation)."""
+        from .workflow.playbooks import load_playbook
+
+        self._reload_config_if_present()
+        probed = probe_local_harnesses()
+        synced = sync_discovered_routes(self.config, self.state_db, probe_report=probed)
+        playbook = load_playbook(playbook_id)
+
+        roster = self.engine._build_execution_roster(
+            playbook,
+            pinned_routes=dict(pinned_routes or {}),
+            strategy_override=strategy_override,
+            has_frozen_design=bool(design_context),
+        )
+        route_by_id = {r.route_id: r for r in synced}
+        available_models = [
+            {
+                "route_id": r.route_id,
+                "node": r.node,
+                "account_id": r.account_id,
+                "channel_label": self._channel_label(r.harness, r.account_id),
+                "model": r.model,
+                "family": r.family,
+                "harness": r.harness,
+                "cost_mode": r.cost_mode.value,
+                "tier": r.tier.value,
+            }
+            for r in synced
+            if r.usable
+        ]
+        explicit_pins = dict(pinned_routes or {})
+        enriched_roster: list[dict[str, Any]] = []
+        for item in roster:
+            copy_item = dict(item)
+            sid = str(item["stage_id"])
+            rid = str(item.get("route_id") or "")
+            spec = route_by_id.get(rid)
+            acc_id = spec.account_id if spec else (rid.split(":")[2] if rid.count(":") >= 3 else "")
+            harness_name = str(item.get("harness") or (spec.harness if spec else ""))
+            copy_item["account_id"] = acc_id
+            copy_item["channel_label"] = self._channel_label(harness_name, acc_id) if acc_id else harness_name
+            copy_item["selection_mode"] = "pinned" if sid in explicit_pins else "auto"
+            enriched_roster.append(copy_item)
+
+        plan_id = f"pln_{uuid.uuid4().hex[:10]}"
+        plans_dir = self.engine.runs_dir / "_plans"
+        plans_dir.mkdir(parents=True, exist_ok=True)
+        plan_record = {
+            "plan_id": plan_id,
+            "goal": goal,
+            "workspace_path": str(Path(workspace_path).resolve()),
+            "playbook_id": playbook_id,
+            "design_context": design_context,
+            "strategy_override": strategy_override,
+            "pinned_routes": dict(pinned_routes or {}),
+            "check_command": list(check_command) if check_command else None,
+            "roster": enriched_roster,
+            "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        }
+        (plans_dir / f"{plan_id}.json").write_text(
+            json.dumps(plan_record, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        return enforce_response_size_guard(
+            {
+                "ok": True,
+                "schema": CONTROL_SCHEMA_VERSION,
+                "view": "plan",
+                "plan_id": plan_id,
+                "playbook_id": playbook_id,
+                "playbook_title": playbook.title,
+                "goal": goal[:300],
+                "workspace_path": plan_record["workspace_path"],
+                "roster": enriched_roster,
+                "available_models": available_models,
+                "config_etag": self.patcher.compute_etag(),
+                "prefer_subscription_over_metered": self.config.routing.prefer_subscription_over_metered,
+                "enforce_cross_family_review": self.config.routing.enforce_cross_family_review,
+            }
+        )
+
+    def load_plan(self, plan_id: str) -> dict[str, Any] | None:
+        p = self.engine.runs_dir / "_plans" / f"{plan_id}.json"
+        if not p.is_file():
+            return None
+        return json.loads(p.read_text(encoding="utf-8"))
+

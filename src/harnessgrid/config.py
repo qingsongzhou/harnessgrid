@@ -42,6 +42,8 @@ class RoutingConfig:
     auto_discover_harnesses: bool = True
     preferred_families: tuple[str, ...] = ()
     on_all_routes_exhausted: str = "wait_reset"
+    role_chains: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    council_chains: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -57,6 +59,7 @@ class AccountConfig:
     kind: str
     family: str
     harness: str
+    display_name: str | None = None
     enabled: bool = True
     secret_uri: str | None = None
     currency: str = "USD"
@@ -118,6 +121,18 @@ def parse_config_mapping(raw: Mapping[str, Any]) -> GridConfig:
     prefs = rt_raw.get("preferred_families", ())
     if not isinstance(prefs, (list, tuple)) or not all(isinstance(x, str) for x in prefs):
         raise ConfigError("routing.preferred_families must be a list of strings")
+    def _parse_chains(raw_map: Any, label: str) -> dict[str, tuple[str, ...]]:
+        if not raw_map:
+            return {}
+        if not isinstance(raw_map, Mapping):
+            raise ConfigError(f"routing.{label} must be a table/object")
+        out: dict[str, tuple[str, ...]] = {}
+        for k, v in raw_map.items():
+            if not isinstance(v, (list, tuple)) or not all(isinstance(x, str) for x in v):
+                raise ConfigError(f"routing.{label}.{k} must be a list of strings")
+            out[str(k)] = tuple(x.strip() for x in v if x.strip())
+        return out
+
     routing = RoutingConfig(
         mode=mode,
         strategy=strategy,
@@ -126,6 +141,8 @@ def parse_config_mapping(raw: Mapping[str, Any]) -> GridConfig:
         auto_discover_harnesses=bool(rt_raw.get("auto_discover_harnesses", True)),
         preferred_families=tuple(x.strip() for x in prefs if x.strip()),
         on_all_routes_exhausted=exhausted,
+        role_chains=_parse_chains(rt_raw.get("role_chains"), "role_chains"),
+        council_chains=_parse_chains(rt_raw.get("council_chains"), "council_chains"),
     )
 
     ws_raw = raw.get("workspace") or {}
@@ -179,11 +196,15 @@ def parse_config_mapping(raw: Mapping[str, Any]) -> GridConfig:
         if not isinstance(extra_env_raw, Mapping):
             raise ConfigError(f"Account {acc_id!r} extra_env must be a string mapping")
 
+        display_name_raw = item.get("display_name")
+        display_name = str(display_name_raw).strip() if display_name_raw is not None and str(display_name_raw).strip() else None
+
         accounts[str(acc_id)] = AccountConfig(
             account_id=str(acc_id),
             kind=kind,
             family=family,
             harness=harness,
+            display_name=display_name,
             enabled=bool(item.get("enabled", True)),
             secret_uri=secret_uri,
             currency=str(item.get("currency", "USD")),

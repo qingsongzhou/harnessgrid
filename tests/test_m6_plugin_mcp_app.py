@@ -1,0 +1,555 @@
+"""M6 unit tests: v0.2 ControlService, Surgical TOML Patcher, SEP-1865 MCP App & Antigravity Plugin."""
+
+from __future__ import annotations
+
+import json
+import stat
+import tempfile
+import unittest
+from pathlib import Path
+
+from harnessgrid.config import GridConfig, RoutingConfig, load_config
+from harnessgrid.connect import connect_local_hosts
+from harnessgrid.control import ControlService, SurgicalTomlPatcher, enforce_response_size_guard
+from harnessgrid.contracts import CostMode, HarnessRequest, HarnessResponse, ModelTier, RouteSpec
+from harnessgrid.harnesses.mock import MockHarnessAdapter
+from harnessgrid.mcp_server import HarnessGridMCPServer
+from harnessgrid.router.state_db import StateDB
+from harnessgrid.ui_assets import APP_HTML_MIME, APP_HTML_URI
+from harnessgrid.workflow.engine import WorkflowEngine
+
+
+class TestM6PluginMCPApp(unittest.TestCase):
+    def test_surgical_toml_patcher_preserves_comments_enforces_whitelist_etag_and_backups(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.toml"
+            cfg_path.write_text(
+                "# User custom header comment\n"
+                "version = 1\n\n"
+                "[routing]\n"
+                "mode = \"auto\"\n"
+                "strategy = \"balanced\"\n"
+                "prefer_subscription_over_metered = true # keep my inline comment\n"
+                "preferred_families = [\"gemini\", \"openai\"]\n\n"
+                "[accounts.deepseek_direct]\n"
+                "kind = \"metered_api\"\n"
+                "family = \"deepseek\"\n"
+                "harness = \"dsh\"\n"
+                "secret_uri = \"env://DEEPSEEK_API_KEY\"\n"
+                "daily_budget = 30.0\n"
+                "enabled = true\n",
+                encoding="utf-8",
+            )
+            patcher = SurgicalTomlPatcher(cfg_path)
+            etag1 = patcher.compute_etag()
+
+            # 1. Reject non-whitelisted keys (e.g. secret_uri tampering)
+            bad = patcher.apply_patch(expected_etag=etag1, patch={"secret_uri": "env://HACKED"})
+            self.assertFalse(bad["ok"])
+            self.assertEqual(bad["error"], "non_whitelisted_patch_keys")
+
+            # 2. Reject stale etag
+            stale = patcher.apply_patch(
+                expected_etag="wrong_etag",
+                patch={"prefer_subscription_over_metered": False},
+            )
+            self.assertFalse(stale["ok"])
+            self.assertEqual(stale["error"], "etag_conflict")
+
+            # 3. Valid whitelist patch preserves comments, updates values, adds chains, creates 0600 backup
+            ok = patcher.apply_patch(
+                expected_etag=etag1,
+                patch={
+                    "prefer_subscription_over_metered": False,
+                    "preferred_families": ["openai", "gemini"],
+                    "account_enabled": {"deepseek_direct": False},
+                    "council_chains": {"analyst_a": ["gemini-4-carbon", "claude-opus-5-5"]},
+                },
+            )
+            self.assertTrue(ok["ok"], msg=ok)
+            self.assertNotEqual(ok["new_etag"], etag1)
+            self.assertIsNotNone(ok["backup_id"])
+
+            updated_text = cfg_path.read_text(encoding="utf-8")
+            self.assertIn("# User custom header comment", updated_text)
+            self.assertIn("# keep my inline comment", updated_text)
+            loaded = load_config(cfg_path)
+            self.assertFalse(loaded.routing.prefer_subscription_over_metered)
+            self.assertEqual(loaded.routing.preferred_families, ("openai", "gemini"))
+            self.assertFalse(loaded.accounts["deepseek_direct"].enabled)
+            self.assertEqual(
+                loaded.routing.council_chains["analyst_a"],
+                ("gemini-4-carbon", "claude-opus-5-5"),
+            )
+
+            # Verify 0600 rolling backup & redacted read
+            bfile = cfg_path.parent / "backups" / ok["backup_id"]
+            self.assertTrue(bfile.is_file())
+            self.assertEqual(stat.S_IMODE(bfile.stat().st_mode), 0o600)
+            redacted = patcher.read_redacted_text()
+            self.assertNotIn("env://DEEPSEEK_API_KEY", redacted)
+            self.assertIn("[REDACTED_SECRET_URI]", redacted)
+
+    def test_mcp_sep1865_resources_dynamic_tool_filtering_and_app_only_tools(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = StateDB(root / "state")
+            cfg_path = root / "config.toml"
+            cfg_path.write_text("version = 1\n\n[routing]\nmode = \"auto\"\n", encoding="utf-8")
+            cfg = load_config(cfg_path)
+
+            # 1. Pure-text host (no UI capability): sees ONLY 6 classic tools (incl. hgrid_plan)
+            plain_mcp = HarnessGridMCPServer(cfg, db, config_path=cfg_path, ui_enabled=False)
+            plain_mcp.handle_message(
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"clientInfo": {"name": "codex-cli"}}}
+            )
+            plain_tools = plain_mcp.handle_message({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})["result"]["tools"]
+            self.assertEqual(len(plain_tools), 6)
+            self.assertTrue(all(not t["name"].startswith("hgrid_ui_") for t in plain_tools))
+
+            # 2. UI-capable host (Antigravity): sees 14 tools + UI metadata + resources/read app.html
+            ui_mcp = HarnessGridMCPServer(cfg, db, config_path=cfg_path)
+            init_resp = ui_mcp.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "clientInfo": {"name": "antigravity"},
+                        "capabilities": {"experimental": {"mcp-app-ui": {}}},
+                    },
+                }
+            )
+            self.assertIn("resources", init_resp["result"]["capabilities"])
+            ui_tools = ui_mcp.handle_message({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})["result"]["tools"]
+            self.assertEqual(len(ui_tools), 14)
+            by_name = {t["name"]: t for t in ui_tools}
+            self.assertEqual(by_name["hgrid_plan"]["_meta"]["ui"]["resourceUri"], APP_HTML_URI)
+            self.assertEqual(by_name["hgrid_run"]["_meta"]["ui"]["resourceUri"], APP_HTML_URI)
+            self.assertEqual(by_name["hgrid_ui_execute_plan"]["_meta"]["ui"]["visibility"], ["app"])
+            self.assertEqual(by_name["hgrid_ui_patch_config"]["_meta"]["ui"]["visibility"], ["app"])
+            self.assertEqual(
+                by_name["hgrid_ui_open_console"]["_meta"]["com.google.antigravity/ui"]["entrypoints"][0]["type"],
+                "global",
+            )
+
+            # 3. resources/list & resources/read return single-file HTML < 10 MiB
+            res_list = ui_mcp.handle_message({"jsonrpc": "2.0", "id": 3, "method": "resources/list"})["result"]["resources"]
+            self.assertEqual(res_list[0]["uri"], APP_HTML_URI)
+            self.assertEqual(res_list[0]["mimeType"], APP_HTML_MIME)
+            res_read = ui_mcp.handle_message(
+                {"jsonrpc": "2.0", "id": 4, "method": "resources/read", "params": {"uri": APP_HTML_URI}}
+            )["result"]["contents"][0]
+            self.assertIn("ui/initialize", res_read["text"])
+            self.assertLess(len(res_read["text"].encode("utf-8")), 10 * 1024 * 1024)
+
+            # 4. Entrypoint `{}` empty-arg launch succeeds cleanly
+            console_resp = ui_mcp.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "tools/call",
+                    "params": {"name": "hgrid_ui_open_console", "arguments": {}},
+                }
+            )["result"]
+            self.assertFalse(console_resp["isError"])
+            self.assertEqual(console_resp["structuredContent"]["view"], "console")
+
+            # 5. ResponseSizeGuard enforces 512 KiB hard ceiling
+            huge = enforce_response_size_guard({"blob": "x" * (600 * 1024)})
+            self.assertFalse(huge["ok"])
+            self.assertEqual(huge["error"], "response_payload_too_large")
+
+    def test_chunked_artifact_reader_and_antigravity_plugin_connect_uninstall(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work = root / "ws"
+            work.mkdir()
+            db = StateDB(root / "state")
+            route = RouteSpec(
+                node="local",
+                harness="mock",
+                account_id="sub1",
+                family="gemini",
+                model="gemini-4-carbon",
+                tier=ModelTier.FLAGSHIP,
+                capabilities=("reasoning", "architecture"),
+                cost_mode=CostMode.SUBSCRIPTION_QUOTA,
+            )
+            db.upsert_route(route)
+            cfg = GridConfig(routing=RoutingConfig(mode="auto"))
+
+            big_text = "SECTION_START\n" + ("B" * 4000) + "\nSECTION_END"
+            engine = WorkflowEngine(
+                cfg,
+                db,
+                adapters={
+                    "mock": MockHarnessAdapter(
+                        lambda req, _a: HarnessResponse(
+                            exit_code=0,
+                            stdout=big_text,
+                            stderr="",
+                            requested_model=req.route.model,
+                        )
+                    )
+                },
+            )
+            res = engine.run_task(goal="Big council", workspace_path=work, playbook_id="council_decision")
+            self.assertEqual(res["status"], "ready_to_apply")
+
+            ctrl = ControlService(cfg, db, engine=engine, config_path=root / "config.toml")
+            c1 = ctrl.read_artifact(task_id=res["task_id"], artifact="decision", offset_bytes=0, max_bytes=2048)
+            self.assertTrue(c1["ok"])
+            self.assertFalse(c1["eof"])
+            c2 = ctrl.read_artifact(
+                task_id=res["task_id"], artifact="decision", offset_bytes=c1["next_offset"], max_bytes=4096
+            )
+            self.assertTrue(c2["ok"])
+            self.assertTrue(c2["eof"])
+            self.assertIn("SECTION_END", c1["chunk_utf8"] + c2["chunk_utf8"])
+
+            # Antigravity plugin install & clean uninstall
+            fake_home = root / "home"
+            fake_home.mkdir()
+            inst = connect_local_hosts(home_dir=fake_home, target="antigravity-plugin")
+            self.assertTrue(inst["ok"])
+            pdir = fake_home / ".gemini" / "config" / "plugins" / "harnessgrid"
+            self.assertTrue((pdir / "plugin.json").is_file())
+            self.assertTrue((pdir / "mcp_config.json").is_file())
+            self.assertTrue((pdir / "skills" / "harnessgrid" / "SKILL.md").is_file())
+            self.assertTrue((pdir / "assets" / "logo.svg").is_file())
+
+            uninst = connect_local_hosts(home_dir=fake_home, target="antigravity-plugin", uninstall=True)
+            self.assertTrue(uninst["ok"])
+            self.assertFalse(pdir.exists())
+
+    def test_cross_family_verifier_security_regressions(self) -> None:
+        """Regression tests for array-of-tables boundary, strict UI ext matching, wire-size cap & error redaction."""
+        from harnessgrid.control import MAX_MCP_PAYLOAD_BYTES, _patch_section_key
+        from harnessgrid.mcp_server import _client_supports_ui
+        import tomllib
+
+        # 1. [[plugins]] array-of-tables must terminate [routing] section cleanly
+        sample = '[routing]\nmode = "auto"\n[[plugins]]\nname = "demo"\n'
+        patched = _patch_section_key(sample, "routing", "enforce_cross_family_review", "true")
+        parsed = tomllib.loads(patched)
+        self.assertTrue(parsed["routing"]["enforce_cross_family_review"])
+        self.assertNotIn("enforce_cross_family_review", parsed["plugins"][0])
+
+        # 2. Unrelated extension containing substring "ui" (like "example/build") must NOT enable UI
+        self.assertFalse(_client_supports_ui({"capabilities": {"extensions": {"example/build": {}}}}))
+        self.assertTrue(_client_supports_ui({"capabilities": {"extensions": {"io.modelcontextprotocol/ui": {}}}}))
+
+        # 3. 300 KiB payload in both content + structuredContent stays strictly <= 512 KiB wire cap; errors redacted
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = StateDB(root / "state")
+            cfg = GridConfig(routing=RoutingConfig(mode="auto"))
+            srv = HarnessGridMCPServer(cfg, db, ui_enabled=True)
+            srv._call_tool = lambda *_a, **_kw: {"ok": True, "view": "run", "blob": "x" * (300 * 1024)}  # type: ignore[method-assign]
+            resp = srv.handle_message({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "hgrid_status", "arguments": {}}})
+            wire_bytes = len((json.dumps(resp, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
+            self.assertLessEqual(wire_bytes, MAX_MCP_PAYLOAD_BYTES)
+
+            def _boom(*_a: object, **_kw: object) -> dict:
+                raise RuntimeError("Upstream failed with key sk-secret1234567890abcdef123456")
+
+            srv._call_tool = _boom  # type: ignore[method-assign]
+            err_resp = srv.handle_message({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "hgrid_status", "arguments": {}}})
+            err_text = err_resp["result"]["content"][0]["text"]
+            self.assertNotIn("sk-secret1234567890abcdef123456", err_text)
+
+    def test_plan_card_and_zero_token_execute_plan_with_single_run_override(self) -> None:
+        """hgrid_plan -> hgrid_ui_execute_plan applies single-run pinned_routes without mutating config.toml."""
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work = root / "ws"
+            work.mkdir()
+            db = StateDB(root / "state")
+            cfg_path = root / "config.toml"
+            original_toml = 'version = 1\n\n[routing]\nmode = "auto"\n'
+            cfg_path.write_text(original_toml, encoding="utf-8")
+            cfg = load_config(cfg_path)
+
+            r_gem = RouteSpec(
+                node="local",
+                harness="mock",
+                account_id="sub_gem",
+                family="gemini",
+                model="gemini-4-carbon",
+                tier=ModelTier.FLAGSHIP,
+                capabilities=("reasoning", "architecture"),
+                cost_mode=CostMode.SUBSCRIPTION_QUOTA,
+            )
+            r_oai = RouteSpec(
+                node="local",
+                harness="mock",
+                account_id="sub_oai",
+                family="openai",
+                model="gpt-6.2-sol",
+                tier=ModelTier.FLAGSHIP,
+                capabilities=("reasoning", "architecture"),
+                cost_mode=CostMode.SUBSCRIPTION_QUOTA,
+            )
+            db.upsert_route(r_gem)
+            db.upsert_route(r_oai)
+
+            seen_models: dict[str, str] = {}
+
+            def _mock_exec(req: HarnessRequest, _a: object) -> HarnessResponse:
+                seen_models[req.stage_id] = req.route.model
+                return HarnessResponse(exit_code=0, stdout=f"ok:{req.route.model}", stderr="", requested_model=req.route.model)
+
+            engine = WorkflowEngine(cfg, db, adapters={"mock": MockHarnessAdapter(_mock_exec)})
+            srv = HarnessGridMCPServer(cfg, db, config_path=cfg_path, ui_enabled=True)
+            srv.engine = engine
+            srv.control.engine = engine
+
+            # 1. hgrid_plan returns view="plan" with plan_id & proposed roster
+            plan_resp = srv.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "hgrid_plan",
+                        "arguments": {
+                            "goal": "Compare SQLite vs DuckDB",
+                            "workspace_path": str(work),
+                            "playbook": "council_decision",
+                        },
+                    },
+                }
+            )["result"]
+            self.assertFalse(plan_resp["isError"])
+            sc = plan_resp["structuredContent"]
+            self.assertEqual(sc["view"], "plan")
+            self.assertTrue(sc["plan_id"].startswith("pln_"))
+            self.assertEqual(len(sc["roster"]), 4)
+
+            # 2. hgrid_ui_execute_plan overrides decision route for THIS run only
+            exec_resp = srv.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "hgrid_ui_execute_plan",
+                        "arguments": {
+                            "plan_id": sc["plan_id"],
+                            "pinned_routes": {"decision": r_oai.route_id},
+                            "save_as_global_default": False,
+                        },
+                    },
+                }
+            )["result"]
+            self.assertFalse(exec_resp["isError"])
+            run_sc = exec_resp["structuredContent"]
+            self.assertEqual(run_sc["view"], "run")
+            task_id = run_sc["task_id"]
+
+            # Wait briefly for mock thread to complete
+            for _ in range(40):
+                t = db.get_task(task_id)
+                if t and t["status"] in ("ready_to_apply", "completed", "failed"):
+                    break
+                time.sleep(0.05)
+            t = db.get_task(task_id)
+            self.assertIsNotNone(t)
+            self.assertEqual(t["status"], "ready_to_apply")
+            self.assertEqual(seen_models.get("decision"), "gpt-6.2-sol")
+
+            # Global config.toml must remain completely untouched
+            self.assertEqual(cfg_path.read_text(encoding="utf-8"), original_toml)
+
+    def test_p0_channel_labels_mixed_family_pin_validation_and_size_reporting(self) -> None:
+        """P0 regressions: display_name, mixed-family discovery, strict pin validation, and SEP-1865 size-changed."""
+        from harnessgrid.router.discovery import profile_model
+        from harnessgrid.ui_assets import load_app_html
+
+        # 1. Mixed-family account (e.g. grok_build with account_family='xai' serving Claude & GPT)
+        fam_claude, _, _ = profile_model("claude-opus-5-5", account_family="xai")
+        fam_gpt, _, _ = profile_model("gpt-6.2-sol", account_family="xai")
+        fam_grok, _, _ = profile_model("grok-4.7", account_family="xai")
+        fam_custom, _, _ = profile_model("acme-internal-v1", account_family="acme")
+        self.assertEqual(fam_claude, "anthropic")
+        self.assertEqual(fam_gpt, "openai")
+        self.assertEqual(fam_grok, "xai")
+        self.assertEqual(fam_custom, "acme")
+
+        # 2. Account display_name flows into plan_task available_models & roster; invalid pin rejected fail-closed
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work = root / "ws"
+            work.mkdir()
+            db = StateDB(root / "state")
+            cfg_path = root / "config.toml"
+            cfg_path.write_text(
+                'version = 1\n\n'
+                '[routing]\nmode = "auto"\nauto_discover_harnesses = false\n\n'
+                '[accounts.grok_build]\n'
+                'kind = "subscription_plan"\n'
+                'family = "xai"\n'
+                'harness = "mock"\n'
+                'display_name = "Grok Build 套餐"\n'
+                'models = ["grok-4.7", "gpt-6.2-sol"]\n',
+                encoding="utf-8",
+            )
+            cfg = load_config(cfg_path)
+            self.assertEqual(cfg.accounts["grok_build"].display_name, "Grok Build 套餐")
+
+            r_gpt = RouteSpec(
+                node="local",
+                harness="mock",
+                account_id="grok_build",
+                family="openai",
+                model="gpt-6.2-sol",
+                tier=ModelTier.BALANCED,
+                capabilities=("reasoning", "architecture"),
+                cost_mode=CostMode.SUBSCRIPTION_QUOTA,
+            )
+            db.upsert_route(r_gpt)
+            engine = WorkflowEngine(
+                cfg,
+                db,
+                adapters={"mock": MockHarnessAdapter(lambda req, _a: HarnessResponse(exit_code=0, stdout="ok", stderr=""))},
+            )
+            srv = HarnessGridMCPServer(cfg, db, config_path=cfg_path, ui_enabled=True)
+            srv.engine = engine
+            srv.control.engine = engine
+
+            plan_sc = srv.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "hgrid_plan",
+                        "arguments": {"goal": "Test channel labels", "workspace_path": str(work), "playbook": "council_decision"},
+                    },
+                }
+            )["result"]["structuredContent"]
+            self.assertTrue(plan_sc["ok"])
+            self.assertEqual(plan_sc["available_models"][0]["account_id"], "grok_build")
+            self.assertEqual(plan_sc["available_models"][0]["channel_label"], "Grok Build 套餐")
+            self.assertEqual(plan_sc["roster"][0]["channel_label"], "Grok Build 套餐")
+            self.assertEqual(plan_sc["roster"][0]["selection_mode"], "auto")
+
+            # Reject unavailable pinned route instead of silent fallback
+            bad_exec = srv.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "hgrid_ui_execute_plan",
+                        "arguments": {
+                            "plan_id": plan_sc["plan_id"],
+                            "pinned_routes": {"decision": "local:codex:codex_plus:nonexistent-model"},
+                        },
+                    },
+                }
+            )["result"]["structuredContent"]
+            self.assertFalse(bad_exec["ok"])
+            self.assertIn("route_unavailable:", bad_exec["error"])
+
+        # 3. app.html carries SEP-1865 size-changed + ResizeObserver + v3 topology & channel pills (no model-name bug)
+        html = load_app_html()
+        self.assertIn("ui/notifications/size-changed", html)
+        self.assertIn("ResizeObserver", html)
+        self.assertIn("ch-pill", html)
+        self.assertIn("parallel-grid", html)
+        self.assertIn("__skip__", html)
+        self.assertIn("去掉该评审", html)
+        self.assertNotIn("curEff.model === m.model", html)
+        self.assertNotIn("跨家族 ✓", html)
+        self.assertNotIn("¥0", html)
+
+    def test_optional_skip_analyst_c_two_seat_council_and_required_seat_guard(self) -> None:
+        """Skipping analyst_c via __skip__ runs 2-seat A+B -> D; skipping required seats is rejected."""
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work = root / "ws"
+            work.mkdir()
+            db = StateDB(root / "state")
+            cfg_path = root / "config.toml"
+            cfg_path.write_text('version = 1\n\n[routing]\nmode = "auto"\nauto_discover_harnesses = false\n', encoding="utf-8")
+            cfg = load_config(cfg_path)
+
+            r_a = RouteSpec(
+                node="local", harness="mock", account_id="sub_gem", family="gemini",
+                model="gemini-4-carbon", tier=ModelTier.FLAGSHIP,
+                capabilities=("reasoning", "architecture"), cost_mode=CostMode.SUBSCRIPTION_QUOTA,
+            )
+            r_b = RouteSpec(
+                node="local", harness="mock", account_id="sub_oai", family="openai",
+                model="gpt-6.2-astra", tier=ModelTier.FLAGSHIP,
+                capabilities=("reasoning", "architecture"), cost_mode=CostMode.SUBSCRIPTION_QUOTA,
+            )
+            db.upsert_route(r_a)
+            db.upsert_route(r_b)
+
+            invoked_stages: list[str] = []
+
+            def _mock_exec(req: HarnessRequest, _a: object) -> HarnessResponse:
+                invoked_stages.append(req.stage_id)
+                return HarnessResponse(exit_code=0, stdout=f"analysis:{req.stage_id}", stderr="", requested_model=req.route.model)
+
+            engine = WorkflowEngine(cfg, db, adapters={"mock": MockHarnessAdapter(_mock_exec)})
+            srv = HarnessGridMCPServer(cfg, db, config_path=cfg_path, ui_enabled=True)
+            srv.engine = engine
+            srv.control.engine = engine
+
+            plan_sc = srv.handle_message(
+                {
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {
+                        "name": "hgrid_plan",
+                        "arguments": {"goal": "Two-seat council test", "workspace_path": str(work), "playbook": "council_decision"},
+                    },
+                }
+            )["result"]["structuredContent"]
+
+            # 1. Required seats (analyst_a) cannot be skipped
+            bad = srv.handle_message(
+                {
+                    "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                    "params": {
+                        "name": "hgrid_ui_execute_plan",
+                        "arguments": {"plan_id": plan_sc["plan_id"], "pinned_routes": {"analyst_a": "__skip__"}},
+                    },
+                }
+            )["result"]["structuredContent"]
+            self.assertFalse(bad["ok"])
+            self.assertIn("stage_not_skippable:", bad["error"])
+
+            # 2. Skipping analyst_c succeeds and runs only analyst_a, analyst_b, decision
+            ok_exec = srv.handle_message(
+                {
+                    "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                    "params": {
+                        "name": "hgrid_ui_execute_plan",
+                        "arguments": {"plan_id": plan_sc["plan_id"], "pinned_routes": {"analyst_c": "__skip__"}},
+                    },
+                }
+            )["result"]["structuredContent"]
+            task_id = ok_exec["task_id"]
+            for _ in range(40):
+                t = db.get_task(task_id)
+                if t and t["status"] in ("ready_to_apply", "completed", "failed"):
+                    break
+                time.sleep(0.05)
+            t = db.get_task(task_id)
+            self.assertEqual(t["status"], "ready_to_apply")
+            self.assertIn("analyst_a", invoked_stages)
+            self.assertIn("analyst_b", invoked_stages)
+            self.assertIn("decision", invoked_stages)
+            self.assertNotIn("analyst_c", invoked_stages)
+
+
+if __name__ == "__main__":
+    unittest.main()

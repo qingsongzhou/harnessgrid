@@ -81,6 +81,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_res.add_argument("task_id", nargs="?", default=None, help="Task ID (omit to resume all due waiting_quota tasks)")
     p_res.add_argument("--json", action="store_true")
 
+    p_worker = sub.add_parser("worker", help="Internal detached background worker for async MCP tasks")
+    p_worker.add_argument("spec_path", help="Path to worker_spec.json")
+
     p_demo = sub.add_parser("demo", help="Run 60-second zero-API-key failover & auto-repair demonstration")
     p_demo.add_argument("--json", action="store_true")
 
@@ -90,7 +93,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("mcp", help="Run JSON-RPC 2.0 stdio MCP Server")
 
-    p_conn = sub.add_parser("connect", help="Install or uninstall unified HarnessGrid Skill & MCP config")
+    p_conn = sub.add_parser("connect", help="Install or uninstall unified HarnessGrid Skill & Antigravity Plugin")
+    p_conn.add_argument(
+        "--target",
+        default="skills",
+        choices=["skills", "antigravity-plugin", "all"],
+        help="Target integration bundle to install or uninstall",
+    )
     p_conn.add_argument("--dry-run", action="store_true")
     p_conn.add_argument("--uninstall", action="store_true")
     p_conn.add_argument("--home", default=None, help="Override target HOME directory (useful for testing)")
@@ -121,7 +130,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "connect":
         home_override = Path(args.home) if args.home else None
-        res = connect_local_hosts(home_dir=home_override, dry_run=args.dry_run, uninstall=args.uninstall)
+        res = connect_local_hosts(
+            home_dir=home_override,
+            target=args.target,
+            dry_run=args.dry_run,
+            uninstall=args.uninstall,
+        )
         if args.json:
             print(json.dumps(res, ensure_ascii=False, indent=2))
         else:
@@ -340,6 +354,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         res = engine.resume_task(args.task_id) if args.task_id else engine.resume_due_tasks()
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
+
+    if args.command == "worker":
+        probed = probe_local_harnesses()
+        sync_discovered_routes(cfg, db, probe_report=probed)
+        spec = json.loads(Path(args.spec_path).read_text(encoding="utf-8"))
+        res = engine.run_task(
+            task_id=spec.get("task_id"),
+            goal=str(spec["goal"]),
+            workspace_path=str(spec["workspace_path"]),
+            playbook_id=str(spec.get("playbook_id", "code_strict")),
+            design_context=spec.get("design_context"),
+            strategy_override=spec.get("strategy_override"),
+            pinned_routes=spec.get("pinned_routes"),
+            check_command=spec.get("check_command"),
+        )
+        print(json.dumps(res, ensure_ascii=False))
+        return 0 if res.get("status") in {"ready_to_apply", "completed", "waiting_quota"} else 1
 
     return 1
 

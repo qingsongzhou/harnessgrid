@@ -42,6 +42,10 @@ from .playbooks import PlaybookSpec, load_playbook
 from .workspace import FolderSandboxDriver, GitWorktreeDriver, ReadOnlyWorkspaceDriver, WorkspaceViolationError
 
 
+SKIP_ROUTE_SENTINEL = "__skip__"
+OPTIONAL_SKIPPABLE_ANALYSTS = frozenset({"analyst_c"})
+
+
 class WorkflowEngine:
     """Executes capability-driven Playbooks across isolated dual-mode sandboxes."""
 
@@ -124,7 +128,15 @@ class WorkflowEngine:
         planned_impl_families: list[str] = []
 
         for st in playbook.stages:
-            if has_frozen_design and st.stage_id in playbook.skippable_stages:
+            pin = pinned_routes.get(st.stage_id)
+            cfg_chain = self.config.routing.council_chains.get(st.stage_id, ())
+            skip_by_pin = st.stage_id in OPTIONAL_SKIPPABLE_ANALYSTS and pin == SKIP_ROUTE_SENTINEL
+            skip_by_cfg = (
+                st.stage_id in OPTIONAL_SKIPPABLE_ANALYSTS
+                and pin is None
+                and cfg_chain == (SKIP_ROUTE_SENTINEL,)
+            )
+            if (has_frozen_design and st.stage_id in playbook.skippable_stages) or skip_by_pin or skip_by_cfg:
                 roster.append(
                     {
                         "stage_id": st.stage_id,
@@ -140,7 +152,6 @@ class WorkflowEngine:
                 )
                 continue
 
-            pin = pinned_routes.get(st.stage_id)
             ex_fams: list[str] = []
             if st.parallel_group and st.diversify_within_group and not pin:
                 ex_fams.extend(group_families.get(st.parallel_group, ()))
@@ -423,12 +434,13 @@ class WorkflowEngine:
         pinned_routes: Mapping[str, str] | None = None,
         idempotency_key: str | None = None,
         stop_after_stage: str | None = None,
+        task_id: str | None = None,
     ) -> dict[str, Any]:
         playbook = load_playbook(playbook_id)
         source_path = Path(workspace_path).resolve()
         driver = self._select_driver(playbook, source_path)
 
-        task_id = f"tsk_{uuid.uuid4().hex[:10]}"
+        task_id = task_id or f"tsk_{uuid.uuid4().hex[:10]}"
         idem_key = idempotency_key or f"idem_{uuid.uuid4().hex[:12]}"
         frozen_design_sha = sha256_json({"design_context": design_context}) if design_context else None
 
@@ -582,7 +594,21 @@ class WorkflowEngine:
                     )
                     return {"task_id": task_id, "status": "failed", "error_code": "parallel_write_forbidden"}
 
-                pending_batch = [s for s in batch if s.stage_id not in completed]
+                active_batch: list[StageRequirement] = []
+                for s in batch:
+                    s_pin = pinned_routes.get(s.stage_id)
+                    cfg_chain = self.config.routing.council_chains.get(s.stage_id, ())
+                    is_opt_skip = s.stage_id in OPTIONAL_SKIPPABLE_ANALYSTS and (
+                        s_pin == SKIP_ROUTE_SENTINEL
+                        or (s_pin is None and cfg_chain == (SKIP_ROUTE_SENTINEL,))
+                    )
+                    if is_opt_skip:
+                        if s.stage_id not in completed:
+                            completed.append(s.stage_id)
+                        continue
+                    active_batch.append(s)
+
+                pending_batch = [s for s in active_batch if s.stage_id not in completed]
                 if not pending_batch:
                     continue
 
@@ -696,7 +722,7 @@ class WorkflowEngine:
 
                 if failed_analysts:
                     # Quorum degradation: if >= 2 independent analysts succeeded, proceed to synthesis transparently
-                    min_quorum = 2 if len(batch) >= 3 else len(batch)
+                    min_quorum = 2 if len(active_batch) >= 3 else len(active_batch)
                     if len(grp_bucket) >= min_quorum:
                         self._emit_event(
                             task_id=task_id,
@@ -763,6 +789,20 @@ class WorkflowEngine:
 
             for attempt in range(1, max_attempts + 1):
                 prompt = f"Goal: {plan_payload['goal']}\nStage: {stage.stage_id} ({stage.role_type})"
+                if has_frozen_design and (run_dir / "frozen_design.json").is_file():
+                    try:
+                        fd_obj = json.loads((run_dir / "frozen_design.json").read_text(encoding="utf-8"))
+                        fd_content = str(fd_obj.get("content", "")).strip()
+                        if fd_content:
+                            prompt += f"\n\n=== FROZEN DESIGN CONTEXT ===\n{fd_content[:12000]}"
+                    except Exception:
+                        pass
+                if stage.role_type == "verifier":
+                    prompt += (
+                        "\n\n=== VERIFICATION CONTRACT ===\n"
+                        "Inspect the workspace diff and verify against the goal/frozen design. "
+                        "You MUST include either `VERDICT:PASS` or `VERDICT:FAIL` in your response."
+                    )
                 if stage.collect_from_group and stage.collect_from_group in group_outputs:
                     collected = group_outputs[stage.collect_from_group]
                     sections = [
@@ -892,10 +932,12 @@ class WorkflowEngine:
                         self.state_db.update_task(task_id, status="failed")
                         return {"task_id": task_id, "status": "failed", "error_code": "acceptance_test_failed"}
 
-                # Verifier stage: check if reviewer explicitly returned FAIL
-                if stage.role_type == "verifier" and resp and "VERDICT:FAIL" in resp.stdout.upper():
-                    self.state_db.update_task(task_id, status="failed")
-                    return {"task_id": task_id, "status": "failed", "error_code": "reviewer_rejected"}
+                # Verifier stage: check if reviewer explicitly returned FAIL (English or Chinese rejection)
+                if stage.role_type == "verifier" and resp:
+                    ver_upper = resp.stdout.upper()
+                    if "VERDICT:FAIL" in ver_upper or "验收未通过" in resp.stdout or "不通过" in resp.stdout[:300]:
+                        self.state_db.update_task(task_id, status="failed")
+                        return {"task_id": task_id, "status": "failed", "error_code": "reviewer_rejected"}
 
                 # Persist full sanitized stage output to runs/<task_id>/stages/<stage_id>.md (never truncated)
                 if resp and (resp.stdout or "").strip():

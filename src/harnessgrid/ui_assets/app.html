@@ -1,0 +1,1471 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>HarnessGrid Console</title>
+  <style>
+    :root {
+      --bg-canvas: #F5F6F8;
+      --bg-surface: #FFFFFF;
+      --bg-subtle: #F0F2F5;
+      --bg-hover: #E8ECF2;
+      --border-hairline: rgba(15, 23, 42, 0.08);
+      --border-strong: rgba(15, 23, 42, 0.16);
+      --text-primary: #14171F;
+      --text-secondary: #525B6B;
+      --text-muted: #8690A2;
+      --accent: #2563EB;
+      --accent-hover: #1D4ED8;
+      --accent-soft: rgba(37, 99, 235, 0.08);
+      --dot-green: #16A34A;
+      --dot-amber: #D97706;
+      --dot-red: #DC2626;
+      --ch-agy: #16A34A;
+      --ch-codex: #2563EB;
+      --ch-grok: #7C3AED;
+      --ch-dsh: #EA580C;
+      --sans: -apple-system, BlinkMacSystemFont, "Inter", "PingFang SC", "Helvetica Neue", sans-serif;
+      --mono: ui-monospace, "SF Mono", Menlo, monospace;
+      --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.04);
+      --shadow-md: 0 4px 14px rgba(15, 23, 42, 0.06);
+    }
+    [data-theme="dark"] {
+      --bg-canvas: #111317;
+      --bg-surface: #1A1D23;
+      --bg-subtle: #22262F;
+      --bg-hover: #2A2F3A;
+      --border-hairline: rgba(255, 255, 255, 0.08);
+      --border-strong: rgba(255, 255, 255, 0.16);
+      --text-primary: #F3F4F6;
+      --text-secondary: #9CA3AF;
+      --text-muted: #6B7280;
+      --accent: #3B82F6;
+      --accent-hover: #2563EB;
+      --accent-soft: rgba(59, 130, 246, 0.14);
+      --dot-green: #22C55E;
+      --dot-amber: #F59E0B;
+      --dot-red: #EF4444;
+      --ch-agy: #22C55E;
+      --ch-codex: #60A5FA;
+      --ch-grok: #A78BFA;
+      --ch-dsh: #FB923C;
+      --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.2);
+      --shadow-md: 0 4px 16px rgba(0, 0, 0, 0.35);
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; font-family: var(--sans); background: var(--bg-canvas); color: var(--text-primary);
+      font-size: 13px; line-height: 1.5; font-variant-numeric: tabular-nums;
+      overflow-x: hidden; overflow-y: auto; -webkit-font-smoothing: antialiased;
+    }
+    .mono { font-family: var(--mono); }
+    .shell { max-width: 900px; margin: 0 auto; padding: 16px 18px 24px; }
+    .shell-card { max-width: 680px; margin: 0 auto; padding: 8px; }
+    .card {
+      background: var(--bg-surface); border: 1px solid var(--border-hairline);
+      border-radius: 12px; box-shadow: var(--shadow-sm); overflow: hidden;
+    }
+    .pad { padding: 14px 16px; }
+    .hdr { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+    .section-hdr {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      margin: 0 0 10px; flex-wrap: wrap;
+    }
+    .section-title { font-size: 13.5px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
+    .section-sub { font-size: 11.5px; color: var(--text-muted); }
+
+    .dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
+    .dot-green { background: var(--dot-green); }
+    .dot-amber { background: var(--dot-amber); }
+    .dot-red { background: var(--dot-red); }
+    .dot-blue { background: var(--accent); }
+    .dot-muted { background: var(--text-muted); }
+    .dot-agy { background: var(--ch-agy); }
+    .dot-codex { background: var(--ch-codex); }
+    .dot-grok { background: var(--ch-grok); }
+    .dot-dsh { background: var(--ch-dsh); }
+
+    .btn-primary {
+      height: 31px; padding: 0 13px; border-radius: 8px; border: 0; background: var(--accent); color: #fff;
+      font-size: 12.5px; font-weight: 500; cursor: pointer; display: inline-flex; align-items: center; gap: 6px;
+      transition: background .14s;
+    }
+    .btn-primary:hover { background: var(--accent-hover); }
+    .btn-primary:disabled { opacity: .45; cursor: not-allowed; }
+    .btn-secondary {
+      height: 30px; padding: 0 10px; border-radius: 7px; border: 1px solid var(--border-hairline);
+      background: var(--bg-surface); color: var(--text-primary); font-size: 12px; font-weight: 500;
+      cursor: pointer; display: inline-flex; align-items: center; gap: 5px;
+    }
+    .btn-secondary:hover { background: var(--bg-subtle); }
+    .btn-secondary:disabled { opacity: .4; cursor: not-allowed; }
+    .btn-tertiary {
+      height: 28px; padding: 0 9px; border-radius: 6px; border: 0; background: transparent;
+      color: var(--text-secondary); font-size: 12px; font-weight: 500; cursor: pointer;
+      display: inline-flex; align-items: center; gap: 4px;
+    }
+    .btn-tertiary:hover { background: var(--bg-subtle); color: var(--text-primary); }
+    .btn-danger-ghost {
+      height: 26px; padding: 0 9px; border-radius: 6px; border: 1px solid rgba(220, 38, 38, 0.25);
+      background: rgba(220, 38, 38, 0.06); color: #DC2626; font-size: 11.5px; font-weight: 500;
+      cursor: pointer; display: inline-flex; align-items: center; gap: 4px;
+    }
+    .btn-danger-ghost:hover { background: rgba(220, 38, 38, 0.14); }
+    .icon-btn {
+      width: 24px; height: 24px; border-radius: 5px; border: 0; background: transparent;
+      color: var(--text-secondary); cursor: pointer; display: inline-grid; place-items: center; font-size: 12px;
+    }
+    .icon-btn:hover:not(:disabled) { background: var(--bg-subtle); color: var(--text-primary); }
+    .icon-btn:disabled { opacity: .3; cursor: not-allowed; }
+
+    .seg { display: inline-flex; background: var(--bg-subtle); padding: 3px; border-radius: 8px; gap: 2px; }
+    .seg button {
+      border: 0; background: transparent; color: var(--text-secondary); padding: 4px 11px; border-radius: 6px;
+      font-size: 12px; font-weight: 500; cursor: pointer;
+    }
+    .seg button.active { background: var(--bg-surface); color: var(--text-primary); box-shadow: var(--shadow-sm); }
+    .mini-seg { display: inline-flex; background: var(--bg-subtle); padding: 2px; border-radius: 7px; gap: 2px; }
+    .mini-seg button {
+      border: 0; background: transparent; color: var(--text-muted); padding: 3px 8px;
+      border-radius: 5px; font-size: 11px; font-weight: 500; cursor: pointer;
+    }
+    .mini-seg button.active { background: var(--bg-surface); color: var(--text-primary); box-shadow: var(--shadow-sm); }
+
+    .ch-tag {
+      display: inline-flex; align-items: center; gap: 5px;
+      font-size: 11.5px; font-weight: 500; color: var(--text-secondary); white-space: nowrap;
+    }
+    .billing-chip {
+      font-size: 10.5px; padding: 0 5px; border-radius: 4px;
+      background: rgba(234, 88, 12, 0.12); color: var(--ch-dsh); font-weight: 600;
+    }
+    .pin-badge {
+      font-size: 10.5px; font-weight: 600; padding: 1px 6px; border-radius: 999px;
+      background: var(--accent-soft); color: var(--accent); white-space: nowrap;
+    }
+    .auto-badge {
+      font-size: 10.5px; padding: 1px 6px; border-radius: 999px;
+      border: 1px solid var(--border-hairline); color: var(--text-muted); white-space: nowrap;
+    }
+
+    /* Topology layouts */
+    .topo-label {
+      font-size: 11.5px; font-weight: 600; color: var(--text-muted); letter-spacing: .02em;
+      margin-bottom: 8px; display: flex; align-items: center; gap: 6px;
+    }
+    .parallel-grid {
+      display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 9px;
+    }
+    @media (max-width: 540px) {
+      .parallel-grid { grid-template-columns: 1fr; }
+    }
+    .pipeline-grid {
+      display: grid; grid-template-columns: 1fr auto 1fr auto 1fr; align-items: center; gap: 7px;
+    }
+    @media (max-width: 600px) {
+      .pipeline-grid { grid-template-columns: 1fr; }
+      .pipe-arrow { display: none; }
+    }
+    .pipe-arrow { color: var(--text-muted); font-size: 13px; font-weight: 600; text-align: center; }
+    .fanin-connector {
+      display: flex; align-items: center; justify-content: center; gap: 8px;
+      margin: 9px 0; color: var(--text-muted); font-size: 11.5px;
+    }
+    .fanin-connector::before, .fanin-connector::after {
+      content: ""; flex: 1; height: 1px; background: var(--border-hairline);
+    }
+
+    /* Clickable seat card */
+    .seat-card {
+      position: relative; text-align: left; width: 100%;
+      padding: 10px 11px; border-radius: 10px;
+      background: var(--bg-subtle); border: 1.5px solid transparent;
+      cursor: pointer; transition: all .14s; font-family: inherit; color: inherit;
+      display: flex; flex-direction: column; gap: 5px;
+    }
+    .seat-card:hover { background: var(--bg-hover); border-color: var(--border-strong); }
+    .seat-card.selected {
+      background: var(--bg-surface); border-color: var(--accent);
+      box-shadow: 0 0 0 3px var(--accent-soft);
+    }
+    .seat-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; width: 100%; }
+    .seat-name { font-size: 11.5px; font-weight: 600; color: var(--text-muted); }
+    .seat-model { font-size: 13px; font-weight: 600; color: var(--text-primary); word-break: break-word; }
+    .seat-meta {
+      display: flex; align-items: center; justify-content: space-between; gap: 6px;
+      font-size: 11px; color: var(--text-muted);
+    }
+    .seat-card.synthesis {
+      flex-direction: row; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+      padding: 10px 13px;
+    }
+    .seat-card.synthesis .syn-left { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+
+    .ghost-seat {
+      width: 100%; padding: 10px 11px; border-radius: 10px;
+      background: transparent; border: 1.5px dashed var(--border-strong);
+      color: var(--text-muted); cursor: pointer; font-family: inherit;
+      display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px;
+      min-height: 74px; transition: all .14s;
+    }
+    .ghost-seat:hover { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+
+    /* Inline editor drawer */
+    .inline-editor {
+      margin-top: 11px; padding: 13px 14px; border-radius: 10px;
+      background: var(--bg-canvas); border: 1px solid var(--border-strong);
+    }
+    .ed-row { display: flex; align-items: center; gap: 10px; margin-bottom: 9px; flex-wrap: wrap; }
+    .ed-label { width: 42px; font-size: 12px; font-weight: 500; color: var(--text-secondary); flex-shrink: 0; }
+    .ch-pills { display: flex; gap: 6px; flex-wrap: wrap; flex: 1; }
+    .ch-pill {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 5px 9px; border-radius: 8px; font-size: 12px; font-weight: 500;
+      background: var(--bg-surface); border: 1px solid var(--border-hairline);
+      color: var(--text-secondary); cursor: pointer; transition: all .12s;
+    }
+    .ch-pill:hover { border-color: var(--border-strong); color: var(--text-primary); }
+    .ch-pill.active {
+      background: var(--accent-soft); border-color: var(--accent); color: var(--text-primary); font-weight: 600;
+    }
+    .ch-pill .cnt { font-size: 11px; color: var(--text-muted); font-weight: 400; }
+    select.clean {
+      height: 31px; padding: 0 9px; border-radius: 8px; border: 1px solid var(--border-strong);
+      background: var(--bg-surface); color: var(--text-primary); font-size: 12.5px; flex: 1; min-width: 180px;
+    }
+    .fb-box {
+      margin-top: 7px; padding: 8px 11px; border-radius: 8px;
+      background: var(--bg-surface); border: 1px solid var(--border-hairline);
+    }
+    .fb-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 5px 0; border-bottom: 1px solid var(--border-hairline); font-size: 12px;
+    }
+    .fb-row:last-child { border-bottom: 0; }
+
+    /* Rows, toggles, tabs, code */
+    .row {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      min-height: 46px; padding: 10px 15px; border-bottom: 1px solid var(--border-hairline);
+    }
+    .row:last-child { border-bottom: 0; }
+    .toggle { position: relative; width: 34px; height: 19px; display: inline-block; flex-shrink: 0; }
+    .toggle input { opacity: 0; width: 0; height: 0; }
+    .toggle span {
+      position: absolute; inset: 0; background: var(--border-strong); border-radius: 999px; cursor: pointer; transition: .15s;
+    }
+    .toggle span::before {
+      content: ""; position: absolute; width: 15px; height: 15px; left: 2px; top: 2px;
+      background: #fff; border-radius: 50%; transition: .15s;
+    }
+    .toggle input:checked + span { background: var(--accent); }
+    .toggle input:checked + span::before { transform: translateX(15px); }
+    .utabs { display: flex; gap: 14px; border-bottom: 1px solid var(--border-hairline); margin-bottom: 10px; }
+    .utab {
+      border: 0; background: transparent; color: var(--text-secondary); padding: 5px 2px 7px; font-size: 12.5px;
+      font-weight: 500; cursor: pointer; border-bottom: 2px solid transparent; margin-bottom: -1px;
+    }
+    .utab.active { color: var(--text-primary); border-bottom-color: var(--accent); }
+    .ftr {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+      padding: 10px 15px; border-top: 1px solid var(--border-hairline); background: var(--bg-surface);
+    }
+    .drawer { border-top: 1px solid var(--border-hairline); background: var(--bg-subtle); padding: 12px 15px; }
+    pre.code {
+      margin: 0; padding: 10px 12px; border-radius: 8px; background: var(--bg-canvas);
+      border: 1px solid var(--border-hairline); font-family: var(--mono); font-size: 11.5px;
+      white-space: pre-wrap; word-break: break-word; max-height: 260px; overflow-y: auto;
+    }
+    .toast {
+      position: fixed; right: 16px; bottom: 16px; background: var(--text-primary); color: var(--bg-surface);
+      padding: 8px 13px; border-radius: 8px; font-size: 12px; display: none; z-index: 99; box-shadow: var(--shadow-md);
+    }
+  </style>
+</head>
+<body>
+  <div id="root"><div class="shell" style="color:var(--text-muted);">正在连接 HarnessGrid 控制面…</div></div>
+  <div id="toast" class="toast"></div>
+
+  <script>
+    const SKIP_SENTINEL = "__skip__";
+
+    // --- Minimal SEP-1865 JSON-RPC postMessage Bridge (Zero external runtime deps) ---
+    class HostBridge {
+      constructor() {
+        this._nextId = 1;
+        this._pending = new Map();
+        this.hostCapabilities = {};
+        this.hostContext = {};
+        this.initialized = false;
+        this._lastSize = { width: 0, height: 0 };
+        this._sizeRaf = null;
+        this.onToolResult = null;
+        window.addEventListener("message", (ev) => this._handleMessage(ev.data));
+      }
+      _post(msg) {
+        if (window.parent && window.parent !== window) {
+          window.parent.postMessage(msg, "*");
+        }
+      }
+      request(method, params = {}) {
+        const id = this._nextId++;
+        return new Promise((resolve, reject) => {
+          this._pending.set(id, { resolve, reject });
+          this._post({ jsonrpc: "2.0", id, method, params });
+          setTimeout(() => {
+            if (this._pending.has(id)) {
+              this._pending.delete(id);
+              reject(new Error("RPC timeout: " + method));
+            }
+          }, 20000);
+        });
+      }
+      notify(method, params = {}) {
+        this._post({ jsonrpc: "2.0", method, params });
+      }
+      _handleMessage(msg) {
+        if (!msg || typeof msg !== "object") return;
+        if (msg.id && this._pending.has(msg.id)) {
+          const { resolve, reject } = this._pending.get(msg.id);
+          this._pending.delete(msg.id);
+          if (msg.error) reject(new Error(msg.error.message || "RPC error"));
+          else resolve(msg.result);
+          return;
+        }
+        if (msg.method === "ui/notifications/tool-result" && this.onToolResult) {
+          this.onToolResult(msg.params);
+        } else if (msg.method === "ui/notifications/host-context-changed" && msg.params) {
+          this.applyHostContext(msg.params);
+        }
+      }
+      applyHostContext(ctx) {
+        this.hostContext = Object.assign({}, this.hostContext, ctx || {});
+        if (ctx && ctx.theme) {
+          document.documentElement.dataset.theme = ctx.theme === "dark" ? "dark" : "light";
+        }
+      }
+      async connect() {
+        try {
+          const res = await this.request("ui/initialize", {
+            appInfo: { name: "HarnessGrid", version: "0.2.0" },
+            protocolVersion: "2026-01-26",
+            appCapabilities: {},
+          });
+          this.hostCapabilities = (res && res.hostCapabilities) || {};
+          if (res && res.hostContext) this.applyHostContext(res.hostContext);
+          this.notify("ui/notifications/initialized", {});
+          this.initialized = true;
+          this.scheduleSizeReport();
+        } catch (_) {
+          // Standalone fallback when opened outside MCP host
+        }
+      }
+      scheduleSizeReport() {
+        if (!this.initialized) return;
+        if (this._sizeRaf !== null) return;
+        this._sizeRaf = requestAnimationFrame(() => {
+          this._sizeRaf = null;
+          const root = document.getElementById("root");
+          if (!root) return;
+          const rect = root.getBoundingClientRect();
+          const width = Math.ceil(Math.max(rect.width, root.scrollWidth || 0));
+          const height = Math.ceil(Math.max(rect.height, root.scrollHeight || 0));
+          if (width <= 0 || height <= 0) return;
+          if (width === this._lastSize.width && height === this._lastSize.height) return;
+          this._lastSize = { width, height };
+          this.notify("ui/notifications/size-changed", { width, height });
+        });
+      }
+      async callTool(name, args = {}) {
+        const res = await this.request("tools/call", { name, arguments: args });
+        if (res && res.structuredContent) return res.structuredContent;
+        if (res && Array.isArray(res.content) && res.content[0] && res.content[0].text) {
+          try { return JSON.parse(res.content[0].text); } catch (_) { return { text: res.content[0].text }; }
+        }
+        return res || {};
+      }
+      async sendMessage(text) {
+        if (!this.hostCapabilities || !this.hostCapabilities.message) return false;
+        await this.request("ui/message", { role: "user", content: [{ type: "text", text }] });
+        return true;
+      }
+    }
+
+    const bridge = new HostBridge();
+    const state = {
+      view: "console",
+      data: null,
+      consoleTab: "rosters",
+      expertOpen: false,
+      famOrderOpen: false,
+      // Global Console seat editor: { group: 'council_chains'|'role_chains', seat: string, fbOpen: boolean }
+      editingGlobal: null,
+      draftChains: {},
+      globalSkipC: false,
+      consoleChannelOverride: {},
+      smokeText: "",
+      activeArtifact: "decision",
+      artifactCache: {},
+      pollTimer: null,
+      // Inline Pre-run Plan Card state
+      editingPlanSeat: null,
+      planPins: {},
+      planSkipC: false,
+      planChannelOverride: {},
+      lastPlanId: null,
+      planExecuting: false,
+    };
+
+    let toastTimer = null;
+    function showToast(msg) {
+      const el = document.getElementById("toast");
+      el.textContent = msg;
+      el.style.display = "block";
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => { el.style.display = "none"; }, 2600);
+    }
+
+    function esc(s) {
+      return String(s == null ? "" : s)
+        .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+    }
+
+    // --- Channel presentation helpers ---
+    function _channelKey(m) {
+      return `${(m && m.harness) || ""}::${(m && m.account_id) || ""}`;
+    }
+
+    function _channelFull(m) {
+      if (m && m.channel_label) return m.channel_label;
+      if (m && m.account_id) return `${m.harness || ""} / ${m.account_id}`;
+      return (m && m.harness) || "unknown";
+    }
+
+    function _channelShort(m) {
+      const full = _channelFull(m);
+      return full.replace(/\s*[（(][^）)]*[）)]\s*$/, "").replace(/\s*套餐$/, "").trim() || full;
+    }
+
+    function _channelDot(m) {
+      const h = ((m && m.harness) || "").toLowerCase();
+      if (h === "antigravity") return "dot-agy";
+      if (h === "codex") return "dot-codex";
+      if (h === "grok") return "dot-grok";
+      if (h === "dsh") return "dot-dsh";
+      return "dot-blue";
+    }
+
+    function _isMetered(m) {
+      return (m && (m.cost_mode === "metered_api" || m.kind === "metered_api"));
+    }
+
+    function _groupChannels(routes) {
+      const map = new Map();
+      for (const m of (routes || [])) {
+        const key = _channelKey(m);
+        if (!map.has(key)) {
+          map.set(key, {
+            key,
+            harness: m.harness || "",
+            account_id: m.account_id || "",
+            full: _channelFull(m),
+            short: _channelShort(m),
+            dot: _channelDot(m),
+            metered: _isMetered(m),
+            routes: [],
+          });
+        }
+        map.get(key).routes.push(m);
+      }
+      return Array.from(map.values()).sort((a, b) => {
+        if (a.metered !== b.metered) return a.metered ? 1 : -1;
+        return a.short.localeCompare(b.short);
+      });
+    }
+
+    function renderChannelBadge(m) {
+      const full = _channelFull(m);
+      const short = _channelShort(m);
+      const dot = _channelDot(m);
+      const metered = _isMetered(m);
+      return `
+        <span class="ch-tag" title="${esc(full)}">
+          <span class="dot ${dot}"></span>
+          <span>${esc(short)}</span>
+          ${metered ? `<span class="billing-chip">按量</span>` : ""}
+        </span>`;
+    }
+
+    function renderSeatCard({ label, routeObj, isSelected, onClick, extraRight = "", isSynthesis = false, fallbackCount = 0 }) {
+      const modelName = (routeObj && routeObj.model) || "unavailable";
+      const familyName = (routeObj && routeObj.family) || "";
+      const tip = routeObj ? `${_channelFull(routeObj)} · ${routeObj.route_id || ""}` : "";
+      if (isSynthesis) {
+        return `
+          <button class="seat-card synthesis ${isSelected ? "selected" : ""}" onclick="${onClick}" title="${esc(tip)}">
+            <div class="syn-left">
+              <span class="seat-name">${esc(label)}</span>
+              ${routeObj ? renderChannelBadge(routeObj) : ""}
+              <span class="seat-model">${esc(modelName)}</span>
+            </div>
+            <div style="display:flex;align-items:center;gap:8px;">
+              ${fallbackCount ? `<span style="font-size:11px;color:var(--text-muted);">+${fallbackCount} 替补</span>` : ""}
+              ${extraRight}
+            </div>
+          </button>`;
+      }
+      return `
+        <button class="seat-card ${isSelected ? "selected" : ""}" onclick="${onClick}" title="${esc(tip)}">
+          <div class="seat-top">
+            <span class="seat-name">${esc(label)}</span>
+            ${routeObj ? renderChannelBadge(routeObj) : ""}
+          </div>
+          <div class="seat-model">${esc(modelName)}</div>
+          <div class="seat-meta">
+            <span>${esc(familyName)}</span>
+            <span>${extraRight || (fallbackCount ? `+${fallbackCount} 替补` : "点击调整")}</span>
+          </div>
+        </button>`;
+    }
+
+    // --- Polling, Artifacts, Config Patch ---
+    function startPolling(taskId, afterSeq) {
+      stopPolling();
+      let seq = afterSeq || 0;
+      state.pollTimer = setInterval(async () => {
+        if (document.hidden) return;
+        try {
+          const res = await bridge.callTool("hgrid_ui_poll_events", { task_id: taskId, after_seq: seq, limit: 50 });
+          if (res && res.ok) {
+            seq = res.next_seq || seq;
+            if (state.data) {
+              state.data.status = res.status;
+              state.data.events = (state.data.events || []).concat(res.events || []);
+              state.data.artifacts_manifest = res.artifacts_manifest || state.data.artifacts_manifest;
+            }
+            render();
+            if (["ready_to_apply", "completed", "failed", "rolled_back"].includes(res.status)) {
+              stopPolling();
+            }
+          }
+        } catch (_) {}
+      }, 2500);
+    }
+
+    function stopPolling() {
+      if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; }
+    }
+
+    async function loadArtifact(taskId, artifact) {
+      state.activeArtifact = artifact;
+      const key = taskId + ":" + artifact;
+      if (!state.artifactCache[key]) {
+        state.artifactCache[key] = "正在按需拉取 " + artifact + "…";
+        render();
+        try {
+          let offset = 0, full = "", eof = false, hops = 0;
+          while (!eof && hops < 16) {
+            const chunk = await bridge.callTool("hgrid_ui_read_artifact", {
+              task_id: taskId, artifact, offset_bytes: offset, max_bytes: 65536
+            });
+            if (!chunk || !chunk.ok) { full = "加载失败: " + ((chunk && chunk.error) || "unknown"); break; }
+            full += chunk.chunk_utf8 || "";
+            offset = chunk.next_offset || 0;
+            eof = Boolean(chunk.eof);
+            hops++;
+          }
+          state.artifactCache[key] = full || "(空文件)";
+        } catch (err) {
+          state.artifactCache[key] = "加载异常: " + err.message;
+        }
+      }
+      render();
+    }
+
+    async function patchConfig(patch, label) {
+      if (!state.data || !state.data.config_etag) return false;
+      try {
+        const res = await bridge.callTool("hgrid_ui_patch_config", {
+          expected_etag: state.data.config_etag,
+          patch,
+        });
+        if (!res || !res.ok) {
+          showToast("保存失败: " + ((res && res.error) || "etag 冲突，请刷新"));
+          return false;
+        }
+        state.data.config_etag = res.new_etag;
+        if (res.route_preview) state.data.route_preview = res.route_preview;
+        if (res.config_toml_redacted) state.data.config_toml_redacted = res.config_toml_redacted;
+        showToast("已保存" + (label ? "：" + label : "") + "（已自动备份）");
+        render();
+        return true;
+      } catch (err) {
+        showToast("保存异常: " + err.message);
+        return false;
+      }
+    }
+
+    async function triggerTaskAction(action, taskId) {
+      try {
+        const res = await bridge.callTool("hgrid_ui_task_action", {
+          action, task_id: taskId, idempotency_key: action + "_" + taskId + "_" + Date.now()
+        });
+        showToast(res && res.ok ? `已执行 ${action}` : `执行失败: ${(res && res.error) || "unknown"}`);
+        if (res && res.ok && state.data && res.task_status) {
+          state.data.status = res.task_status;
+          render();
+        }
+      } catch (err) {
+        showToast("执行异常: " + err.message);
+      }
+    }
+
+    // --- View 1: Inline Pre-run Plan Card (v3 Topology + Channel Pills + Optional C) ---
+    function renderPlanCard(d) {
+      const allRoster = d.roster || [];
+      const avail = d.available_models || [];
+      const channels = _groupChannels(avail);
+      const byRouteId = new Map(avail.map(m => [m.route_id, m]));
+      const isCouncil = d.playbook_id === "council_decision";
+      const seatLabels = {
+        analyst_a: "A 评审", analyst_b: "B 评审", analyst_c: "C 评审", decision: "D 最终综合决策",
+        design: "1 架构设计", implement: "2 编码实现", verify: "3 跨家族验收",
+        spec: "1 需求规格", build: "2 应用构建", outline: "1 大纲规划", draft: "2 撰写初稿", fact_check: "3 事实核查",
+      };
+
+      const rosterById = new Map(allRoster.map(r => [r.stage_id, r]));
+      const cInitSkipped = Boolean(rosterById.get("analyst_c") && rosterById.get("analyst_c").skipped);
+
+      const effectiveRoute = (stageId) => {
+        const pinId = state.planPins[stageId];
+        if (pinId && pinId !== SKIP_SENTINEL && byRouteId.has(pinId)) {
+          return Object.assign({}, byRouteId.get(pinId), { _pinned: true });
+        }
+        const item = rosterById.get(stageId);
+        if (item && item.route_id && byRouteId.has(item.route_id)) {
+          return Object.assign({}, byRouteId.get(item.route_id), { _pinned: item.selection_mode === "pinned" });
+        }
+        if (item && !item.skipped) return Object.assign({}, item, { _pinned: item.selection_mode === "pinned" });
+        return avail[0] ? Object.assign({}, avail[0], { _pinned: false }) : null;
+      };
+
+      const modCount = Object.keys(state.planPins).length + (state.planSkipC !== cInitSkipped ? 1 : 0);
+      const edSeat = state.editingPlanSeat;
+      const edEff = edSeat ? effectiveRoute(edSeat) : null;
+      const selChKey = (edSeat && state.planChannelOverride[edSeat])
+        || (edEff ? _channelKey(edEff) : (channels[0] ? channels[0].key : ""));
+      const activeCh = channels.find(c => c.key === selChKey) || channels[0] || null;
+      const chRoutes = activeCh ? activeCh.routes : [];
+      const dupModels = new Set();
+      const seenM = new Set();
+      for (const r of chRoutes) { if (seenM.has(r.model)) dupModels.add(r.model); seenM.add(r.model); }
+
+      let bodyHtml = "";
+      if (isCouncil) {
+        const skipC = state.planSkipC;
+        bodyHtml = `
+          <div class="hdr" style="margin-bottom:8px;">
+            <div class="topo-label" style="margin-bottom:0;">并行盲审（${skipC ? "2 席并行 · 已去掉 C" : "3 席同时独立分析"}）</div>
+            <div class="mini-seg" title="快速切换本次并行人数">
+              <button class="${skipC ? "active" : ""}" onclick="window._planSetSkipC(true)">2 席 (A+B)</button>
+              <button class="${!skipC ? "active" : ""}" onclick="window._planSetSkipC(false)">3 席 (A+B+C)</button>
+            </div>
+          </div>
+          <div class="parallel-grid">
+            ${["analyst_a", "analyst_b"].map(k => {
+              const eff = effectiveRoute(k);
+              return renderSeatCard({
+                label: seatLabels[k],
+                routeObj: eff,
+                isSelected: edSeat === k,
+                onClick: `window._planSeat('${k}')`,
+                extraRight: eff && eff._pinned ? `<span class="pin-badge">已锁定</span>` : `<span class="auto-badge">自动</span>`,
+              });
+            }).join("")}
+            ${skipC ? `
+              <button class="ghost-seat" onclick="window._planSetSkipC(false)">
+                <span style="font-size:12.5px;font-weight:600;">+ 恢复 C 评审</span>
+                <span style="font-size:11px;">本次仅 A + B 并行</span>
+              </button>` : (() => {
+              const eff = effectiveRoute("analyst_c");
+              return renderSeatCard({
+                label: seatLabels.analyst_c,
+                routeObj: eff,
+                isSelected: edSeat === "analyst_c",
+                onClick: `window._planSeat('analyst_c')`,
+                extraRight: eff && eff._pinned ? `<span class="pin-badge">已锁定</span>` : `<span class="auto-badge">自动</span>`,
+              });
+            })()}
+          </div>
+          <div class="fanin-connector">↓ 汇总${skipC ? "两方" : "三方"}报告</div>
+          ${(() => {
+            const eff = effectiveRoute("decision");
+            return renderSeatCard({
+              label: seatLabels.decision,
+              routeObj: eff,
+              isSelected: edSeat === "decision",
+              onClick: `window._planSeat('decision')`,
+              isSynthesis: true,
+              extraRight: eff && eff._pinned ? `<span class="pin-badge">已锁定此路线</span>` : `<span class="auto-badge">运行时自动选路</span>`,
+            });
+          })()}`;
+      } else {
+        const activeStages = allRoster.filter(r => !r.skipped);
+        bodyHtml = `
+          <div class="topo-label">串行执行流程（点击任意环节微调）</div>
+          <div class="${activeStages.length === 3 ? "pipeline-grid" : "parallel-grid"}">
+            ${activeStages.map((item, idx) => {
+              const eff = effectiveRoute(item.stage_id);
+              const card = renderSeatCard({
+                label: seatLabels[item.stage_id] || item.stage_id,
+                routeObj: eff,
+                isSelected: edSeat === item.stage_id,
+                onClick: `window._planSeat('${esc(item.stage_id)}')`,
+                extraRight: eff && eff._pinned ? `<span class="pin-badge">已锁定</span>` : `<span class="auto-badge">自动</span>`,
+              });
+              return (activeStages.length === 3 && idx < activeStages.length - 1) ? card + `<div class="pipe-arrow">→</div>` : card;
+            }).join("")}
+          </div>`;
+      }
+
+      return `
+        <div class="shell-card">
+          <div class="card">
+            <div class="pad">
+              <div class="hdr" style="margin-bottom:12px;">
+                <div style="display:flex;align-items:center;gap:8px;font-weight:600;flex-wrap:wrap;">
+                  <span class="dot dot-green"></span>
+                  <span>发车前排班确认 · ${esc(d.playbook_id)}</span>
+                  ${modCount ? `<span class="pin-badge">已微调 ${modCount} 项 · 仅本次</span>` : ""}
+                </div>
+                <button class="btn-primary" ${state.planExecuting ? "disabled" : ""} onclick="window._planExecute('${esc(d.plan_id)}')">
+                  ${state.planExecuting ? "正在启动…" : "▶ 立即执行"}
+                </button>
+              </div>
+
+              ${bodyHtml}
+
+              ${edSeat ? `
+                <div class="inline-editor">
+                  <div class="hdr" style="margin-bottom:9px;">
+                    <strong style="font-size:12.5px;">单次微调 · ${esc(seatLabels[edSeat] || edSeat)}</strong>
+                    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                      ${isCouncil && edSeat === "analyst_c" ? `
+                        <button class="btn-danger-ghost" onclick="window._planSetSkipC(true)">✕ 去掉该评审（改用 A+B）</button>` : ""}
+                      <span style="font-size:11px;color:var(--text-muted);">仅本次生效，锁定后遇 429 不自动切渠道</span>
+                    </div>
+                  </div>
+                  <div class="ed-row">
+                    <span class="ed-label">渠道</span>
+                    <div class="ch-pills">
+                      ${channels.map(ch => `
+                        <button class="ch-pill ${activeCh && activeCh.key === ch.key ? "active" : ""}" onclick="window._planSetChannel('${esc(edSeat)}','${esc(ch.key)}')" title="${esc(ch.full)}">
+                          <span class="dot ${ch.dot}"></span>
+                          <span>${esc(ch.short)}</span>
+                          ${ch.metered ? `<span class="billing-chip">按量</span>` : ""}
+                          <span class="cnt">${ch.routes.length}</span>
+                        </button>`).join("")}
+                    </div>
+                  </div>
+                  <div class="ed-row" style="margin-bottom:0;">
+                    <span class="ed-label">模型</span>
+                    <select class="clean" onchange="window._planSetRoute('${esc(edSeat)}', this.value)">
+                      ${chRoutes.map(m => {
+                        const extra = dupModels.has(m.model) ? ` · ${m.node}` : "";
+                        const isSel = !!(edEff && edEff.route_id === m.route_id);
+                        return `<option value="${esc(m.route_id)}" ${isSel ? "selected" : ""}>${esc(m.model)} (${esc(m.family)}${esc(extra)})</option>`;
+                      }).join("")}
+                    </select>
+                    <button class="btn-secondary" onclick="window._planCloseSeat()">完成</button>
+                  </div>
+                </div>` : ""}
+            </div>
+
+            <div class="ftr">
+              <span style="font-size:11.5px;color:var(--text-muted);">点击任意席位卡片可单次换渠道/模型 · ${d.prefer_subscription_over_metered ? "订阅优先" : "自由排序"}</span>
+              ${modCount ? `<button class="btn-tertiary" onclick="window._planReset()">恢复默认排班</button>` : ""}
+            </div>
+          </div>
+        </div>`;
+    }
+
+    // --- View 2: Inline Running / Decision Card ---
+    function renderInlineCard(d) {
+      const taskId = d.task_id || (d.task && d.task.task_id) || "unknown";
+      const status = d.status || (d.task && d.task.status) || "running";
+      const roster = (d.roster || []).filter(r => !r.skipped);
+      const dotCls = status === "failed" ? "dot-red" : (status === "running" ? "dot-blue" : "dot-green");
+      const canMsg = Boolean(bridge.hostCapabilities && bridge.hostCapabilities.message);
+      const artKey = taskId + ":" + state.activeArtifact;
+      const artBody = state.artifactCache[artKey] || d.council_decision_summary || d.headline || "点击上方 Tab 按需加载完整报告（零对话 Token）";
+
+      return `
+        <div class="shell-card">
+          <div class="card">
+            <div class="pad">
+              <div class="hdr" style="margin-bottom:10px;">
+                <div style="display:flex;align-items:center;gap:8px;font-weight:600;">
+                  <span class="dot ${dotCls}"></span>
+                  <span>${esc(d.playbook_id || "HarnessGrid")} · <span class="mono">${esc(taskId)}</span></span>
+                </div>
+                <span style="font-size:12px;color:var(--text-secondary);">${esc(status)}</span>
+              </div>
+              ${roster.length ? `
+                <div class="parallel-grid" style="margin-bottom:10px;">
+                  ${roster.map(r => `
+                    <div class="seat-card" style="cursor:default;">
+                      <div class="seat-top">
+                        <span class="seat-name">${esc(r.stage_id)}</span>
+                        ${renderChannelBadge(r)}
+                      </div>
+                      <div class="seat-model">${esc(r.model)}</div>
+                    </div>`).join("")}
+                </div>` : ""}
+              <div class="utabs">
+                ${["decision", "analyst_a", "analyst_b", "analyst_c"].map(a => `
+                  <button class="utab ${state.activeArtifact === a ? "active" : ""}" onclick="window._loadArt('${esc(taskId)}','${a}')">${esc(a)}</button>
+                `).join("")}
+              </div>
+              <pre class="code">${esc(artBody)}</pre>
+            </div>
+            <div class="ftr">
+              <button class="btn-primary" onclick="window._taskAct('apply','${esc(taskId)}')">✓ Apply 采纳</button>
+              <div style="display:flex;gap:6px;">
+                <button class="btn-tertiary" onclick="window._taskAct('rollback','${esc(taskId)}')">Rollback</button>
+                ${canMsg ? `<button class="btn-tertiary" onclick="window._sendSummary('${esc(taskId)}')">发送摘要到对话</button>` : ""}
+              </div>
+            </div>
+          </div>
+        </div>`;
+    }
+
+    // --- View 3: Read-only Monitor Side Pane ---
+    function renderMonitor(d) {
+      const task = d.active_task || {};
+      const events = d.events || [];
+      return `
+        <div class="shell" style="max-width:460px;padding:10px;">
+          <div class="card">
+            <div class="row" style="background:var(--bg-subtle);min-height:38px;padding:8px 14px;">
+              <span style="font-size:12px;"><span class="dot dot-green"></span> 订阅优先: ${d.pool_mini_bar && d.pool_mini_bar.prefer_subscription_over_metered ? "开" : "关"} · 冷却 ${d.pool_mini_bar ? d.pool_mini_bar.active_cooldowns : 0}</span>
+              <span style="font-size:11px;color:var(--text-muted);">只读监控</span>
+            </div>
+            <div class="pad">
+              <div class="hdr" style="margin-bottom:8px;">
+                <strong>${esc(task.task_id || "暂无任务")}</strong>
+                <span style="font-size:12px;color:var(--text-secondary);">${esc(task.status || "")}</span>
+              </div>
+              ${events.map(ev => `
+                <div style="padding:6px 0;border-bottom:1px solid var(--border-hairline);font-size:12px;">
+                  <span class="mono" style="color:var(--text-muted);">#${ev.seq}</span> ${esc(ev.user_message)}
+                </div>`).join("") || `<div style="color:var(--text-muted);font-size:12px;">暂无事件</div>`}
+            </div>
+          </div>
+        </div>`;
+    }
+
+    // --- View 4: Global Console (v3 Topology + Click-to-Edit + Channel Pills + Optional C) ---
+    function defaultChainFor(d, group, slot) {
+      const routing = (d && d.routing) || {};
+      const existing = (routing[group] && routing[group][slot]) || [];
+      if (existing.length) return existing.slice();
+      const preview = (d && d.route_preview) || {};
+      const usableRoutes = ((d && d.routes) || []).filter(r => r.usable);
+      if (group === "role_chains" && Array.isArray(preview[slot]) && preview[slot].length) {
+        return [...new Set(preview[slot].map(x => x.route_id || x.model))].slice(0, 4);
+      }
+      const archList = (Array.isArray(preview.architect) && preview.architect.length)
+        ? preview.architect : usableRoutes;
+      if (group === "council_chains" && archList.length) {
+        const distinct = [];
+        const seenFam = new Set();
+        for (const item of archList) {
+          if (!seenFam.has(item.family)) {
+            seenFam.add(item.family);
+            distinct.push(item.route_id || item.model);
+          }
+        }
+        const fallbackPool = [...new Set(archList.map(x => x.route_id || x.model))];
+        const idxMap = { analyst_a: 0, analyst_b: 1, analyst_c: 2, decision: 0 };
+        const primary = distinct[idxMap[slot] || 0] || fallbackPool[0];
+        return primary ? [primary].concat(fallbackPool.filter(m => m !== primary)).slice(0, 3) : [];
+      }
+      return [...new Set(usableRoutes.map(r => r.route_id))].slice(0, 3);
+    }
+
+    function _ensureDraftGroup(d, group, slots) {
+      if (!state.draftChains[group]) {
+        state.draftChains[group] = {};
+        slots.forEach(s => { state.draftChains[group][s.key] = defaultChainFor(d, group, s.key); });
+      }
+      return state.draftChains[group];
+    }
+
+    function _resolveRouteEntry(entry, byRouteId, usableRoutes) {
+      if (!entry || entry === SKIP_SENTINEL) return null;
+      return byRouteId.get(entry) || usableRoutes.find(r => r.model === entry) || null;
+    }
+
+    function renderGlobalSeatEditor(d, group, seat, label) {
+      const usableRoutes = ((d && d.routes) || []).filter(r => r.usable);
+      const byRouteId = new Map(usableRoutes.map(r => [r.route_id, r]));
+      const channels = _groupChannels(usableRoutes);
+      const chain = (state.draftChains[group] && state.draftChains[group][seat]) || [];
+      const primary = chain[0] || "";
+      const primaryRoute = _resolveRouteEntry(primary, byRouteId, usableRoutes);
+      const chKey = state.consoleChannelOverride[`${group}:${seat}`]
+        || (primaryRoute ? _channelKey(primaryRoute) : (channels[0] ? channels[0].key : ""));
+      const activeCh = channels.find(c => c.key === chKey) || channels[0] || null;
+      const chRoutes = activeCh ? activeCh.routes : [];
+      const fallbacks = chain.slice(1).filter(x => x !== SKIP_SENTINEL);
+      const fbOpen = Boolean(state.editingGlobal && state.editingGlobal.fbOpen);
+      const availToAdd = usableRoutes.filter(r => !chain.includes(r.route_id) && !chain.includes(r.model));
+
+      return `
+        <div class="inline-editor">
+          <div class="hdr" style="margin-bottom:9px;">
+            <strong style="font-size:12.5px;">调整「${esc(label)}」默认排班</strong>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              ${group === "council_chains" && seat === "analyst_c" ? `
+                <button class="btn-danger-ghost" onclick="window._globalSetSkipC(true)">✕ 去掉该评审（改用 A+B）</button>` : ""}
+              <span style="font-size:11px;color:var(--text-muted);">先点渠道，再选该渠道下的模型</span>
+            </div>
+          </div>
+
+          <div class="ed-row">
+            <span class="ed-label">渠道</span>
+            <div class="ch-pills">
+              ${channels.map(ch => `
+                <button class="ch-pill ${activeCh && activeCh.key === ch.key ? "active" : ""}" onclick="window._setPrimaryChannel('${group}','${seat}','${esc(ch.key)}')" title="${esc(ch.full)}">
+                  <span class="dot ${ch.dot}"></span>
+                  <span>${esc(ch.short)}</span>
+                  ${ch.metered ? `<span class="billing-chip">按量</span>` : ""}
+                  <span class="cnt">${ch.routes.length}</span>
+                </button>`).join("")}
+            </div>
+          </div>
+
+          <div class="ed-row">
+            <span class="ed-label">模型</span>
+            <select class="clean" onchange="window._setPrimary('${group}','${seat}',this.value)">
+              ${chRoutes.map(m => {
+                const isSel = primaryRoute ? (primaryRoute.route_id === m.route_id) : (m.route_id === primary);
+                return `<option value="${esc(m.route_id)}" ${isSel ? "selected" : ""}>${esc(m.model)} (${esc(m.family)})</option>`;
+              }).join("")}
+            </select>
+          </div>
+
+          <div style="margin-top:4px;">
+            <button class="btn-tertiary" onclick="window._toggleGlobalFb()">
+              ${fbOpen ? "▾" : "▸"} 管理遇 429 时的替补顺位（当前 ${fallbacks.length} 个）
+            </button>
+            ${fbOpen ? `
+              <div class="fb-box">
+                ${fallbacks.map((entry, idx) => {
+                  const fr = _resolveRouteEntry(entry, byRouteId, usableRoutes);
+                  return `
+                    <div class="fb-row">
+                      <span style="display:flex;align-items:center;gap:8px;">
+                        <span style="color:var(--text-muted);">${idx + 1}.</span>
+                        ${fr ? renderChannelBadge(fr) : ""}
+                        <strong>${esc(fr ? fr.model : entry)}</strong>
+                      </span>
+                      <span>
+                        <button class="icon-btn" ${idx === 0 ? "disabled" : ""} onclick="window._moveFb('${group}','${seat}',${idx},-1)">↑</button>
+                        <button class="icon-btn" ${idx === fallbacks.length - 1 ? "disabled" : ""} onclick="window._moveFb('${group}','${seat}',${idx},1)">↓</button>
+                        <button class="icon-btn" onclick="window._delFb('${group}','${seat}',${idx})">×</button>
+                      </span>
+                    </div>`;
+                }).join("") || `<div style="font-size:12px;color:var(--text-muted);padding:4px 0;">暂无替补</div>`}
+                <div style="display:flex;gap:8px;margin-top:8px;">
+                  <select id="add-fb-${group}" class="clean" style="height:28px;font-size:12px;">
+                    ${availToAdd.length ? availToAdd.map(r => `<option value="${esc(r.route_id)}">[${esc(_channelShort(r))}] ${esc(r.model)}</option>`).join("") : `<option value="">已包含全部路线</option>`}
+                  </select>
+                  <button class="btn-secondary" style="height:28px;" ${availToAdd.length ? "" : "disabled"} onclick="window._addFb('${group}','${seat}')">+ 添加替补</button>
+                </div>
+              </div>` : ""}
+          </div>
+
+          <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:11px;padding-top:9px;border-top:1px solid var(--border-hairline);">
+            <button class="btn-tertiary" onclick="window._closeGlobalEditor()">收起</button>
+            <button class="btn-primary" onclick="window._saveChains('${group}')">保存为全局默认</button>
+          </div>
+        </div>`;
+    }
+
+    function renderConsole(d) {
+      const routing = d.routing || {};
+      const fams = routing.preferred_families || [];
+      const accounts = d.accounts || [];
+      const budgets = d.budgets || [];
+      const usableRoutes = ((d && d.routes) || []).filter(r => r.usable);
+      const byRouteId = new Map(usableRoutes.map(r => [r.route_id, r]));
+
+      const councilSlots = [
+        { key: "analyst_a", label: "A 评审" },
+        { key: "analyst_b", label: "B 评审" },
+        { key: "analyst_c", label: "C 评审" },
+        { key: "decision", label: "D 最终综合决策" },
+      ];
+      const roleSlots = [
+        { key: "architect", label: "1 架构设计" },
+        { key: "implementer", label: "2 编码实现" },
+        { key: "verifier", label: "3 跨家族验收" },
+      ];
+      const councilDraft = _ensureDraftGroup(d, "council_chains", councilSlots);
+      const roleDraft = _ensureDraftGroup(d, "role_chains", roleSlots);
+      const eg = state.editingGlobal;
+      const skipC = state.globalSkipC;
+      const labelMap = Object.fromEntries(councilSlots.concat(roleSlots).map(s => [s.key, s.label]));
+
+      return `
+        <div class="shell">
+          <div class="hdr" style="margin-bottom:16px;">
+            <strong style="font-size:16.5px;">HarnessGrid <span style="font-size:11.5px;color:var(--text-muted);font-weight:400;">v${esc(d.version || "0.2.0")}</span></strong>
+            <div class="seg">
+              <button class="${state.consoleTab === "rosters" ? "active" : ""}" onclick="window._setTab('rosters')">默认排班</button>
+              <button class="${state.consoleTab === "pool" ? "active" : ""}" onclick="window._setTab('pool')">算力与额度</button>
+            </div>
+            <div style="display:flex;gap:6px;">
+              <button class="btn-secondary" onclick="window._refreshConsole()">刷新配置</button>
+              <button class="btn-secondary" onclick="window._smokeSub()">健康探活 (仅订阅)</button>
+            </div>
+          </div>
+          ${state.smokeText ? `<div class="card pad" style="margin-bottom:14px;font-size:12px;">${esc(state.smokeText)}</div>` : ""}
+
+          ${state.consoleTab === "rosters" ? `
+            <!-- Block 1: Council Decision -->
+            <div class="card pad" style="margin-bottom:16px;">
+              <div class="section-hdr">
+                <div class="section-title">并行评审 <span class="mono" style="font-size:11.5px;color:var(--text-muted);font-weight:500;">council_decision</span></div>
+                <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+                  <div class="mini-seg" title="切换默认并行人数">
+                    <button class="${skipC ? "active" : ""}" onclick="window._globalSetSkipC(true)">2 席 (A+B)</button>
+                    <button class="${!skipC ? "active" : ""}" onclick="window._globalSetSkipC(false)">3 席 (A+B+C)</button>
+                  </div>
+                  <span class="section-sub">点击任意席位卡片调整</span>
+                </div>
+              </div>
+
+              <div class="topo-label">并行独立分析（${skipC ? "2 席同时盲审，已去掉 C 席" : "3 席同时盲审，互不可见"}）</div>
+              <div class="parallel-grid">
+                ${["analyst_a", "analyst_b"].map(k => {
+                  const ch = councilDraft[k] || [];
+                  return renderSeatCard({
+                    label: labelMap[k],
+                    routeObj: _resolveRouteEntry(ch[0], byRouteId, usableRoutes),
+                    isSelected: eg && eg.group === "council_chains" && eg.seat === k,
+                    onClick: `window._openGlobalSeat('council_chains','${k}')`,
+                    fallbackCount: Math.max(0, ch.length - 1),
+                  });
+                }).join("")}
+                ${skipC ? `
+                  <button class="ghost-seat" onclick="window._globalSetSkipC(false)">
+                    <span style="font-size:12.5px;font-weight:600;">+ 启用 C 评审</span>
+                    <span style="font-size:11px;">当前仅 A + B 并行，点此恢复第 3 视角</span>
+                  </button>` : (() => {
+                  const ch = (councilDraft.analyst_c || []).filter(x => x !== SKIP_SENTINEL);
+                  return renderSeatCard({
+                    label: labelMap.analyst_c,
+                    routeObj: _resolveRouteEntry(ch[0], byRouteId, usableRoutes) || usableRoutes[0],
+                    isSelected: eg && eg.group === "council_chains" && eg.seat === "analyst_c",
+                    onClick: `window._openGlobalSeat('council_chains','analyst_c')`,
+                    fallbackCount: Math.max(0, ch.length - 1),
+                  });
+                })()}
+              </div>
+
+              <div class="fanin-connector">↓ 汇总${skipC ? "两方" : "三方"}独立报告</div>
+
+              ${(() => {
+                const ch = councilDraft.decision || [];
+                return renderSeatCard({
+                  label: labelMap.decision,
+                  routeObj: _resolveRouteEntry(ch[0], byRouteId, usableRoutes),
+                  isSelected: eg && eg.group === "council_chains" && eg.seat === "decision",
+                  onClick: `window._openGlobalSeat('council_chains','decision')`,
+                  isSynthesis: true,
+                  fallbackCount: Math.max(0, ch.length - 1),
+                });
+              })()}
+
+              ${eg && eg.group === "council_chains" ? renderGlobalSeatEditor(d, "council_chains", eg.seat, labelMap[eg.seat]) : ""}
+            </div>
+
+            <!-- Block 2: Dev & General Pipeline -->
+            <div class="card pad" style="margin-bottom:16px;">
+              <div class="section-hdr">
+                <div class="section-title">研发与通用流程 <span class="mono" style="font-size:11.5px;color:var(--text-muted);font-weight:500;">code_strict · app_builder · research_ops</span></div>
+                <span class="section-sub">点击任意环节调整</span>
+              </div>
+
+              <div class="pipeline-grid">
+                ${roleSlots.map((s, idx) => {
+                  const ch = roleDraft[s.key] || [];
+                  const card = renderSeatCard({
+                    label: s.label,
+                    routeObj: _resolveRouteEntry(ch[0], byRouteId, usableRoutes),
+                    isSelected: eg && eg.group === "role_chains" && eg.seat === s.key,
+                    onClick: `window._openGlobalSeat('role_chains','${s.key}')`,
+                    fallbackCount: Math.max(0, ch.length - 1),
+                  });
+                  return idx < roleSlots.length - 1 ? card + `<div class="pipe-arrow">→</div>` : card;
+                }).join("")}
+              </div>
+
+              ${eg && eg.group === "role_chains" ? renderGlobalSeatEditor(d, "role_chains", eg.seat, labelMap[eg.seat]) : ""}
+            </div>
+
+            <!-- Block 3: Global Guardrails -->
+            <div style="font-size:12px;font-weight:600;color:var(--text-secondary);margin:0 0 8px 4px;">全局路由护栏</div>
+            <div class="card" style="margin-bottom:16px;">
+              <div class="row">
+                <div>
+                  <div style="font-weight:500;">包月订阅优先，按量 API 垫底</div>
+                  <div style="font-size:12px;color:var(--text-secondary);">prefer_subscription_over_metered</div>
+                </div>
+                <label class="toggle"><input type="checkbox" ${routing.prefer_subscription_over_metered ? "checked" : ""} onchange="window._patchBool('prefer_subscription_over_metered', this.checked)" /><span></span></label>
+              </div>
+              <div class="row">
+                <div>
+                  <div style="font-weight:500;">校验席强制跨家族隔离</div>
+                  <div style="font-size:12px;color:var(--text-secondary);">enforce_cross_family_review</div>
+                </div>
+                <label class="toggle"><input type="checkbox" ${routing.enforce_cross_family_review ? "checked" : ""} onchange="window._patchBool('enforce_cross_family_review', this.checked)" /><span></span></label>
+              </div>
+              <div class="row">
+                <div>
+                  <div style="font-weight:500;">全局家族替补优先级</div>
+                  <div style="font-size:12px;color:var(--text-secondary);">${esc(fams.join(" → ") || "自动默认")}</div>
+                </div>
+                <button class="btn-tertiary" onclick="window._toggleFamOrder()">${state.famOrderOpen ? "收起 ▾" : "调整顺序 ▸"}</button>
+              </div>
+              ${state.famOrderOpen ? `
+                <div class="drawer">
+                  ${fams.map((f, idx) => `
+                    <div class="row" style="min-height:36px;padding:6px 10px;background:var(--bg-surface);border-radius:6px;margin-bottom:6px;border:1px solid var(--border-hairline);">
+                      <span><span style="color:var(--text-muted);margin-right:6px;">#${idx + 1}</span><strong>${esc(f)}</strong></span>
+                      <div style="display:flex;gap:2px;">
+                        <button class="icon-btn" ${idx === 0 ? "disabled" : ""} onclick="window._moveFam(${idx},-1)">↑</button>
+                        <button class="icon-btn" ${idx === fams.length - 1 ? "disabled" : ""} onclick="window._moveFam(${idx},1)">↓</button>
+                      </div>
+                    </div>`).join("") || `<div style="font-size:12px;color:var(--text-muted);">未配置 preferred_families</div>`}
+                </div>` : ""}
+            </div>` : `
+            <!-- Tab 2: Pool & Budgets -->
+            <div class="card" style="margin-bottom:16px;">
+              ${budgets.map(b => `
+                <div class="row">
+                  <div><strong>${esc(b.account_id)}</strong> (${esc(b.currency)})</div>
+                  <div class="mono" style="font-size:12px;">已结算 ${b.settled} + 预留 ${b.reserved} / 上限 ${b.daily_budget ?? "∞"}</div>
+                </div>`).join("") || `<div class="row" style="color:var(--text-muted);">当前无按量 API 计费账号</div>`}
+            </div>
+            <div class="card" style="margin-bottom:16px;">
+              ${accounts.map(a => `
+                <div class="row">
+                  <div style="display:flex;align-items:flex-start;gap:9px;">
+                    <span class="dot ${a.enabled ? _channelDot(a) : "dot-muted"}" style="margin-top:6px;"></span>
+                    <div>
+                      <div style="font-weight:600;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                        <span>${esc(a.channel_label || a.account_id)}</span>
+                        ${a.kind === "metered_api" ? `<span class="billing-chip">按量</span>` : `<span class="auto-badge">订阅</span>`}
+                        <span style="font-size:11px;font-weight:400;color:var(--text-muted);">${esc(a.account_id)} · ${esc(a.harness)}</span>
+                      </div>
+                      <div style="font-size:11.5px;color:var(--text-secondary);margin-top:2px;">${esc((a.models || []).join(" · ") || "未指定模型")}</div>
+                    </div>
+                  </div>
+                  <label class="toggle"><input type="checkbox" ${a.enabled ? "checked" : ""} onchange="window._toggleAcc('${esc(a.account_id)}', this.checked)" /><span></span></label>
+                </div>`).join("")}
+            </div>`}
+
+          <div class="card">
+            <div class="row" style="cursor:pointer;" onclick="window._toggleExpert()">
+              <span style="font-size:12.5px;color:var(--text-secondary);">${state.expertOpen ? "▾" : "▸"} 高级与底层配置（config.toml 只读预览 · 备份）</span>
+              <span class="mono" style="font-size:11px;color:var(--text-muted);">etag: ${esc(d.config_etag || "-")}</span>
+            </div>
+            ${state.expertOpen ? `<div class="drawer"><pre class="code">${esc(d.config_toml_redacted || "")}</pre></div>` : ""}
+          </div>
+        </div>`;
+    }
+
+    function render() {
+      const root = document.getElementById("root");
+      if (!state.data) return;
+      if (state.view === "plan") root.innerHTML = renderPlanCard(state.data);
+      else if (state.view === "monitor") root.innerHTML = renderMonitor(state.data);
+      else if (state.view === "run" || state.view === "decision") root.innerHTML = renderInlineCard(state.data);
+      else root.innerHTML = renderConsole(state.data);
+      bridge.scheduleSizeReport();
+    }
+
+    // --- Plan Card Handlers ---
+    window._planSeat = (sid) => {
+      state.editingPlanSeat = state.editingPlanSeat === sid ? null : sid;
+      render();
+    };
+    window._planCloseSeat = () => { state.editingPlanSeat = null; render(); };
+    window._planSetSkipC = (skip) => {
+      state.planSkipC = !!skip;
+      if (skip) {
+        delete state.planPins.analyst_c;
+        if (state.editingPlanSeat === "analyst_c") state.editingPlanSeat = null;
+      } else {
+        // If global default skipped C, ensure we pick a usable route when user re-enables C for this run
+        const allRoster = (state.data && state.data.roster) || [];
+        const cItem = allRoster.find(r => r.stage_id === "analyst_c");
+        if (cItem && cItem.skipped && !state.planPins.analyst_c) {
+          const avail = (state.data && state.data.available_models) || [];
+          if (avail[0]) state.planPins.analyst_c = avail[0].route_id;
+        }
+      }
+      render();
+    };
+    window._planSetChannel = (sid, chKey) => {
+      state.planChannelOverride[sid] = chKey;
+      const avail = (state.data && state.data.available_models) || [];
+      const firstInCh = avail.find(m => _channelKey(m) === chKey);
+      if (firstInCh) state.planPins[sid] = firstInCh.route_id;
+      render();
+    };
+    window._planSetRoute = (sid, routeId) => {
+      state.planPins[sid] = routeId;
+      const avail = (state.data && state.data.available_models) || [];
+      const found = avail.find(m => m.route_id === routeId);
+      if (found) state.planChannelOverride[sid] = _channelKey(found);
+      render();
+    };
+    window._planReset = () => {
+      const allRoster = (state.data && state.data.roster) || [];
+      const cItem = allRoster.find(r => r.stage_id === "analyst_c");
+      state.planPins = {};
+      state.planChannelOverride = {};
+      state.planSkipC = Boolean(cItem && cItem.skipped);
+      state.editingPlanSeat = null;
+      render();
+      showToast("已恢复默认排班");
+    };
+    window._planExecute = async (planId) => {
+      state.planExecuting = true;
+      state.editingPlanSeat = null;
+      render();
+      try {
+        const submitPins = Object.assign({}, state.planPins);
+        if (state.data && state.data.playbook_id === "council_decision" && state.planSkipC) {
+          submitPins.analyst_c = SKIP_SENTINEL;
+        }
+        const res = await bridge.callTool("hgrid_ui_execute_plan", {
+          plan_id: planId,
+          pinned_routes: submitPins,
+        });
+        state.planExecuting = false;
+        if (res && res.task_id) {
+          const avail = (state.data && state.data.available_models) || [];
+          const byId = new Map(avail.map(m => [m.route_id, m]));
+          const effectiveRoster = ((state.data && state.data.roster) || []).map(r => {
+            const pinId = submitPins[r.stage_id];
+            if (pinId === SKIP_SENTINEL) return Object.assign({}, r, { skipped: true });
+            if (pinId && byId.has(pinId)) {
+              const m = byId.get(pinId);
+              return Object.assign({}, r, {
+                skipped: false, route_id: m.route_id, model: m.model, family: m.family,
+                harness: m.harness, account_id: m.account_id, channel_label: m.channel_label, cost_mode: m.cost_mode,
+              });
+            }
+            return r;
+          });
+          state.data = Object.assign({}, res, { roster: effectiveRoster });
+          state.view = "run";
+          render();
+          startPolling(res.task_id, 0);
+          showToast("已启动任务 " + res.task_id + "（后台独立进程运行中）");
+        } else {
+          showToast("启动失败（请重新选择路线）: " + ((res && res.error) || "unknown"));
+          render();
+        }
+      } catch (err) {
+        state.planExecuting = false;
+        showToast("启动异常: " + err.message);
+        render();
+      }
+    };
+
+    // --- Global Console Handlers ---
+    window._setTab = (t) => { state.consoleTab = t; render(); };
+    window._toggleExpert = () => { state.expertOpen = !state.expertOpen; render(); };
+    window._toggleFamOrder = () => { state.famOrderOpen = !state.famOrderOpen; render(); };
+    window._moveFam = (idx, delta) => {
+      if (!state.data || !state.data.routing) return;
+      const arr = (state.data.routing.preferred_families || []).slice();
+      const target = idx + delta;
+      if (target < 0 || target >= arr.length) return;
+      [arr[idx], arr[target]] = [arr[target], arr[idx]];
+      state.data.routing.preferred_families = arr;
+      patchConfig({ preferred_families: arr }, "全局家族优先级");
+    };
+    window._openGlobalSeat = (group, seat) => {
+      if (state.editingGlobal && state.editingGlobal.group === group && state.editingGlobal.seat === seat) {
+        state.editingGlobal = null;
+      } else {
+        state.editingGlobal = { group, seat, fbOpen: false };
+      }
+      render();
+    };
+    window._closeGlobalEditor = () => { state.editingGlobal = null; render(); };
+    window._toggleGlobalFb = () => { if (state.editingGlobal) state.editingGlobal.fbOpen = !state.editingGlobal.fbOpen; render(); };
+    window._globalSetSkipC = async (skip) => {
+      state.globalSkipC = !!skip;
+      if (skip && state.editingGlobal && state.editingGlobal.group === "council_chains" && state.editingGlobal.seat === "analyst_c") {
+        state.editingGlobal = null;
+      }
+      const payload = JSON.parse(JSON.stringify(state.draftChains.council_chains || {}));
+      if (skip) {
+        payload.analyst_c = [SKIP_SENTINEL];
+      } else {
+        const usable = ((state.data && state.data.routes) || []).filter(r => r.usable);
+        const curC = (payload.analyst_c || []).filter(x => x !== SKIP_SENTINEL);
+        payload.analyst_c = curC.length ? curC : (usable[0] ? [usable[0].route_id] : []);
+        state.draftChains.council_chains.analyst_c = payload.analyst_c;
+      }
+      if (state.data && state.data.routing) {
+        state.data.routing.council_chains = JSON.parse(JSON.stringify(payload));
+      }
+      await patchConfig({ council_chains: payload }, skip ? "并行评审改用 2 席 (A+B)" : "并行评审恢复 3 席 (A+B+C)");
+    };
+    window._setPrimaryChannel = (group, slot, chKey) => {
+      state.consoleChannelOverride[`${group}:${slot}`] = chKey;
+      const usableRoutes = ((state.data && state.data.routes) || []).filter(r => r.usable);
+      const firstInCh = usableRoutes.find(r => _channelKey(r) === chKey);
+      if (firstInCh) {
+        const arr = (state.draftChains[group][slot] || []).filter(m => m !== firstInCh.route_id && m !== SKIP_SENTINEL);
+        state.draftChains[group][slot] = [firstInCh.route_id].concat(arr);
+      }
+      render();
+    };
+    window._setPrimary = (group, slot, routeId) => {
+      const usableRoutes = ((state.data && state.data.routes) || []).filter(r => r.usable);
+      const found = usableRoutes.find(r => r.route_id === routeId);
+      if (found) state.consoleChannelOverride[`${group}:${slot}`] = _channelKey(found);
+      const arr = (state.draftChains[group][slot] || []).filter(m => m !== routeId && m !== SKIP_SENTINEL);
+      state.draftChains[group][slot] = [routeId].concat(arr);
+      render();
+    };
+    window._moveFb = (group, slot, fbIdx, delta) => {
+      const chain = state.draftChains[group][slot] || [];
+      const a = fbIdx + 1, b = fbIdx + 1 + delta;
+      if (b < 1 || b >= chain.length) return;
+      [chain[a], chain[b]] = [chain[b], chain[a]];
+      render();
+    };
+    window._delFb = (group, slot, fbIdx) => {
+      const chain = state.draftChains[group][slot] || [];
+      chain.splice(fbIdx + 1, 1);
+      render();
+    };
+    window._addFb = (group, slot) => {
+      const sel = document.getElementById("add-fb-" + group);
+      if (!sel || !sel.value) return;
+      const chain = state.draftChains[group][slot] || [];
+      if (!chain.includes(sel.value)) chain.push(sel.value);
+      render();
+    };
+    window._saveChains = async (group) => {
+      const payload = JSON.parse(JSON.stringify(state.draftChains[group] || {}));
+      if (group === "council_chains" && state.globalSkipC) {
+        payload.analyst_c = [SKIP_SENTINEL];
+      }
+      if (state.data && state.data.routing) {
+        state.data.routing[group] = JSON.parse(JSON.stringify(payload));
+      }
+      await patchConfig({ [group]: payload }, group === "council_chains" ? "并行评审默认排班" : "研发角色默认排班");
+      state.editingGlobal = null;
+      render();
+    };
+    window._refreshConsole = async () => {
+      try {
+        const snap = await bridge.callTool("hgrid_ui_open_console", { tab: state.consoleTab });
+        if (snap && snap.ok) {
+          state.data = snap;
+          state.draftChains = {};
+          state.consoleChannelOverride = {};
+          state.editingGlobal = null;
+          const cCfg = (snap.routing && snap.routing.council_chains && snap.routing.council_chains.analyst_c) || [];
+          state.globalSkipC = cCfg.length === 1 && cCfg[0] === SKIP_SENTINEL;
+          render();
+          showToast("已刷新最新渠道与模型配置");
+        }
+      } catch (err) {
+        showToast("刷新失败: " + err.message);
+      }
+    };
+    window._loadArt = (tid, art) => loadArtifact(tid, art);
+    window._taskAct = (act, tid) => triggerTaskAction(act, tid);
+    window._patchBool = (k, v) => {
+      if (state.data && state.data.routing) state.data.routing[k] = v;
+      patchConfig({ [k]: v }, k);
+    };
+    window._toggleAcc = (id, v) => patchConfig({ account_enabled: { [id]: v } }, id);
+    window._smokeSub = async () => {
+      state.smokeText = "正在探活包月订阅线路…"; render();
+      try {
+        const res = await bridge.callTool("hgrid_ui_run_smoke", { scope: "subscription_only" });
+        const items = (res.results || []).map(r => `${r.ok ? "✓" : "✕"} ${r.route_id} (${r.latency_ms || 0}ms)`).join(" · ");
+        state.smokeText = items || "未发现可探活订阅路线";
+      } catch (err) {
+        state.smokeText = "探活失败: " + err.message;
+      }
+      render();
+    };
+    window._sendSummary = async (tid) => {
+      const ok = await bridge.sendMessage("请基于 HarnessGrid 任务 " + tid + " 的终审结论继续下一步。");
+      showToast(ok ? "已发送摘要到当前对话" : "当前全屏模式不支持发送对话消息");
+    };
+
+    bridge.onToolResult = (res) => {
+      const sc = (res && res.structuredContent) || res || {};
+      if (sc.view === "plan" && sc.plan_id && sc.plan_id !== state.lastPlanId) {
+        const cItem = (sc.roster || []).find(r => r.stage_id === "analyst_c");
+        state.planPins = {};
+        state.planChannelOverride = {};
+        state.planSkipC = Boolean(cItem && cItem.skipped);
+        state.editingPlanSeat = null;
+        state.planExecuting = false;
+        state.lastPlanId = sc.plan_id;
+      }
+      if (sc.view === "console") {
+        const cCfg = (sc.routing && sc.routing.council_chains && sc.routing.council_chains.analyst_c) || [];
+        state.globalSkipC = cCfg.length === 1 && cCfg[0] === SKIP_SENTINEL;
+      }
+      state.data = sc;
+      state.view = sc.view || (sc.task_id ? "run" : "console");
+      render();
+      if (sc.task_id && sc.status === "running") {
+        startPolling(sc.task_id, sc.last_seq || 0);
+      }
+    };
+
+    if (typeof ResizeObserver !== "undefined") {
+      const rootEl = document.getElementById("root");
+      if (rootEl) {
+        new ResizeObserver(() => bridge.scheduleSizeReport()).observe(rootEl);
+      }
+    }
+
+    (async () => {
+      await bridge.connect();
+      if (!state.data) {
+        try {
+          const snap = await bridge.callTool("hgrid_ui_open_console", {});
+          if (snap && snap.ok && !state.data) {
+            const cCfg = (snap.routing && snap.routing.council_chains && snap.routing.council_chains.analyst_c) || [];
+            state.globalSkipC = cCfg.length === 1 && cCfg[0] === SKIP_SENTINEL;
+            state.data = snap;
+            state.view = "console";
+            render();
+          }
+        } catch (_) {}
+      }
+    })();
+  </script>
+</body>
+</html>

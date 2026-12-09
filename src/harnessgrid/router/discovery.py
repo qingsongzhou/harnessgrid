@@ -97,14 +97,15 @@ def profile_model(
     """Map any model name (including unseen future models) to (family, tier, capabilities)."""
     active_rules = rules if rules is not None else load_capability_rules()
     lower = model_name.lower()
-    inferred_fam = infer_family(model_name, fallback_family=account_family or "generic")
+    inferred_fam = infer_family(model_name, fallback_family="generic")
+    recognized_fam = "" if inferred_fam == "generic" else inferred_fam
 
     for rule in active_rules:
         if fnmatch.fnmatch(lower, rule.pattern):
-            fam = account_family or rule.family or inferred_fam
+            fam = rule.family or recognized_fam or account_family or "generic"
             return fam, rule.tier, rule.capabilities
 
-    return account_family or inferred_fam, ModelTier.BALANCED, DEFAULT_FALLBACK_CAPABILITIES
+    return recognized_fam or account_family or "generic", ModelTier.BALANCED, DEFAULT_FALLBACK_CAPABILITIES
 
 
 def _probe_binary(names: Sequence[str]) -> dict[str, Any]:
@@ -221,6 +222,24 @@ def sync_discovered_routes(
     probe_report: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> list[RouteSpec]:
     routes = build_routes_from_config(config, probe_report=probe_report)
+    active_ids = {r.route_id for r in routes}
     for route in routes:
         state_db.upsert_route(route)
+    # Mark stale non-mock routes (e.g. removed or disabled accounts) as unusable
+    for existing in state_db.list_routes():
+        if existing.harness != "mock" and existing.usable and existing.route_id not in active_ids:
+            state_db.upsert_route(
+                RouteSpec(
+                    node=existing.node,
+                    harness=existing.harness,
+                    account_id=existing.account_id,
+                    family=existing.family,
+                    model=existing.model,
+                    tier=existing.tier,
+                    capabilities=existing.capabilities,
+                    cost_mode=existing.cost_mode,
+                    source=existing.source,
+                    usable=False,
+                )
+            )
     return routes
