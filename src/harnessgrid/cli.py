@@ -81,6 +81,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_res.add_argument("task_id", nargs="?", default=None, help="Task ID (omit to resume all due waiting_quota tasks)")
     p_res.add_argument("--json", action="store_true")
 
+    p_worker = sub.add_parser("worker", help="Internal detached background worker for async MCP tasks")
+    p_worker.add_argument("spec_path", help="Path to worker_spec.json")
+
     p_demo = sub.add_parser("demo", help="Run 60-second zero-API-key failover & auto-repair demonstration")
     p_demo.add_argument("--json", action="store_true")
 
@@ -351,6 +354,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         res = engine.resume_task(args.task_id) if args.task_id else engine.resume_due_tasks()
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
+
+    if args.command == "worker":
+        probed = probe_local_harnesses()
+        sync_discovered_routes(cfg, db, probe_report=probed)
+        spec = json.loads(Path(args.spec_path).read_text(encoding="utf-8"))
+        res = engine.run_task(
+            task_id=spec.get("task_id"),
+            goal=str(spec["goal"]),
+            workspace_path=str(spec["workspace_path"]),
+            playbook_id=str(spec.get("playbook_id", "code_strict")),
+            design_context=spec.get("design_context"),
+            strategy_override=spec.get("strategy_override"),
+            pinned_routes=spec.get("pinned_routes"),
+            check_command=spec.get("check_command"),
+        )
+        print(json.dumps(res, ensure_ascii=False))
+        return 0 if res.get("status") in {"ready_to_apply", "completed", "waiting_quota"} else 1
 
     return 1
 

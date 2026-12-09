@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import threading
+import uuid
 from pathlib import Path
 from typing import Any, Mapping, TextIO
 
@@ -294,27 +296,60 @@ class HarnessGridMCPServer:
                 check_command=arguments.get("check_command"),
             )
             if run_async:
-                started_box: dict[str, Any] = {}
-                ready_ev = threading.Event()
+                task_id = f"tsk_{uuid.uuid4().hex[:10]}"
+                run_dir = self.engine.runs_dir / task_id
+                run_dir.mkdir(parents=True, exist_ok=True)
+                # Use a detached OS subprocess in production so MCP restarts never orphan running tasks
+                has_only_mock = set(self.engine.adapters.keys()) == {"mock"}
+                if not has_only_mock:
+                    spec_path = run_dir / "worker_spec.json"
+                    spec_payload = {"task_id": task_id, **run_kwargs}
+                    spec_path.write_text(json.dumps(spec_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+                    log_path = run_dir / "worker.log"
+                    cmd = [
+                        sys.executable,
+                        "-m",
+                        "harnessgrid.cli",
+                        "--state-dir",
+                        str(self.state_db.state_dir),
+                        "worker",
+                        str(spec_path),
+                    ]
+                    if self.control.patcher.config_path.is_file():
+                        cmd[3:3] = ["--config", str(self.control.patcher.config_path)]
+                    with log_path.open("ab") as log_fh:
+                        proc = subprocess.Popen(
+                            cmd,
+                            stdin=subprocess.DEVNULL,
+                            stdout=log_fh,
+                            stderr=subprocess.STDOUT,
+                            start_new_session=True,
+                            close_fds=True,
+                        )
+                    return enforce_response_size_guard(
+                        {
+                            "view": "run",
+                            "task_id": task_id,
+                            "playbook_id": run_kwargs["playbook_id"],
+                            "status": "running",
+                            "worker_pid": proc.pid,
+                            "detached": True,
+                            "last_seq": 0,
+                        }
+                    )
 
                 def _bg() -> None:
-                    res = self.engine.run_task(**run_kwargs)
-                    started_box["final"] = res
-                    ready_ev.set()
+                    self.engine.run_task(task_id=task_id, **run_kwargs)
 
                 th = threading.Thread(target=_bg, daemon=True)
                 th.start()
-                ready_ev.wait(timeout=0.35)
-                if "final" in started_box:
-                    return enforce_response_size_guard({"view": "run", **started_box["final"]})
-                recent = self.control._list_recent_tasks(1)
-                tid = recent[0]["task_id"] if recent else "pending"
                 return enforce_response_size_guard(
                     {
                         "view": "run",
-                        "task_id": tid,
+                        "task_id": task_id,
                         "playbook_id": run_kwargs["playbook_id"],
                         "status": "running",
+                        "detached": False,
                         "last_seq": 0,
                     }
                 )

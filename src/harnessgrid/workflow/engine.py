@@ -423,12 +423,13 @@ class WorkflowEngine:
         pinned_routes: Mapping[str, str] | None = None,
         idempotency_key: str | None = None,
         stop_after_stage: str | None = None,
+        task_id: str | None = None,
     ) -> dict[str, Any]:
         playbook = load_playbook(playbook_id)
         source_path = Path(workspace_path).resolve()
         driver = self._select_driver(playbook, source_path)
 
-        task_id = f"tsk_{uuid.uuid4().hex[:10]}"
+        task_id = task_id or f"tsk_{uuid.uuid4().hex[:10]}"
         idem_key = idempotency_key or f"idem_{uuid.uuid4().hex[:12]}"
         frozen_design_sha = sha256_json({"design_context": design_context}) if design_context else None
 
