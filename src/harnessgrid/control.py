@@ -758,17 +758,19 @@ class ControlService:
         plan_record: Mapping[str, Any],
         pinned_routes: Mapping[str, str] | None,
     ) -> tuple[bool, str | None]:
+        from .workflow.engine import OPTIONAL_SKIPPABLE_ANALYSTS, SKIP_ROUTE_SENTINEL
+
         if not pinned_routes:
             return True, None
-        valid_stages = {
-            str(r.get("stage_id"))
-            for r in (plan_record.get("roster") or [])
-            if not r.get("skipped")
-        }
+        valid_stages = {str(r.get("stage_id")) for r in (plan_record.get("roster") or [])}
         usable_ids = {r.route_id for r in self.state_db.list_routes() if r.usable}
         for stage_id, route_id in pinned_routes.items():
             if valid_stages and stage_id not in valid_stages:
                 return False, f"invalid_plan_stage:{stage_id}"
+            if route_id == SKIP_ROUTE_SENTINEL:
+                if stage_id not in OPTIONAL_SKIPPABLE_ANALYSTS:
+                    return False, f"stage_not_skippable:{stage_id}"
+                continue
             if route_id not in usable_ids:
                 return False, f"route_unavailable:{route_id}"
         return True, None

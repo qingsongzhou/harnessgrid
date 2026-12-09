@@ -42,6 +42,10 @@ from .playbooks import PlaybookSpec, load_playbook
 from .workspace import FolderSandboxDriver, GitWorktreeDriver, ReadOnlyWorkspaceDriver, WorkspaceViolationError
 
 
+SKIP_ROUTE_SENTINEL = "__skip__"
+OPTIONAL_SKIPPABLE_ANALYSTS = frozenset({"analyst_c"})
+
+
 class WorkflowEngine:
     """Executes capability-driven Playbooks across isolated dual-mode sandboxes."""
 
@@ -124,7 +128,15 @@ class WorkflowEngine:
         planned_impl_families: list[str] = []
 
         for st in playbook.stages:
-            if has_frozen_design and st.stage_id in playbook.skippable_stages:
+            pin = pinned_routes.get(st.stage_id)
+            cfg_chain = self.config.routing.council_chains.get(st.stage_id, ())
+            skip_by_pin = st.stage_id in OPTIONAL_SKIPPABLE_ANALYSTS and pin == SKIP_ROUTE_SENTINEL
+            skip_by_cfg = (
+                st.stage_id in OPTIONAL_SKIPPABLE_ANALYSTS
+                and pin is None
+                and cfg_chain == (SKIP_ROUTE_SENTINEL,)
+            )
+            if (has_frozen_design and st.stage_id in playbook.skippable_stages) or skip_by_pin or skip_by_cfg:
                 roster.append(
                     {
                         "stage_id": st.stage_id,
@@ -140,7 +152,6 @@ class WorkflowEngine:
                 )
                 continue
 
-            pin = pinned_routes.get(st.stage_id)
             ex_fams: list[str] = []
             if st.parallel_group and st.diversify_within_group and not pin:
                 ex_fams.extend(group_families.get(st.parallel_group, ()))
@@ -583,7 +594,21 @@ class WorkflowEngine:
                     )
                     return {"task_id": task_id, "status": "failed", "error_code": "parallel_write_forbidden"}
 
-                pending_batch = [s for s in batch if s.stage_id not in completed]
+                active_batch: list[StageRequirement] = []
+                for s in batch:
+                    s_pin = pinned_routes.get(s.stage_id)
+                    cfg_chain = self.config.routing.council_chains.get(s.stage_id, ())
+                    is_opt_skip = s.stage_id in OPTIONAL_SKIPPABLE_ANALYSTS and (
+                        s_pin == SKIP_ROUTE_SENTINEL
+                        or (s_pin is None and cfg_chain == (SKIP_ROUTE_SENTINEL,))
+                    )
+                    if is_opt_skip:
+                        if s.stage_id not in completed:
+                            completed.append(s.stage_id)
+                        continue
+                    active_batch.append(s)
+
+                pending_batch = [s for s in active_batch if s.stage_id not in completed]
                 if not pending_batch:
                     continue
 
@@ -697,7 +722,7 @@ class WorkflowEngine:
 
                 if failed_analysts:
                     # Quorum degradation: if >= 2 independent analysts succeeded, proceed to synthesis transparently
-                    min_quorum = 2 if len(batch) >= 3 else len(batch)
+                    min_quorum = 2 if len(active_batch) >= 3 else len(active_batch)
                     if len(grp_bucket) >= min_quorum:
                         self._emit_event(
                             task_id=task_id,

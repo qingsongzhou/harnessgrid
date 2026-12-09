@@ -455,13 +455,100 @@ class TestM6PluginMCPApp(unittest.TestCase):
             self.assertFalse(bad_exec["ok"])
             self.assertIn("route_unavailable:", bad_exec["error"])
 
-        # 3. app.html carries SEP-1865 size-changed + ResizeObserver + strict route_id matching (no model-name bug)
+        # 3. app.html carries SEP-1865 size-changed + ResizeObserver + v3 topology & channel pills (no model-name bug)
         html = load_app_html()
         self.assertIn("ui/notifications/size-changed", html)
         self.assertIn("ResizeObserver", html)
-        self.assertIn("· via ", html)
+        self.assertIn("ch-pill", html)
+        self.assertIn("parallel-grid", html)
+        self.assertIn("__skip__", html)
+        self.assertIn("去掉该评审", html)
         self.assertNotIn("curEff.model === m.model", html)
         self.assertNotIn("跨家族 ✓", html)
+        self.assertNotIn("¥0", html)
+
+    def test_optional_skip_analyst_c_two_seat_council_and_required_seat_guard(self) -> None:
+        """Skipping analyst_c via __skip__ runs 2-seat A+B -> D; skipping required seats is rejected."""
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work = root / "ws"
+            work.mkdir()
+            db = StateDB(root / "state")
+            cfg_path = root / "config.toml"
+            cfg_path.write_text('version = 1\n\n[routing]\nmode = "auto"\nauto_discover_harnesses = false\n', encoding="utf-8")
+            cfg = load_config(cfg_path)
+
+            r_a = RouteSpec(
+                node="local", harness="mock", account_id="sub_gem", family="gemini",
+                model="gemini-4-carbon", tier=ModelTier.FLAGSHIP,
+                capabilities=("reasoning", "architecture"), cost_mode=CostMode.SUBSCRIPTION_QUOTA,
+            )
+            r_b = RouteSpec(
+                node="local", harness="mock", account_id="sub_oai", family="openai",
+                model="gpt-6.2-astra", tier=ModelTier.FLAGSHIP,
+                capabilities=("reasoning", "architecture"), cost_mode=CostMode.SUBSCRIPTION_QUOTA,
+            )
+            db.upsert_route(r_a)
+            db.upsert_route(r_b)
+
+            invoked_stages: list[str] = []
+
+            def _mock_exec(req: HarnessRequest, _a: object) -> HarnessResponse:
+                invoked_stages.append(req.stage_id)
+                return HarnessResponse(exit_code=0, stdout=f"analysis:{req.stage_id}", stderr="", requested_model=req.route.model)
+
+            engine = WorkflowEngine(cfg, db, adapters={"mock": MockHarnessAdapter(_mock_exec)})
+            srv = HarnessGridMCPServer(cfg, db, config_path=cfg_path, ui_enabled=True)
+            srv.engine = engine
+            srv.control.engine = engine
+
+            plan_sc = srv.handle_message(
+                {
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {
+                        "name": "hgrid_plan",
+                        "arguments": {"goal": "Two-seat council test", "workspace_path": str(work), "playbook": "council_decision"},
+                    },
+                }
+            )["result"]["structuredContent"]
+
+            # 1. Required seats (analyst_a) cannot be skipped
+            bad = srv.handle_message(
+                {
+                    "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                    "params": {
+                        "name": "hgrid_ui_execute_plan",
+                        "arguments": {"plan_id": plan_sc["plan_id"], "pinned_routes": {"analyst_a": "__skip__"}},
+                    },
+                }
+            )["result"]["structuredContent"]
+            self.assertFalse(bad["ok"])
+            self.assertIn("stage_not_skippable:", bad["error"])
+
+            # 2. Skipping analyst_c succeeds and runs only analyst_a, analyst_b, decision
+            ok_exec = srv.handle_message(
+                {
+                    "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                    "params": {
+                        "name": "hgrid_ui_execute_plan",
+                        "arguments": {"plan_id": plan_sc["plan_id"], "pinned_routes": {"analyst_c": "__skip__"}},
+                    },
+                }
+            )["result"]["structuredContent"]
+            task_id = ok_exec["task_id"]
+            for _ in range(40):
+                t = db.get_task(task_id)
+                if t and t["status"] in ("ready_to_apply", "completed", "failed"):
+                    break
+                time.sleep(0.05)
+            t = db.get_task(task_id)
+            self.assertEqual(t["status"], "ready_to_apply")
+            self.assertIn("analyst_a", invoked_stages)
+            self.assertIn("analyst_b", invoked_stages)
+            self.assertIn("decision", invoked_stages)
+            self.assertNotIn("analyst_c", invoked_stages)
 
 
 if __name__ == "__main__":
