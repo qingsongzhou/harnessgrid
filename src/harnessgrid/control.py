@@ -742,3 +742,101 @@ class ControlService:
         if idempotency_key:
             self._idempotency_cache[idempotency_key] = guarded
         return guarded
+
+    def plan_task(
+        self,
+        *,
+        goal: str,
+        workspace_path: str,
+        playbook_id: str = "code_strict",
+        design_context: str | None = None,
+        strategy_override: str | None = None,
+        pinned_routes: Mapping[str, str] | None = None,
+        check_command: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        """Compute upfront collaboration roster & persist a pre-flight plan (0 tokens, 0 workspace mutation)."""
+        from .workflow.playbooks import load_playbook
+
+        self._reload_config_if_present()
+        probed = probe_local_harnesses()
+        synced = sync_discovered_routes(self.config, self.state_db, probe_report=probed)
+        playbook = load_playbook(playbook_id)
+
+        roster = self.engine._build_execution_roster(
+            playbook,
+            pinned_routes=dict(pinned_routes or {}),
+            strategy_override=strategy_override,
+            has_frozen_design=bool(design_context),
+        )
+        available_models = [
+            {
+                "route_id": r.route_id,
+                "model": r.model,
+                "family": r.family,
+                "harness": r.harness,
+                "cost_mode": r.cost_mode.value,
+                "tier": r.tier.value,
+            }
+            for r in synced
+            if r.usable
+        ]
+        # Attach default fallback preview per stage
+        model_ids = [m["model"] for m in available_models]
+        enriched_roster: list[dict[str, Any]] = []
+        for item in roster:
+            copy_item = dict(item)
+            sid = str(item["stage_id"])
+            chain_cfg = (
+                self.config.routing.council_chains.get(sid)
+                or self.config.routing.role_chains.get(str(item.get("role_type", "")))
+                or ()
+            )
+            if chain_cfg:
+                copy_item["fallbacks"] = [m for m in chain_cfg if m != item.get("model")][:3]
+            else:
+                copy_item["fallbacks"] = [m for m in model_ids if m != item.get("model")][:2]
+            enriched_roster.append(copy_item)
+
+        plan_id = f"pln_{uuid.uuid4().hex[:10]}"
+        plans_dir = self.engine.runs_dir / "_plans"
+        plans_dir.mkdir(parents=True, exist_ok=True)
+        plan_record = {
+            "plan_id": plan_id,
+            "goal": goal,
+            "workspace_path": str(Path(workspace_path).resolve()),
+            "playbook_id": playbook_id,
+            "design_context": design_context,
+            "strategy_override": strategy_override,
+            "pinned_routes": dict(pinned_routes or {}),
+            "check_command": list(check_command) if check_command else None,
+            "roster": enriched_roster,
+            "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        }
+        (plans_dir / f"{plan_id}.json").write_text(
+            json.dumps(plan_record, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        return enforce_response_size_guard(
+            {
+                "ok": True,
+                "schema": CONTROL_SCHEMA_VERSION,
+                "view": "plan",
+                "plan_id": plan_id,
+                "playbook_id": playbook_id,
+                "playbook_title": playbook.title,
+                "goal": goal[:300],
+                "workspace_path": plan_record["workspace_path"],
+                "roster": enriched_roster,
+                "available_models": available_models,
+                "config_etag": self.patcher.compute_etag(),
+                "prefer_subscription_over_metered": self.config.routing.prefer_subscription_over_metered,
+                "enforce_cross_family_review": self.config.routing.enforce_cross_family_review,
+            }
+        )
+
+    def load_plan(self, plan_id: str) -> dict[str, Any] | None:
+        p = self.engine.runs_dir / "_plans" / f"{plan_id}.json"
+        if not p.is_file():
+            return None
+        return json.loads(p.read_text(encoding="utf-8"))
+

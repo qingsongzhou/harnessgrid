@@ -43,6 +43,30 @@ TOOLS_MANIFEST: list[dict[str, Any]] = [
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
+        "name": "hgrid_plan",
+        "description": "Preview the default collaboration roster & fallback models before running (renders an interactive Pre-run Plan Card where the user can tweak single-run models or click Run with zero LLM tokens).",
+        "inputSchema": {
+            "type": "object",
+            "required": ["goal", "workspace_path"],
+            "properties": {
+                "goal": {"type": "string"},
+                "workspace_path": {"type": "string"},
+                "playbook": {
+                    "type": "string",
+                    "default": "code_strict",
+                    "enum": ["code_strict", "app_builder", "research_ops", "council_decision"],
+                },
+                "design_context": {"type": "string"},
+                "strategy": {"type": "string"},
+                "pinned_routes": {
+                    "type": "object",
+                    "additionalProperties": {"type": "string"},
+                },
+                "check_command": {"type": "array", "items": {"type": "string"}},
+            },
+        },
+    },
+    {
         "name": "hgrid_run",
         "description": "Run a quota-aware, contract-gated multi-harness workflow (code_strict, app_builder, research_ops, or parallel A/B/C->D council_decision).",
         "inputSchema": {
@@ -188,6 +212,22 @@ UI_TOOLS_MANIFEST: list[dict[str, Any]] = [
         },
         "_meta": APP_ONLY_META,
     },
+    {
+        "name": "hgrid_ui_execute_plan",
+        "description": "App-only zero-token execution of a pre-flight plan_id with optional single-run pinned_routes overrides.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["plan_id"],
+            "properties": {
+                "plan_id": {"type": "string"},
+                "pinned_routes": {"type": "object", "additionalProperties": {"type": "string"}},
+                "save_as_global_default": {"type": "boolean", "default": False},
+                "expected_etag": {"type": "string"},
+                "chains_patch": {"type": "object"},
+            },
+        },
+        "_meta": APP_ONLY_META,
+    },
 ]
 
 RESOURCES_MANIFEST: list[dict[str, Any]] = [
@@ -262,7 +302,7 @@ class HarnessGridMCPServer:
         enriched: list[dict[str, Any]] = []
         for tool in TOOLS_MANIFEST:
             item = dict(tool)
-            if item["name"] in {"hgrid_run", "hgrid_status"}:
+            if item["name"] in {"hgrid_plan", "hgrid_run", "hgrid_status"}:
                 item["_meta"] = INLINE_UI_META
             enriched.append(item)
         enriched.extend(UI_TOOLS_MANIFEST)
@@ -281,6 +321,44 @@ class HarnessGridMCPServer:
                     "playbooks": [p.playbook_id for p in list_playbooks()],
                     "usable_routes": [r.route_id for r in synced if r.usable],
                 }
+            )
+
+        if name == "hgrid_plan":
+            return self.control.plan_task(
+                goal=str(arguments["goal"]),
+                workspace_path=str(arguments["workspace_path"]),
+                playbook_id=str(arguments.get("playbook", "code_strict")),
+                design_context=arguments.get("design_context"),
+                strategy_override=arguments.get("strategy"),
+                pinned_routes=arguments.get("pinned_routes"),
+                check_command=arguments.get("check_command"),
+            )
+
+        if name == "hgrid_ui_execute_plan":
+            plan_id = str(arguments["plan_id"])
+            plan_rec = self.control.load_plan(plan_id)
+            if not plan_rec:
+                return {"ok": False, "error": f"plan_not_found:{plan_id}"}
+            if arguments.get("save_as_global_default") and arguments.get("chains_patch"):
+                self.control.patch_config(
+                    expected_etag=str(arguments.get("expected_etag") or self.control.patcher.compute_etag()),
+                    patch=arguments["chains_patch"],
+                )
+            merged_pins = dict(plan_rec.get("pinned_routes") or {})
+            if isinstance(arguments.get("pinned_routes"), Mapping):
+                merged_pins.update({str(k): str(v) for k, v in arguments["pinned_routes"].items() if v})
+            return self._call_tool(
+                "hgrid_run",
+                {
+                    "goal": plan_rec["goal"],
+                    "workspace_path": plan_rec["workspace_path"],
+                    "playbook": plan_rec["playbook_id"],
+                    "design_context": plan_rec.get("design_context"),
+                    "strategy": plan_rec.get("strategy_override"),
+                    "pinned_routes": merged_pins or None,
+                    "check_command": plan_rec.get("check_command"),
+                    "async_mode": "true",
+                },
             )
 
         if name == "hgrid_run":

@@ -225,6 +225,10 @@
       activeArtifact: "decision",
       artifactCache: {},
       pollTimer: null,
+      planAdjustOpen: false,
+      planActiveSeat: null,
+      planPins: {},
+      planExecuting: false,
     };
 
     let toastTimer = null;
@@ -319,6 +323,95 @@
       } catch (err) {
         showToast("执行异常: " + err.message);
       }
+    }
+
+    function renderPlanCard(d) {
+      const roster = (d.roster || []).filter(r => !r.skipped);
+      const avail = d.available_models || [];
+      const subs = avail.filter(m => m.cost_mode === "subscription_quota");
+      const metered = avail.filter(m => m.cost_mode !== "subscription_quota");
+      const curSeat = (state.planActiveSeat && roster.some(r => r.stage_id === state.planActiveSeat))
+        ? state.planActiveSeat
+        : (roster[0] ? roster[0].stage_id : null);
+      state.planActiveSeat = curSeat;
+
+      const effectiveRoute = (item) => {
+        const pinId = state.planPins[item.stage_id];
+        if (pinId) {
+          const found = avail.find(m => m.route_id === pinId);
+          if (found) return found;
+        }
+        return item;
+      };
+      const modifiedCount = Object.keys(state.planPins).length;
+
+      const curItem = roster.find(r => r.stage_id === curSeat);
+      const curEff = curItem ? effectiveRoute(curItem) : null;
+
+      return `
+        <div class="shell" style="max-width:660px;padding:8px;">
+          <div class="card">
+            <div class="pad">
+              <div class="hdr">
+                <div style="display:flex;align-items:center;gap:8px;font-weight:600;">
+                  <span class="dot dot-green"></span>
+                  <span>发车前排班确认 · ${esc(d.playbook_id)}</span>
+                  ${modifiedCount ? `<span style="font-size:11px;font-weight:500;color:var(--text-secondary);background:var(--bg-subtle);padding:1px 7px;border-radius:999px;">已微调 ${modifiedCount} 席（仅本次）</span>` : ""}
+                </div>
+                <span style="font-size:12px;color:var(--text-secondary);">${d.prefer_subscription_over_metered ? "订阅优先" : "自由排序"} · 跨家族 ✓</span>
+              </div>
+
+              <div class="roster-2x2" style="margin-bottom:6px;">
+                ${roster.map(item => {
+                  const eff = effectiveRoute(item);
+                  const fbs = item.fallbacks || [];
+                  const fbHint = fbs.length ? `(替补: ${fbs[0]}${fbs.length > 1 ? ` 等${fbs.length}个` : ""})` : "";
+                  return `
+                    <div class="roster-cell" title="完整替补: ${esc(fbs.join(' → '))}">
+                      <span style="font-size:11px;font-weight:600;color:var(--text-muted);">${esc(item.stage_id)}</span>
+                      <span style="font-weight:500;">${esc(eff.model)}</span>
+                      <span style="font-size:11px;color:var(--text-muted);">${esc(fbHint)}</span>
+                    </div>`;
+                }).join("")}
+              </div>
+            </div>
+
+            ${state.planAdjustOpen && curItem ? `
+              <div class="drawer">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+                  <div class="seg">
+                    ${roster.map(r => `<button class="${curSeat === r.stage_id ? "active" : ""}" onclick="window._planSeat('${esc(r.stage_id)}')">${esc(r.stage_id)}</button>`).join("")}
+                  </div>
+                  <span style="font-size:11.5px;color:var(--text-muted);">仅对本次任务生效，不改全局默认</span>
+                </div>
+                <div style="display:flex;align-items:center;gap:10px;margin-bottom:8px;">
+                  <span style="width:56px;font-size:12px;color:var(--text-secondary);">主模型</span>
+                  <select class="clean" style="flex:1;" onchange="window._planSetRoute('${esc(curSeat)}', this.value)">
+                    <optgroup label="包月订阅优先（¥0）">
+                      ${subs.map(m => `<option value="${esc(m.route_id)}" ${(curEff && (curEff.route_id === m.route_id || curEff.model === m.model)) ? "selected" : ""}>● ${esc(m.model)} (${esc(m.family)} · ${esc(m.harness)})</option>`).join("")}
+                    </optgroup>
+                    ${metered.length ? `
+                      <optgroup label="按量 API（$ 计费）">
+                        ${metered.map(m => `<option value="${esc(m.route_id)}" ${(curEff && (curEff.route_id === m.route_id || curEff.model === m.model)) ? "selected" : ""}>● ${esc(m.model)} (${esc(m.family)} · $按量)</option>`).join("")}
+                      </optgroup>` : ""}
+                  </select>
+                </div>
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-top:8px;">
+                  <button class="btn-tertiary" onclick="window._planReset()">恢复默认排班</button>
+                  <button class="btn-secondary" onclick="window._planToggleAdjust()">收起 ▴</button>
+                </div>
+              </div>` : ""}
+
+            <div class="ftr">
+              <button class="btn-primary" ${state.planExecuting ? "disabled" : ""} onclick="window._planExecute('${esc(d.plan_id)}')">
+                ${state.planExecuting ? "正在启动…" : "▶ 立即执行"}
+              </button>
+              <button class="btn-secondary" onclick="window._planToggleAdjust()">
+                ${state.planAdjustOpen ? "收起调整 ▴" : "调整本次模型 ▾"}
+              </button>
+            </div>
+          </div>
+        </div>`;
     }
 
     function renderInlineCard(d) {
@@ -599,10 +692,42 @@
     function render() {
       const root = document.getElementById("root");
       if (!state.data) return;
-      if (state.view === "monitor") root.innerHTML = renderMonitor(state.data);
+      if (state.view === "plan") root.innerHTML = renderPlanCard(state.data);
+      else if (state.view === "monitor") root.innerHTML = renderMonitor(state.data);
       else if (state.view === "run" || state.view === "decision") root.innerHTML = renderInlineCard(state.data);
       else root.innerHTML = renderConsole(state.data);
     }
+
+    window._planToggleAdjust = () => { state.planAdjustOpen = !state.planAdjustOpen; render(); };
+    window._planSeat = (sid) => { state.planActiveSeat = sid; render(); };
+    window._planSetRoute = (sid, routeId) => { state.planPins[sid] = routeId; render(); };
+    window._planReset = () => { state.planPins = {}; render(); showToast("已恢复默认排班"); };
+    window._planExecute = async (planId) => {
+      state.planExecuting = true;
+      render();
+      try {
+        const res = await bridge.callTool("hgrid_ui_execute_plan", {
+          plan_id: planId,
+          pinned_routes: state.planPins,
+        });
+        state.planExecuting = false;
+        if (res && res.task_id) {
+          state.data = Object.assign({}, res, { roster: (state.data && state.data.roster) || [] });
+          state.view = "run";
+          state.planAdjustOpen = false;
+          render();
+          startPolling(res.task_id, 0);
+          showToast("已启动任务 " + res.task_id + "（后台脱离子进程运行中）");
+        } else {
+          showToast("启动失败: " + ((res && res.error) || "unknown"));
+          render();
+        }
+      } catch (err) {
+        state.planExecuting = false;
+        showToast("启动异常: " + err.message);
+        render();
+      }
+    };
 
     window._setTab = (t) => { state.consoleTab = t; render(); };
     window._toggleExpert = () => { state.expertOpen = !state.expertOpen; render(); };

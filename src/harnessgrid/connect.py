@@ -34,6 +34,7 @@ def mcp_config_snippet(*, ui_always: bool = False) -> dict[str, Any]:
         server_cfg["env"] = {"HGRID_MCP_UI": "always"}
         server_cfg["tools"] = {
             "hgrid_capabilities": {"eager": True},
+            "hgrid_plan": {"eager": True},
             "hgrid_run": {"eager": True},
             "hgrid_status": {"eager": True},
             "hgrid_apply": {"eager": True},

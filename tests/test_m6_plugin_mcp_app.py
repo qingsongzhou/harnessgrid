@@ -98,16 +98,16 @@ class TestM6PluginMCPApp(unittest.TestCase):
             cfg_path.write_text("version = 1\n\n[routing]\nmode = \"auto\"\n", encoding="utf-8")
             cfg = load_config(cfg_path)
 
-            # 1. Pure-text host (no UI capability): sees ONLY 5 classic tools
+            # 1. Pure-text host (no UI capability): sees ONLY 6 classic tools (incl. hgrid_plan)
             plain_mcp = HarnessGridMCPServer(cfg, db, config_path=cfg_path, ui_enabled=False)
             plain_mcp.handle_message(
                 {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"clientInfo": {"name": "codex-cli"}}}
             )
             plain_tools = plain_mcp.handle_message({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})["result"]["tools"]
-            self.assertEqual(len(plain_tools), 5)
+            self.assertEqual(len(plain_tools), 6)
             self.assertTrue(all(not t["name"].startswith("hgrid_ui_") for t in plain_tools))
 
-            # 2. UI-capable host (Antigravity): sees 12 tools + UI metadata + resources/read app.html
+            # 2. UI-capable host (Antigravity): sees 14 tools + UI metadata + resources/read app.html
             ui_mcp = HarnessGridMCPServer(cfg, db, config_path=cfg_path)
             init_resp = ui_mcp.handle_message(
                 {
@@ -122,9 +122,11 @@ class TestM6PluginMCPApp(unittest.TestCase):
             )
             self.assertIn("resources", init_resp["result"]["capabilities"])
             ui_tools = ui_mcp.handle_message({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})["result"]["tools"]
-            self.assertEqual(len(ui_tools), 12)
+            self.assertEqual(len(ui_tools), 14)
             by_name = {t["name"]: t for t in ui_tools}
+            self.assertEqual(by_name["hgrid_plan"]["_meta"]["ui"]["resourceUri"], APP_HTML_URI)
             self.assertEqual(by_name["hgrid_run"]["_meta"]["ui"]["resourceUri"], APP_HTML_URI)
+            self.assertEqual(by_name["hgrid_ui_execute_plan"]["_meta"]["ui"]["visibility"], ["app"])
             self.assertEqual(by_name["hgrid_ui_patch_config"]["_meta"]["ui"]["visibility"], ["app"])
             self.assertEqual(
                 by_name["hgrid_ui_open_console"]["_meta"]["com.google.antigravity/ui"]["entrypoints"][0]["type"],
@@ -256,6 +258,111 @@ class TestM6PluginMCPApp(unittest.TestCase):
             err_resp = srv.handle_message({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "hgrid_status", "arguments": {}}})
             err_text = err_resp["result"]["content"][0]["text"]
             self.assertNotIn("sk-secret1234567890abcdef123456", err_text)
+
+    def test_plan_card_and_zero_token_execute_plan_with_single_run_override(self) -> None:
+        """hgrid_plan -> hgrid_ui_execute_plan applies single-run pinned_routes without mutating config.toml."""
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work = root / "ws"
+            work.mkdir()
+            db = StateDB(root / "state")
+            cfg_path = root / "config.toml"
+            original_toml = 'version = 1\n\n[routing]\nmode = "auto"\n'
+            cfg_path.write_text(original_toml, encoding="utf-8")
+            cfg = load_config(cfg_path)
+
+            r_gem = RouteSpec(
+                node="local",
+                harness="mock",
+                account_id="sub_gem",
+                family="gemini",
+                model="gemini-4-carbon",
+                tier=ModelTier.FLAGSHIP,
+                capabilities=("reasoning", "architecture"),
+                cost_mode=CostMode.SUBSCRIPTION_QUOTA,
+            )
+            r_oai = RouteSpec(
+                node="local",
+                harness="mock",
+                account_id="sub_oai",
+                family="openai",
+                model="gpt-6.2-sol",
+                tier=ModelTier.FLAGSHIP,
+                capabilities=("reasoning", "architecture"),
+                cost_mode=CostMode.SUBSCRIPTION_QUOTA,
+            )
+            db.upsert_route(r_gem)
+            db.upsert_route(r_oai)
+
+            seen_models: dict[str, str] = {}
+
+            def _mock_exec(req: HarnessRequest, _a: object) -> HarnessResponse:
+                seen_models[req.stage_id] = req.route.model
+                return HarnessResponse(exit_code=0, stdout=f"ok:{req.route.model}", stderr="", requested_model=req.route.model)
+
+            engine = WorkflowEngine(cfg, db, adapters={"mock": MockHarnessAdapter(_mock_exec)})
+            srv = HarnessGridMCPServer(cfg, db, config_path=cfg_path, ui_enabled=True)
+            srv.engine = engine
+            srv.control.engine = engine
+
+            # 1. hgrid_plan returns view="plan" with plan_id & proposed roster
+            plan_resp = srv.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "hgrid_plan",
+                        "arguments": {
+                            "goal": "Compare SQLite vs DuckDB",
+                            "workspace_path": str(work),
+                            "playbook": "council_decision",
+                        },
+                    },
+                }
+            )["result"]
+            self.assertFalse(plan_resp["isError"])
+            sc = plan_resp["structuredContent"]
+            self.assertEqual(sc["view"], "plan")
+            self.assertTrue(sc["plan_id"].startswith("pln_"))
+            self.assertEqual(len(sc["roster"]), 4)
+
+            # 2. hgrid_ui_execute_plan overrides decision route for THIS run only
+            exec_resp = srv.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "hgrid_ui_execute_plan",
+                        "arguments": {
+                            "plan_id": sc["plan_id"],
+                            "pinned_routes": {"decision": r_oai.route_id},
+                            "save_as_global_default": False,
+                        },
+                    },
+                }
+            )["result"]
+            self.assertFalse(exec_resp["isError"])
+            run_sc = exec_resp["structuredContent"]
+            self.assertEqual(run_sc["view"], "run")
+            task_id = run_sc["task_id"]
+
+            # Wait briefly for mock thread to complete
+            for _ in range(40):
+                t = db.get_task(task_id)
+                if t and t["status"] in ("ready_to_apply", "completed", "failed"):
+                    break
+                time.sleep(0.05)
+            t = db.get_task(task_id)
+            self.assertIsNotNone(t)
+            self.assertEqual(t["status"], "ready_to_apply")
+            self.assertEqual(seen_models.get("decision"), "gpt-6.2-sol")
+
+            # Global config.toml must remain completely untouched
+            self.assertEqual(cfg_path.read_text(encoding="utf-8"), original_toml)
 
 
 if __name__ == "__main__":
