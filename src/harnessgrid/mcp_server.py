@@ -369,21 +369,29 @@ class HarnessGridMCPServer:
                 decision_file = deliv_path.parent / "council" / "decision.md"
                 if decision_file.is_file():
                     council_decision_md = decision_file.read_text(encoding="utf-8")[:65536]
-            events = self.state_db.list_events(task_id)[-100:]
-            return enforce_response_size_guard(
-                {
-                    "view": "decision" if council_decision_md else "run",
-                    "task_id": task_id,
-                    "status": task["status"],
+            events = self.state_db.list_events(task_id)[-20:] if self.ui_enabled else self.state_db.list_events(task_id)[-100:]
+            payload: dict[str, Any] = {
+                "view": "decision" if council_decision_md else "run",
+                "task_id": task_id,
+                "status": task["status"],
+                "playbook_id": task["playbook_id"],
+                "task": {
+                    "task_id": task["task_id"],
                     "playbook_id": task["playbook_id"],
-                    "task": task,
-                    "deliverables": deliverables,
-                    "council_decision_markdown": council_decision_md,
-                    "council_decision_summary": (council_decision_md[:1200] if council_decision_md else None),
-                    "events": events,
-                    "last_seq": events[-1]["seq"] if events else 0,
-                }
-            )
+                    "status": task["status"],
+                    "title": task["title"],
+                    "created_at": task["created_at"],
+                    "updated_at": task["updated_at"],
+                } if self.ui_enabled else task,
+                "deliverables": deliverables,
+                "council_decision_summary": (council_decision_md[:1200] if council_decision_md else None),
+                "events": events,
+                "last_seq": events[-1]["seq"] if events else 0,
+            }
+            # Pure-text hosts receive full markdown; UI hosts lazy-load full docs via hgrid_ui_read_artifact
+            if not self.ui_enabled:
+                payload["council_decision_markdown"] = council_decision_md
+            return enforce_response_size_guard(payload)
 
         if name == "hgrid_apply":
             return enforce_response_size_guard(self.engine.apply_task(str(arguments["task_id"])))
