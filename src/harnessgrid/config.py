@@ -59,6 +59,7 @@ class AccountConfig:
     kind: str
     family: str
     harness: str
+    display_name: str | None = None
     enabled: bool = True
     secret_uri: str | None = None
     currency: str = "USD"
@@ -195,11 +196,15 @@ def parse_config_mapping(raw: Mapping[str, Any]) -> GridConfig:
         if not isinstance(extra_env_raw, Mapping):
             raise ConfigError(f"Account {acc_id!r} extra_env must be a string mapping")
 
+        display_name_raw = item.get("display_name")
+        display_name = str(display_name_raw).strip() if display_name_raw is not None and str(display_name_raw).strip() else None
+
         accounts[str(acc_id)] = AccountConfig(
             account_id=str(acc_id),
             kind=kind,
             family=family,
             harness=harness,
+            display_name=display_name,
             enabled=bool(item.get("enabled", True)),
             secret_uri=secret_uri,
             currency=str(item.get("currency", "USD")),

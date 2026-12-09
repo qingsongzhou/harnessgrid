@@ -97,14 +97,15 @@ def profile_model(
     """Map any model name (including unseen future models) to (family, tier, capabilities)."""
     active_rules = rules if rules is not None else load_capability_rules()
     lower = model_name.lower()
-    inferred_fam = infer_family(model_name, fallback_family=account_family or "generic")
+    inferred_fam = infer_family(model_name, fallback_family="generic")
+    recognized_fam = "" if inferred_fam == "generic" else inferred_fam
 
     for rule in active_rules:
         if fnmatch.fnmatch(lower, rule.pattern):
-            fam = account_family or rule.family or inferred_fam
+            fam = rule.family or recognized_fam or account_family or "generic"
             return fam, rule.tier, rule.capabilities
 
-    return account_family or inferred_fam, ModelTier.BALANCED, DEFAULT_FALLBACK_CAPABILITIES
+    return recognized_fam or account_family or "generic", ModelTier.BALANCED, DEFAULT_FALLBACK_CAPABILITIES
 
 
 def _probe_binary(names: Sequence[str]) -> dict[str, Any]:

@@ -364,6 +364,105 @@ class TestM6PluginMCPApp(unittest.TestCase):
             # Global config.toml must remain completely untouched
             self.assertEqual(cfg_path.read_text(encoding="utf-8"), original_toml)
 
+    def test_p0_channel_labels_mixed_family_pin_validation_and_size_reporting(self) -> None:
+        """P0 regressions: display_name, mixed-family discovery, strict pin validation, and SEP-1865 size-changed."""
+        from harnessgrid.router.discovery import profile_model
+        from harnessgrid.ui_assets import load_app_html
+
+        # 1. Mixed-family account (e.g. grok_build with account_family='xai' serving Claude & GPT)
+        fam_claude, _, _ = profile_model("claude-opus-5-5", account_family="xai")
+        fam_gpt, _, _ = profile_model("gpt-6.2-sol", account_family="xai")
+        fam_grok, _, _ = profile_model("grok-4.7", account_family="xai")
+        fam_custom, _, _ = profile_model("acme-internal-v1", account_family="acme")
+        self.assertEqual(fam_claude, "anthropic")
+        self.assertEqual(fam_gpt, "openai")
+        self.assertEqual(fam_grok, "xai")
+        self.assertEqual(fam_custom, "acme")
+
+        # 2. Account display_name flows into plan_task available_models & roster; invalid pin rejected fail-closed
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work = root / "ws"
+            work.mkdir()
+            db = StateDB(root / "state")
+            cfg_path = root / "config.toml"
+            cfg_path.write_text(
+                'version = 1\n\n'
+                '[routing]\nmode = "auto"\nauto_discover_harnesses = false\n\n'
+                '[accounts.grok_build]\n'
+                'kind = "subscription_plan"\n'
+                'family = "xai"\n'
+                'harness = "mock"\n'
+                'display_name = "Grok Build 套餐"\n'
+                'models = ["grok-4.7", "gpt-6.2-sol"]\n',
+                encoding="utf-8",
+            )
+            cfg = load_config(cfg_path)
+            self.assertEqual(cfg.accounts["grok_build"].display_name, "Grok Build 套餐")
+
+            r_gpt = RouteSpec(
+                node="local",
+                harness="mock",
+                account_id="grok_build",
+                family="openai",
+                model="gpt-6.2-sol",
+                tier=ModelTier.BALANCED,
+                capabilities=("reasoning", "architecture"),
+                cost_mode=CostMode.SUBSCRIPTION_QUOTA,
+            )
+            db.upsert_route(r_gpt)
+            engine = WorkflowEngine(
+                cfg,
+                db,
+                adapters={"mock": MockHarnessAdapter(lambda req, _a: HarnessResponse(exit_code=0, stdout="ok", stderr=""))},
+            )
+            srv = HarnessGridMCPServer(cfg, db, config_path=cfg_path, ui_enabled=True)
+            srv.engine = engine
+            srv.control.engine = engine
+
+            plan_sc = srv.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "hgrid_plan",
+                        "arguments": {"goal": "Test channel labels", "workspace_path": str(work), "playbook": "council_decision"},
+                    },
+                }
+            )["result"]["structuredContent"]
+            self.assertTrue(plan_sc["ok"])
+            self.assertEqual(plan_sc["available_models"][0]["account_id"], "grok_build")
+            self.assertEqual(plan_sc["available_models"][0]["channel_label"], "Grok Build 套餐")
+            self.assertEqual(plan_sc["roster"][0]["channel_label"], "Grok Build 套餐")
+            self.assertEqual(plan_sc["roster"][0]["selection_mode"], "auto")
+
+            # Reject unavailable pinned route instead of silent fallback
+            bad_exec = srv.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "hgrid_ui_execute_plan",
+                        "arguments": {
+                            "plan_id": plan_sc["plan_id"],
+                            "pinned_routes": {"decision": "local:codex:codex_plus:nonexistent-model"},
+                        },
+                    },
+                }
+            )["result"]["structuredContent"]
+            self.assertFalse(bad_exec["ok"])
+            self.assertIn("route_unavailable:", bad_exec["error"])
+
+        # 3. app.html carries SEP-1865 size-changed + ResizeObserver + strict route_id matching (no model-name bug)
+        html = load_app_html()
+        self.assertIn("ui/notifications/size-changed", html)
+        self.assertIn("ResizeObserver", html)
+        self.assertIn("· via ", html)
+        self.assertNotIn("curEff.model === m.model", html)
+        self.assertNotIn("跨家族 ✓", html)
+
 
 if __name__ == "__main__":
     unittest.main()

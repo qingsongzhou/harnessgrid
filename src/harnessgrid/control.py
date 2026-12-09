@@ -743,6 +743,32 @@ class ControlService:
             self._idempotency_cache[idempotency_key] = guarded
         return guarded
 
+    def _channel_label(self, harness: str, account_id: str) -> str:
+        acc = self.config.accounts.get(account_id)
+        if acc and acc.display_name:
+            return acc.display_name
+        return f"{harness} / {account_id}"
+
+    def validate_plan_pins(
+        self,
+        plan_record: Mapping[str, Any],
+        pinned_routes: Mapping[str, str] | None,
+    ) -> tuple[bool, str | None]:
+        if not pinned_routes:
+            return True, None
+        valid_stages = {
+            str(r.get("stage_id"))
+            for r in (plan_record.get("roster") or [])
+            if not r.get("skipped")
+        }
+        usable_ids = {r.route_id for r in self.state_db.list_routes() if r.usable}
+        for stage_id, route_id in pinned_routes.items():
+            if valid_stages and stage_id not in valid_stages:
+                return False, f"invalid_plan_stage:{stage_id}"
+            if route_id not in usable_ids:
+                return False, f"route_unavailable:{route_id}"
+        return True, None
+
     def plan_task(
         self,
         *,
@@ -768,9 +794,13 @@ class ControlService:
             strategy_override=strategy_override,
             has_frozen_design=bool(design_context),
         )
+        route_by_id = {r.route_id: r for r in synced}
         available_models = [
             {
                 "route_id": r.route_id,
+                "node": r.node,
+                "account_id": r.account_id,
+                "channel_label": self._channel_label(r.harness, r.account_id),
                 "model": r.model,
                 "family": r.family,
                 "harness": r.harness,
@@ -780,21 +810,18 @@ class ControlService:
             for r in synced
             if r.usable
         ]
-        # Attach default fallback preview per stage
-        model_ids = [m["model"] for m in available_models]
+        explicit_pins = dict(pinned_routes or {})
         enriched_roster: list[dict[str, Any]] = []
         for item in roster:
             copy_item = dict(item)
             sid = str(item["stage_id"])
-            chain_cfg = (
-                self.config.routing.council_chains.get(sid)
-                or self.config.routing.role_chains.get(str(item.get("role_type", "")))
-                or ()
-            )
-            if chain_cfg:
-                copy_item["fallbacks"] = [m for m in chain_cfg if m != item.get("model")][:3]
-            else:
-                copy_item["fallbacks"] = [m for m in model_ids if m != item.get("model")][:2]
+            rid = str(item.get("route_id") or "")
+            spec = route_by_id.get(rid)
+            acc_id = spec.account_id if spec else (rid.split(":")[2] if rid.count(":") >= 3 else "")
+            harness_name = str(item.get("harness") or (spec.harness if spec else ""))
+            copy_item["account_id"] = acc_id
+            copy_item["channel_label"] = self._channel_label(harness_name, acc_id) if acc_id else harness_name
+            copy_item["selection_mode"] = "pinned" if sid in explicit_pins else "auto"
             enriched_roster.append(copy_item)
 
         plan_id = f"pln_{uuid.uuid4().hex[:10]}"

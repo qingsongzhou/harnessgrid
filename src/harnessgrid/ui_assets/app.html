@@ -43,7 +43,20 @@
     body {
       margin: 0; font-family: var(--sans); background: var(--bg-canvas); color: var(--text-primary);
       font-size: 13px; line-height: 1.5; font-variant-numeric: tabular-nums;
+      overflow-x: hidden; overflow-y: auto;
     }
+    .plan-list { display: flex; flex-direction: column; gap: 6px; margin-bottom: 6px; }
+    .plan-seat-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+      padding: 6px 10px; border-radius: 7px; background: var(--bg-subtle); font-size: 12.5px;
+    }
+    .plan-seat-main { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
+    .via-tag { font-size: 11.5px; color: var(--text-secondary); }
+    .mode-pill {
+      font-size: 11px; color: var(--text-muted); padding: 1px 6px; border-radius: 999px;
+      border: 1px solid var(--border-hairline); white-space: nowrap;
+    }
+    .mode-pill.pinned { color: var(--accent); border-color: var(--accent); }
     .mono { font-family: var(--mono); }
     .dot { width: 6px; height: 6px; border-radius: 50%; display: inline-block; flex-shrink: 0; }
     .dot-green { background: var(--dot-green); }
@@ -137,6 +150,9 @@
         this._pending = new Map();
         this.hostCapabilities = {};
         this.hostContext = {};
+        this.initialized = false;
+        this._lastSize = { width: 0, height: 0 };
+        this._sizeRaf = null;
         this.onToolResult = null;
         window.addEventListener("message", (ev) => this._handleMessage(ev.data));
       }
@@ -192,9 +208,27 @@
           this.hostCapabilities = (res && res.hostCapabilities) || {};
           if (res && res.hostContext) this.applyHostContext(res.hostContext);
           this.notify("ui/notifications/initialized", {});
+          this.initialized = true;
+          this.scheduleSizeReport();
         } catch (_) {
           // Standalone fallback when opened outside MCP host
         }
+      }
+      scheduleSizeReport() {
+        if (!this.initialized) return;
+        if (this._sizeRaf !== null) return;
+        this._sizeRaf = requestAnimationFrame(() => {
+          this._sizeRaf = null;
+          const root = document.getElementById("root");
+          if (!root) return;
+          const rect = root.getBoundingClientRect();
+          const width = Math.ceil(Math.max(rect.width, root.scrollWidth || 0));
+          const height = Math.ceil(Math.max(rect.height, root.scrollHeight || 0));
+          if (width <= 0 || height <= 0) return;
+          if (width === this._lastSize.width && height === this._lastSize.height) return;
+          this._lastSize = { width, height };
+          this.notify("ui/notifications/size-changed", { width, height });
+        });
       }
       async callTool(name, args = {}) {
         const res = await this.request("tools/call", { name, arguments: args });
@@ -228,6 +262,8 @@
       planAdjustOpen: false,
       planActiveSeat: null,
       planPins: {},
+      planChannelOverride: {},
+      lastPlanId: null,
       planExecuting: false,
     };
 
@@ -325,11 +361,45 @@
       }
     }
 
+    function _channelKey(m) {
+      return `${m.harness || ""}::${m.account_id || ""}`;
+    }
+
+    function _channelLabel(m) {
+      if (m && m.channel_label) return m.channel_label;
+      if (m && m.account_id) return `${m.harness || ""} / ${m.account_id}`;
+      return (m && m.harness) || "unknown";
+    }
+
+    function _groupChannels(avail) {
+      const map = new Map();
+      for (const m of avail) {
+        const key = _channelKey(m);
+        if (!map.has(key)) {
+          map.set(key, {
+            key,
+            harness: m.harness || "",
+            account_id: m.account_id || "",
+            channel_label: _channelLabel(m),
+            cost_mode: m.cost_mode || "subscription_quota",
+            routes: [],
+          });
+        }
+        map.get(key).routes.push(m);
+      }
+      return Array.from(map.values()).sort((a, b) => {
+        const aSub = a.cost_mode === "subscription_quota" ? 0 : 1;
+        const bSub = b.cost_mode === "subscription_quota" ? 0 : 1;
+        if (aSub !== bSub) return aSub - bSub;
+        return a.channel_label.localeCompare(b.channel_label);
+      });
+    }
+
     function renderPlanCard(d) {
       const roster = (d.roster || []).filter(r => !r.skipped);
       const avail = d.available_models || [];
-      const subs = avail.filter(m => m.cost_mode === "subscription_quota");
-      const metered = avail.filter(m => m.cost_mode !== "subscription_quota");
+      const channels = _groupChannels(avail);
+      const byRouteId = new Map(avail.map(m => [m.route_id, m]));
       const curSeat = (state.planActiveSeat && roster.some(r => r.stage_id === state.planActiveSeat))
         ? state.planActiveSeat
         : (roster[0] ? roster[0].stage_id : null);
@@ -337,40 +407,55 @@
 
       const effectiveRoute = (item) => {
         const pinId = state.planPins[item.stage_id];
-        if (pinId) {
-          const found = avail.find(m => m.route_id === pinId);
-          if (found) return found;
+        if (pinId && byRouteId.has(pinId)) {
+          return Object.assign({}, byRouteId.get(pinId), { _pinned: true });
         }
-        return item;
+        const byDefault = item.route_id ? byRouteId.get(item.route_id) : null;
+        return Object.assign({}, byDefault || item, { _pinned: item.selection_mode === "pinned" });
       };
       const modifiedCount = Object.keys(state.planPins).length;
 
       const curItem = roster.find(r => r.stage_id === curSeat);
       const curEff = curItem ? effectiveRoute(curItem) : null;
+      const selectedChannelKey = (curSeat && state.planChannelOverride[curSeat])
+        || (curEff ? _channelKey(curEff) : (channels[0] ? channels[0].key : ""));
+      const activeChannel = channels.find(c => c.key === selectedChannelKey) || channels[0] || null;
+      const channelRoutes = activeChannel ? activeChannel.routes : [];
+      const dupModels = new Set();
+      const seenModels = new Set();
+      for (const r of channelRoutes) {
+        if (seenModels.has(r.model)) dupModels.add(r.model);
+        seenModels.add(r.model);
+      }
 
       return `
-        <div class="shell" style="max-width:660px;padding:8px;">
+        <div class="shell" style="max-width:680px;padding:8px;">
           <div class="card">
             <div class="pad">
-              <div class="hdr">
-                <div style="display:flex;align-items:center;gap:8px;font-weight:600;">
+              <div class="hdr" style="flex-wrap:wrap;gap:8px;">
+                <div style="display:flex;align-items:center;gap:8px;font-weight:600;flex-wrap:wrap;">
                   <span class="dot dot-green"></span>
                   <span>发车前排班确认 · ${esc(d.playbook_id)}</span>
                   ${modifiedCount ? `<span style="font-size:11px;font-weight:500;color:var(--text-secondary);background:var(--bg-subtle);padding:1px 7px;border-radius:999px;">已微调 ${modifiedCount} 席（仅本次）</span>` : ""}
                 </div>
-                <span style="font-size:12px;color:var(--text-secondary);">${d.prefer_subscription_over_metered ? "订阅优先" : "自由排序"} · 跨家族 ✓</span>
+                <button class="btn-primary" ${state.planExecuting ? "disabled" : ""} onclick="window._planExecute('${esc(d.plan_id)}')">
+                  ${state.planExecuting ? "正在启动…" : "▶ 立即执行"}
+                </button>
               </div>
 
-              <div class="roster-2x2" style="margin-bottom:6px;">
+              <div class="plan-list">
                 ${roster.map(item => {
                   const eff = effectiveRoute(item);
-                  const fbs = item.fallbacks || [];
-                  const fbHint = fbs.length ? `(替补: ${fbs[0]}${fbs.length > 1 ? ` 等${fbs.length}个` : ""})` : "";
+                  const chLabel = _channelLabel(eff);
+                  const isPinned = !!eff._pinned;
                   return `
-                    <div class="roster-cell" title="完整替补: ${esc(fbs.join(' → '))}">
-                      <span style="font-size:11px;font-weight:600;color:var(--text-muted);">${esc(item.stage_id)}</span>
-                      <span style="font-weight:500;">${esc(eff.model)}</span>
-                      <span style="font-size:11px;color:var(--text-muted);">${esc(fbHint)}</span>
+                    <div class="plan-seat-row" title="${esc(eff.route_id || '')}">
+                      <div class="plan-seat-main">
+                        <span style="font-size:11.5px;font-weight:600;color:var(--text-muted);min-width:70px;">${esc(item.stage_id)}</span>
+                        <span style="font-weight:600;">${esc(eff.model)}</span>
+                        <span class="via-tag">· via ${esc(chLabel)}</span>
+                      </div>
+                      <span class="mode-pill ${isPinned ? "pinned" : ""}">${isPinned ? "已锁定此路线" : "运行时自动选路"}</span>
                     </div>`;
                 }).join("")}
               </div>
@@ -385,30 +470,38 @@
                   <span style="font-size:11.5px;color:var(--text-muted);">仅对本次任务生效，不改全局默认</span>
                 </div>
                 <div style="display:flex;align-items:center;gap:10px;margin-bottom:8px;">
-                  <span style="width:56px;font-size:12px;color:var(--text-secondary);">主模型</span>
-                  <select class="clean" style="flex:1;" onchange="window._planSetRoute('${esc(curSeat)}', this.value)">
-                    <optgroup label="包月订阅优先（¥0）">
-                      ${subs.map(m => `<option value="${esc(m.route_id)}" ${(curEff && (curEff.route_id === m.route_id || curEff.model === m.model)) ? "selected" : ""}>● ${esc(m.model)} (${esc(m.family)} · ${esc(m.harness)})</option>`).join("")}
-                    </optgroup>
-                    ${metered.length ? `
-                      <optgroup label="按量 API（$ 计费）">
-                        ${metered.map(m => `<option value="${esc(m.route_id)}" ${(curEff && (curEff.route_id === m.route_id || curEff.model === m.model)) ? "selected" : ""}>● ${esc(m.model)} (${esc(m.family)} · $按量)</option>`).join("")}
-                      </optgroup>` : ""}
+                  <span style="width:52px;font-size:12px;color:var(--text-secondary);">渠道</span>
+                  <select class="clean" style="flex:1;" onchange="window._planSetChannel('${esc(curSeat)}', this.value)">
+                    ${channels.map(ch => {
+                      const billing = ch.cost_mode === "subscription_quota" ? "订阅" : "按量";
+                      return `<option value="${esc(ch.key)}" ${activeChannel && activeChannel.key === ch.key ? "selected" : ""}>${esc(ch.channel_label)} · ${billing} (${ch.routes.length} 模型)</option>`;
+                    }).join("")}
                   </select>
                 </div>
-                <div style="display:flex;justify-content:space-between;align-items:center;margin-top:8px;">
+                <div style="display:flex;align-items:center;gap:10px;margin-bottom:8px;">
+                  <span style="width:52px;font-size:12px;color:var(--text-secondary);">模型</span>
+                  <select class="clean" style="flex:1;" onchange="window._planSetRoute('${esc(curSeat)}', this.value)">
+                    ${channelRoutes.map(m => {
+                      const extra = dupModels.has(m.model) ? ` · ${m.node}` : "";
+                      const isSel = !!(curEff && curEff.route_id === m.route_id);
+                      return `<option value="${esc(m.route_id)}" ${isSel ? "selected" : ""}>${esc(m.model)} (${esc(m.family)}${esc(extra)})</option>`;
+                    }).join("")}
+                  </select>
+                </div>
+                <div style="font-size:11.5px;color:var(--text-muted);margin-bottom:8px;">
+                  手动选定后将锁定该路线（遇 429 不自动切渠道）；恢复默认后由运行时自动选路。
+                </div>
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-top:6px;">
                   <button class="btn-tertiary" onclick="window._planReset()">恢复默认排班</button>
                   <button class="btn-secondary" onclick="window._planToggleAdjust()">收起 ▴</button>
                 </div>
               </div>` : ""}
 
-            <div class="ftr">
-              <button class="btn-primary" ${state.planExecuting ? "disabled" : ""} onclick="window._planExecute('${esc(d.plan_id)}')">
-                ${state.planExecuting ? "正在启动…" : "▶ 立即执行"}
-              </button>
+            <div class="ftr" style="justify-content:space-between;">
               <button class="btn-secondary" onclick="window._planToggleAdjust()">
-                ${state.planAdjustOpen ? "收起调整 ▴" : "调整本次模型 ▾"}
+                ${state.planAdjustOpen ? "收起调整 ▴" : "调整本次排班 ▾"}
               </button>
+              <span style="font-size:11.5px;color:var(--text-muted);">${d.prefer_subscription_over_metered ? "订阅优先策略" : "自由排序策略"}</span>
             </div>
           </div>
         </div>`;
@@ -696,12 +789,31 @@
       else if (state.view === "monitor") root.innerHTML = renderMonitor(state.data);
       else if (state.view === "run" || state.view === "decision") root.innerHTML = renderInlineCard(state.data);
       else root.innerHTML = renderConsole(state.data);
+      bridge.scheduleSizeReport();
     }
 
     window._planToggleAdjust = () => { state.planAdjustOpen = !state.planAdjustOpen; render(); };
     window._planSeat = (sid) => { state.planActiveSeat = sid; render(); };
-    window._planSetRoute = (sid, routeId) => { state.planPins[sid] = routeId; render(); };
-    window._planReset = () => { state.planPins = {}; render(); showToast("已恢复默认排班"); };
+    window._planSetChannel = (sid, chKey) => {
+      state.planChannelOverride[sid] = chKey;
+      const avail = (state.data && state.data.available_models) || [];
+      const firstInCh = avail.find(m => _channelKey(m) === chKey);
+      if (firstInCh) state.planPins[sid] = firstInCh.route_id;
+      render();
+    };
+    window._planSetRoute = (sid, routeId) => {
+      state.planPins[sid] = routeId;
+      const avail = (state.data && state.data.available_models) || [];
+      const found = avail.find(m => m.route_id === routeId);
+      if (found) state.planChannelOverride[sid] = _channelKey(found);
+      render();
+    };
+    window._planReset = () => {
+      state.planPins = {};
+      state.planChannelOverride = {};
+      render();
+      showToast("已恢复默认排班");
+    };
     window._planExecute = async (planId) => {
       state.planExecuting = true;
       render();
@@ -712,14 +824,31 @@
         });
         state.planExecuting = false;
         if (res && res.task_id) {
-          state.data = Object.assign({}, res, { roster: (state.data && state.data.roster) || [] });
+          const avail = (state.data && state.data.available_models) || [];
+          const byId = new Map(avail.map(m => [m.route_id, m]));
+          const effectiveRoster = ((state.data && state.data.roster) || []).map(r => {
+            const pinId = state.planPins[r.stage_id];
+            if (pinId && byId.has(pinId)) {
+              const m = byId.get(pinId);
+              return Object.assign({}, r, {
+                route_id: m.route_id,
+                model: m.model,
+                family: m.family,
+                harness: m.harness,
+                account_id: m.account_id,
+                channel_label: m.channel_label,
+              });
+            }
+            return r;
+          });
+          state.data = Object.assign({}, res, { roster: effectiveRoster });
           state.view = "run";
           state.planAdjustOpen = false;
           render();
           startPolling(res.task_id, 0);
-          showToast("已启动任务 " + res.task_id + "（后台脱离子进程运行中）");
+          showToast("已启动任务 " + res.task_id + "（后台独立进程运行中）");
         } else {
-          showToast("启动失败: " + ((res && res.error) || "unknown"));
+          showToast("启动失败（请重新选择路线）: " + ((res && res.error) || "unknown"));
           render();
         }
       } catch (err) {
@@ -811,6 +940,13 @@
 
     bridge.onToolResult = (res) => {
       const sc = (res && res.structuredContent) || res || {};
+      if (sc.view === "plan" && sc.plan_id && sc.plan_id !== state.lastPlanId) {
+        state.planPins = {};
+        state.planChannelOverride = {};
+        state.planAdjustOpen = false;
+        state.planExecuting = false;
+        state.lastPlanId = sc.plan_id;
+      }
       state.data = sc;
       state.view = sc.view || (sc.task_id ? "run" : "console");
       render();
@@ -819,12 +955,19 @@
       }
     };
 
+    if (typeof ResizeObserver !== "undefined") {
+      const rootEl = document.getElementById("root");
+      if (rootEl) {
+        new ResizeObserver(() => bridge.scheduleSizeReport()).observe(rootEl);
+      }
+    }
+
     (async () => {
       await bridge.connect();
       if (!state.data) {
         try {
           const snap = await bridge.callTool("hgrid_ui_open_console", {});
-          if (snap && snap.ok) {
+          if (snap && snap.ok && !state.data) {
             state.data = snap;
             state.view = "console";
             render();

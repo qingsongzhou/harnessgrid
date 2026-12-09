@@ -347,6 +347,9 @@ class HarnessGridMCPServer:
             merged_pins = dict(plan_rec.get("pinned_routes") or {})
             if isinstance(arguments.get("pinned_routes"), Mapping):
                 merged_pins.update({str(k): str(v) for k, v in arguments["pinned_routes"].items() if v})
+            pins_ok, pins_err = self.control.validate_plan_pins(plan_rec, merged_pins)
+            if not pins_ok:
+                return {"ok": False, "error": pins_err or "invalid_pinned_routes"}
             return self._call_tool(
                 "hgrid_run",
                 {
