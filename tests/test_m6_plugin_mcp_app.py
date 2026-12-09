@@ -122,7 +122,7 @@ class TestM6PluginMCPApp(unittest.TestCase):
             )
             self.assertIn("resources", init_resp["result"]["capabilities"])
             ui_tools = ui_mcp.handle_message({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})["result"]["tools"]
-            self.assertEqual(len(ui_tools), 14)
+            self.assertEqual(len(ui_tools), 15)
             by_name = {t["name"]: t for t in ui_tools}
             self.assertEqual(by_name["hgrid_plan"]["_meta"]["ui"]["resourceUri"], APP_HTML_URI)
             self.assertEqual(by_name["hgrid_run"]["_meta"]["ui"]["resourceUri"], APP_HTML_URI)
@@ -622,6 +622,60 @@ class TestM6PluginMCPApp(unittest.TestCase):
         self.assertIn("Pre-run Roster", html)
         self.assertIn("发车前排班确认", html)
         self.assertIn("Skip Seat C (Use A+B)", html)
+
+    def test_channel_model_sync_parser_multiline_toml_patch_and_fable_profiling(self) -> None:
+        """grok models parser, claude-fable flagship profiling, multi-line account_models patch, and sync tool."""
+        from harnessgrid.router.discovery import parse_grok_models_output, profile_model
+        from harnessgrid.ui_assets import load_app_html
+
+        # 1. Parse `grok models` output cleanly (skip 'default', strip '(default)', dedupe)
+        sample_out = (
+            "You are logged in.\n\nAvailable models:\n"
+            "  - default\n"
+            "  * grok-4.7 (default)\n"
+            "  - claude-fable-5-2\n"
+            "  - claude-opus-5-5\n"
+            "  - gpt-6.2-sol\n"
+        )
+        parsed = parse_grok_models_output(sample_out)
+        self.assertEqual(parsed, ["grok-4.7", "claude-fable-5-2", "claude-opus-5-5", "gpt-6.2-sol"])
+
+        # 2. claude-fable-5-2 on grok account profiles as anthropic flagship
+        fam, tier, caps = profile_model("claude-fable-5-2", account_family="xai")
+        self.assertEqual(fam, "anthropic")
+        self.assertEqual(tier, ModelTier.FLAGSHIP)
+        self.assertIn("reasoning", caps)
+
+        # 3. SurgicalTomlPatcher replaces multi-line models array cleanly while preserving comments
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.toml"
+            cfg_path.write_text(
+                "# keep header\nversion = 1\n\n"
+                "[accounts.grok_build]\n"
+                'kind = "subscription_oauth"\n'
+                'family = "xai"\n'
+                'harness = "grok"\n'
+                "models = [\n"
+                '  "grok-4.7",\n'
+                '  "claude-opus-5-5",\n'
+                "]\n"
+                "enabled = true\n",
+                encoding="utf-8",
+            )
+            patcher = SurgicalTomlPatcher(cfg_path)
+            res = patcher.apply_patch(
+                expected_etag=patcher.compute_etag(),
+                patch={"account_models": {"grok_build": ["grok-4.7", "claude-fable-5-2", "gpt-6.2-sol"]}},
+            )
+            self.assertTrue(res["ok"], msg=res)
+            loaded = load_config(cfg_path)
+            self.assertEqual(loaded.accounts["grok_build"].models, ("grok-4.7", "claude-fable-5-2", "gpt-6.2-sol"))
+            self.assertIn("# keep header", cfg_path.read_text(encoding="utf-8"))
+
+        # 4. app.html wires hgrid_ui_sync_models
+        html = load_app_html()
+        self.assertIn("hgrid_ui_sync_models", html)
+        self.assertIn("window._syncChannelModels", html)
 
 
 if __name__ == "__main__":

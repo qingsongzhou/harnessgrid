@@ -18,7 +18,7 @@ from typing import Any, Mapping, Sequence
 from . import __version__
 from .config import ConfigError, GridConfig, default_config_path, load_config, parse_config_mapping
 from .contracts import CostMode, HarnessRequest, ModelTier, StageRequirement
-from .router.discovery import probe_local_harnesses, sync_discovered_routes
+from .router.discovery import discover_live_models, probe_local_harnesses, sync_discovered_routes
 from .router.selector import SmartSelector
 from .router.state_db import StateDB
 from .security import sanitize_mapping, sanitize_text, sha256_bytes
@@ -36,6 +36,7 @@ WHITELIST_PATCH_KEYS = frozenset(
         "enforce_cross_family_review",
         "preferred_families",
         "account_enabled",
+        "account_models",
         "role_chains",
         "council_chains",
     }
@@ -104,9 +105,17 @@ def _patch_section_key(text: str, section: str, key: str, literal_val: str) -> s
             m_key = key_re.match(line)
             if m_key:
                 indent = m_key.group(1) or ""
+                raw_rhs = (m_key.group(2) or "").strip()
                 comment = (" " + m_key.group(3).strip()) if m_key.group(3) else ""
                 nl = m_key.group(4) or "\n"
-                lines[idx] = f"{indent}{key} = {literal_val}{comment}{nl}"
+                end_idx = idx
+                if raw_rhs.startswith("[") and raw_rhs.count("[") > raw_rhs.count("]"):
+                    depth = raw_rhs.count("[") - raw_rhs.count("]")
+                    while end_idx + 1 < len(lines) and depth > 0:
+                        end_idx += 1
+                        code_part = lines[end_idx].split("#", 1)[0]
+                        depth += code_part.count("[") - code_part.count("]")
+                lines[idx : end_idx + 1] = [f"{indent}{key} = {literal_val}{comment}{nl}"]
                 return "".join(lines)
 
     if sec_start is not None:
@@ -224,6 +233,22 @@ class SurgicalTomlPatcher:
                             return {"ok": False, "error": f"invalid_account_patch:{acc_id}"}
                         patched_text = _patch_section_key(
                             patched_text, f"accounts.{acc_id}", "enabled", _toml_literal(enabled)
+                        )
+
+                if "account_models" in patch:
+                    mod_map = patch["account_models"]
+                    if not isinstance(mod_map, Mapping):
+                        return {"ok": False, "error": "invalid_type:account_models"}
+                    for acc_id, models in mod_map.items():
+                        if (
+                            not re.match(r"^[A-Za-z0-9_-]+$", str(acc_id))
+                            or not isinstance(models, list)
+                            or not all(isinstance(m, str) and m.strip() for m in models)
+                        ):
+                            return {"ok": False, "error": f"invalid_account_models:{acc_id}"}
+                        deduped = list(dict.fromkeys(m.strip() for m in models))
+                        patched_text = _patch_section_key(
+                            patched_text, f"accounts.{acc_id}", "models", _toml_literal(deduped)
                         )
 
                 for chain_field in ("role_chains", "council_chains"):
@@ -872,4 +897,31 @@ class ControlService:
         if not p.is_file():
             return None
         return json.loads(p.read_text(encoding="utf-8"))
+
+    def sync_channel_models(self, *, account_id: str) -> dict[str, Any]:
+        """Probe live models available for a configured channel account (zero LLM tokens)."""
+        self._reload_config_if_present()
+        acc = self.config.accounts.get(account_id)
+        if not acc:
+            return {"ok": False, "schema": CONTROL_SCHEMA_VERSION, "error": f"account_not_found:{account_id}"}
+        live = discover_live_models(acc.harness)
+        configured = list(acc.models)
+        discovered = list(dict.fromkeys(list(live.get("models") or []) + configured))
+        configured_set = set(configured)
+        new_models = [m for m in discovered if m not in configured_set]
+        return enforce_response_size_guard(
+            {
+                "ok": bool(live.get("ok", True)),
+                "schema": CONTROL_SCHEMA_VERSION,
+                "account_id": account_id,
+                "harness": acc.harness,
+                "channel_label": self._channel_label(acc.harness, account_id),
+                "supported": bool(live.get("supported", False)),
+                "source": str(live.get("source", "builtin_fallback")),
+                "configured_models": configured,
+                "discovered_models": discovered,
+                "new_models": new_models,
+                "error": live.get("error"),
+            }
+        )
 

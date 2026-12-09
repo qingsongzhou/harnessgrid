@@ -228,6 +228,18 @@ UI_TOOLS_MANIFEST: list[dict[str, Any]] = [
         },
         "_meta": APP_ONLY_META,
     },
+    {
+        "name": "hgrid_ui_sync_models",
+        "description": "App-only live discovery of available models for a configured channel account (e.g. `grok models`).",
+        "inputSchema": {
+            "type": "object",
+            "required": ["account_id"],
+            "properties": {
+                "account_id": {"type": "string"},
+            },
+        },
+        "_meta": APP_ONLY_META,
+    },
 ]
 
 RESOURCES_MANIFEST: list[dict[str, Any]] = [
@@ -522,6 +534,9 @@ class HarnessGridMCPServer:
                 expected_artifact_sha256=arguments.get("expected_artifact_sha256"),
                 idempotency_key=arguments.get("idempotency_key"),
             )
+
+        if name == "hgrid_ui_sync_models":
+            return self.control.sync_channel_models(account_id=str(arguments["account_id"]))
 
         raise ValueError(f"Unknown MCP tool: {name}")
 

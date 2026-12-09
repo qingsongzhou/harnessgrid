@@ -32,6 +32,12 @@ tier = "flagship"
 capabilities = ["reasoning", "architecture", "backend_code", "verification", "long_context"]
 
 [[rules]]
+pattern = "claude-fable*"
+family = "anthropic"
+tier = "flagship"
+capabilities = ["reasoning", "architecture", "frontend_ui", "backend_code", "verification", "long_context"]
+
+[[rules]]
 pattern = "gpt-*-sol*"
 family = "openai"
 tier = "balanced"
