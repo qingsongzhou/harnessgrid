@@ -550,6 +550,79 @@ class TestM6PluginMCPApp(unittest.TestCase):
             self.assertIn("decision", invoked_stages)
             self.assertNotIn("analyst_c", invoked_stages)
 
+    def test_bilingual_en_zh_humanizer_and_ui_i18n(self) -> None:
+        """Both English and Chinese locales work cleanly in backend events and MCP App UI."""
+        import os
+        import re
+        from harnessgrid.router.classifier import classify_failure
+        from harnessgrid.server.humanizer import (
+            humanize_applied,
+            humanize_council_fanout,
+            humanize_execution_plan,
+            humanize_failover,
+            humanize_failure,
+            humanize_quorum_degraded,
+            humanize_repair,
+            humanize_rolled_back,
+            humanize_stage_completed,
+            humanize_stage_failed,
+            humanize_stage_start,
+            humanize_task_headline,
+            humanize_task_ready,
+            resolve_locale,
+        )
+        from harnessgrid.ui_assets import load_app_html
+
+        zh_re = re.compile(r"[\u4e00-\u9fff]")
+        roster = [
+            {"stage_id": "analyst_a", "role_type": "architect", "parallel_group": "analysts", "model": "gemini-4-carbon", "harness": "antigravity", "skipped": False},
+            {"stage_id": "decision", "role_type": "implementer", "collect_from_group": "analysts", "model": "gpt-6.2-astra", "harness": "codex", "skipped": False},
+        ]
+        fail = classify_failure(exit_code=1, stderr="429 RESOURCE_EXHAUSTED")
+
+        # 1. Explicit English locale produces 0 Chinese characters across all event humanizers
+        en_samples = [
+            humanize_execution_plan("council_decision", "Council", roster, locale="en"),
+            humanize_council_fanout(2, ["a=gemini", "b=gpt"], locale="en"),
+            humanize_stage_start("analyst_a", "architect", "gemini-4-carbon", "gemini", locale="en"),
+            humanize_stage_completed("analyst_a", "gemini-4-carbon", "gemini", 1200, locale="en"),
+            humanize_stage_failed("analyst_a", "gemini-4-carbon", "gemini", "timeout", locale="en"),
+            humanize_quorum_degraded(["analyst_a", "analyst_b"], [{"stage_id": "analyst_c", "model": "grok", "error_code": "timeout"}], locale="en"),
+            humanize_failover("r1", "r2", fail, locale="en"),
+            humanize_repair("implement", 1, 2, "pytest failed", locale="en"),
+            humanize_failure(fail, locale="en"),
+            humanize_task_ready(humanize_task_headline("Build feature", locale="en"), locale="en"),
+            humanize_applied(locale="en"),
+            humanize_rolled_back(locale="en"),
+        ]
+        for msg in en_samples:
+            self.assertIsNone(zh_re.search(msg), msg=f"Unexpected Chinese in EN output: {msg}")
+
+        # 2. Explicit Chinese locale produces Chinese text
+        self.assertIn("协作排班", humanize_execution_plan("council_decision", "Council", roster, locale="zh"))
+        self.assertIn("已通过时光机一键撤回", humanize_rolled_back(locale="zh"))
+
+        # 3. HGRID_LANG env var controls resolve_locale()
+        prev = os.environ.get("HGRID_LANG")
+        try:
+            os.environ["HGRID_LANG"] = "en"
+            self.assertEqual(resolve_locale(), "en")
+            os.environ["HGRID_LANG"] = "zh-CN"
+            self.assertEqual(resolve_locale(), "zh")
+        finally:
+            if prev is None:
+                os.environ.pop("HGRID_LANG", None)
+            else:
+                os.environ["HGRID_LANG"] = prev
+
+        # 4. app.html carries complete bilingual I18N (zh + en) and 1-click toggle
+        html = load_app_html()
+        self.assertIn("const I18N = {", html)
+        self.assertIn("window._toggleLang", html)
+        self.assertIn("Pre-run Roster", html)
+        self.assertIn("发车前排班确认", html)
+        self.assertIn("Skip Seat C (Use A+B)", html)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -281,8 +281,9 @@ class TestCouncilDecision(unittest.TestCase):
             # Upfront roster event streamed first
             self.assertGreaterEqual(len(streamed), 5)
             self.assertEqual(streamed[0]["event_type"], "execution_plan_announced")
-            self.assertIn("并行独立决策", streamed[0]["user_message"])
-            self.assertIn("综合决策", streamed[0]["user_message"])
+            plan_msg = streamed[0]["user_message"]
+            self.assertTrue("并行独立决策" in plan_msg or "Parallel independent analysis" in plan_msg)
+            self.assertTrue("综合决策" in plan_msg or "Final synthesis" in plan_msg)
             self.assertIn("gemini-4-carbon", streamed[0]["user_message"])
             self.assertIn("gpt-6.2-astra", streamed[0]["user_message"])
             self.assertIn("deepseek-v4-pro", streamed[0]["user_message"])

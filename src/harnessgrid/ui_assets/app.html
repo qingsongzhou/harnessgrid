@@ -217,7 +217,7 @@
       background: var(--bg-canvas); border: 1px solid var(--border-strong);
     }
     .ed-row { display: flex; align-items: center; gap: 10px; margin-bottom: 9px; flex-wrap: wrap; }
-    .ed-label { width: 42px; font-size: 12px; font-weight: 500; color: var(--text-secondary); flex-shrink: 0; }
+    .ed-label { width: 52px; font-size: 12px; font-weight: 500; color: var(--text-secondary); flex-shrink: 0; }
     .ch-pills { display: flex; gap: 6px; flex-wrap: wrap; flex: 1; }
     .ch-pill {
       display: inline-flex; align-items: center; gap: 6px;
@@ -284,11 +284,230 @@
   </style>
 </head>
 <body>
-  <div id="root"><div class="shell" style="color:var(--text-muted);">正在连接 HarnessGrid 控制面…</div></div>
+  <div id="root"><div class="shell" style="color:var(--text-muted);">Connecting to HarnessGrid...</div></div>
   <div id="toast" class="toast"></div>
 
   <script>
     const SKIP_SENTINEL = "__skip__";
+
+    // --- Built-in Bilingual Dictionary (ZH / EN) ---
+    const I18N = {
+      zh: {
+        connecting: "正在连接 HarnessGrid 控制面…",
+        metered: "按量",
+        subscription: "订阅",
+        fallbacksCount: "+{n} 替补",
+        clickToAdjust: "点击调整",
+        planTitle: "发车前排班确认",
+        tweakedBadge: "已微调 {n} 项 · 仅本次",
+        launching: "正在启动…",
+        runNow: "▶ 立即执行",
+        parallelBlind2: "并行盲审（2 席并行 · 已去掉 C）",
+        parallelBlind3: "并行盲审（3 席同时独立分析）",
+        parallelGlobal2: "并行独立分析（2 席同时盲审，已去掉 C 席）",
+        parallelGlobal3: "并行独立分析（3 席同时盲审，互不可见）",
+        seats2: "2 席 (A+B)",
+        seats3: "3 席 (A+B+C)",
+        restoreC: "+ 恢复 C 评审",
+        enableC: "+ 启用 C 评审",
+        restoreCSub: "本次仅 A + B 并行",
+        enableCSub: "当前仅 A + B 并行，点此恢复第 3 视角",
+        fanin2: "↓ 汇总两方报告",
+        fanin3: "↓ 汇总三方报告",
+        faninGlobal2: "↓ 汇总两方独立报告",
+        faninGlobal3: "↓ 汇总三方独立报告",
+        serialFlow: "串行执行流程（点击任意环节微调）",
+        pinnedShort: "已锁定",
+        autoShort: "自动",
+        pinnedLong: "已锁定此路线",
+        autoLong: "运行时自动选路",
+        singleTweakTitle: "单次微调 · {seat}",
+        removeCBtn: "✕ 去掉该评审（改用 A+B）",
+        singleTweakHint: "仅本次生效，锁定后遇 429 不自动切渠道",
+        channelLabel: "渠道",
+        modelLabel: "模型",
+        doneBtn: "完成",
+        planFooterHint: "点击任意席位卡片可单次换渠道/模型",
+        subFirst: "订阅优先",
+        freeOrder: "自由排序",
+        resetDefault: "恢复默认排班",
+        tabRosters: "默认排班",
+        tabPool: "算力与额度",
+        refreshCfg: "刷新配置",
+        smokeBtn: "健康探活 (仅订阅)",
+        councilTitle: "并行评审",
+        clickSeatHint: "点击任意席位卡片调整",
+        devFlowTitle: "研发与通用流程",
+        clickStageHint: "点击任意环节调整",
+        globalEditTitle: "调整「{seat}」默认排班",
+        globalEditHint: "先点渠道，再选该渠道下的模型",
+        manageFb: "管理遇 429 时的替补顺位（当前 {n} 个）",
+        noFb: "暂无替补",
+        allIncluded: "已包含全部路线",
+        addFb: "+ 添加替补",
+        collapse: "收起",
+        saveGlobal: "保存为全局默认",
+        guardrailsTitle: "全局路由护栏",
+        subFirstTitle: "包月订阅优先，按量 API 垫底",
+        crossFamTitle: "校验席强制跨家族隔离",
+        famOrderTitle: "全局家族替补优先级",
+        autoDefault: "自动默认",
+        adjustOrder: "调整顺序 ▸",
+        collapseUp: "收起 ▾",
+        noFamCfg: "未配置 preferred_families",
+        noMeteredAcc: "当前无按量 API 计费账号",
+        budgetLine: "已结算 {s} + 预留 {r} / 上限 {c}",
+        noModelsCfg: "未指定模型",
+        expertTitle: "高级与底层配置（config.toml 只读预览 · 备份）",
+        applyBtn: "✓ Apply 采纳",
+        rollbackBtn: "Rollback",
+        sendSummaryBtn: "发送摘要到对话",
+        clickTabLoad: "点击上方 Tab 按需加载完整报告（零对话 Token）",
+        monitorSub: "订阅优先: {v} · 冷却 {c}",
+        on: "开",
+        off: "关",
+        readOnlyMonitor: "只读监控",
+        noTasks: "暂无任务",
+        noEvents: "暂无事件",
+        toastSaved: "已保存{label}（已自动备份）",
+        toastSaveFail: "保存失败: {err}",
+        toastReset: "已恢复默认排班",
+        toastStarted: "已启动任务 {id}（后台独立进程运行中）",
+        toastStartFail: "启动失败（请重新选择路线）: {err}",
+        toastRefreshed: "已刷新最新渠道与模型配置",
+        toastSummaryOk: "已发送摘要到当前对话",
+        toastSummaryNo: "当前全屏模式不支持发送对话消息",
+        smokeRunning: "正在探活包月订阅线路…",
+        smokeEmpty: "未发现可探活订阅路线",
+        seat_analyst_a: "A 评审",
+        seat_analyst_b: "B 评审",
+        seat_analyst_c: "C 评审",
+        seat_decision: "D 最终综合决策",
+        seat_architect: "1 架构设计",
+        seat_implementer: "2 编码实现",
+        seat_verifier: "3 跨家族验收",
+        seat_design: "1 架构设计",
+        seat_implement: "2 编码实现",
+        seat_verify: "3 跨家族验收",
+        seat_spec: "1 需求规格",
+        seat_build: "2 应用构建",
+        seat_outline: "1 大纲规划",
+        seat_draft: "2 撰写初稿",
+        seat_fact_check: "3 事实核查",
+      },
+      en: {
+        connecting: "Connecting to HarnessGrid...",
+        metered: "Metered",
+        subscription: "Subscription",
+        fallbacksCount: "+{n} backups",
+        clickToAdjust: "Click to edit",
+        planTitle: "Pre-run Roster",
+        tweakedBadge: "{n} tweaked · this run only",
+        launching: "Starting...",
+        runNow: "▶ Run Now",
+        parallelBlind2: "Parallel blind review (2 seats · C skipped)",
+        parallelBlind3: "Parallel blind review (3 independent seats)",
+        parallelGlobal2: "Parallel independent review (2 seats · C disabled)",
+        parallelGlobal3: "Parallel independent review (3 blind seats)",
+        seats2: "2 Seats (A+B)",
+        seats3: "3 Seats (A+B+C)",
+        restoreC: "+ Restore Seat C",
+        enableC: "+ Enable Seat C",
+        restoreCSub: "A + B only for this run",
+        enableCSub: "A + B only; click to add 3rd perspective",
+        fanin2: "↓ Synthesize 2 reports",
+        fanin3: "↓ Synthesize 3 reports",
+        faninGlobal2: "↓ Synthesize 2 independent reports",
+        faninGlobal3: "↓ Synthesize 3 independent reports",
+        serialFlow: "Serial workflow (click any stage to tweak)",
+        pinnedShort: "Pinned",
+        autoShort: "Auto",
+        pinnedLong: "Route pinned",
+        autoLong: "Auto-routed at runtime",
+        singleTweakTitle: "Single-run override · {seat}",
+        removeCBtn: "✕ Skip Seat C (Use A+B)",
+        singleTweakHint: "This run only; pinned routes do not failover on 429",
+        channelLabel: "Channel",
+        modelLabel: "Model",
+        doneBtn: "Done",
+        planFooterHint: "Click any seat card to switch channel/model for this run",
+        subFirst: "Subscription-first",
+        freeOrder: "Free order",
+        resetDefault: "Reset defaults",
+        tabRosters: "Default Rosters",
+        tabPool: "Pool & Budgets",
+        refreshCfg: "Refresh",
+        smokeBtn: "Smoke Test (Sub only)",
+        councilTitle: "Parallel Council",
+        clickSeatHint: "Click any seat card to edit",
+        devFlowTitle: "Engineering & General Playbooks",
+        clickStageHint: "Click any stage to edit",
+        globalEditTitle: "Edit default for {seat}",
+        globalEditHint: "Pick a channel pill first, then select a model",
+        manageFb: "Manage 429 fallback order ({n} configured)",
+        noFb: "No fallbacks configured",
+        allIncluded: "All routes included",
+        addFb: "+ Add Backup",
+        collapse: "Close",
+        saveGlobal: "Save as Global Default",
+        guardrailsTitle: "Global Routing Guardrails",
+        subFirstTitle: "Subscription-First, Metered-API-Last",
+        crossFamTitle: "Enforce Cross-Family Verification",
+        famOrderTitle: "Global Family Fallback Priority",
+        autoDefault: "Auto default",
+        adjustOrder: "Reorder ▸",
+        collapseUp: "Close ▾",
+        noFamCfg: "No preferred_families configured",
+        noMeteredAcc: "No metered API accounts configured",
+        budgetLine: "Settled {s} + Reserved {r} / Cap {c}",
+        noModelsCfg: "No models listed",
+        expertTitle: "Advanced & Raw Config (redacted config.toml · backups)",
+        applyBtn: "✓ Apply Changes",
+        rollbackBtn: "Rollback",
+        sendSummaryBtn: "Send Summary to Chat",
+        clickTabLoad: "Click a tab above to lazy-load full artifact (0 chat tokens)",
+        monitorSub: "Sub-first: {v} · Cooldowns: {c}",
+        on: "On",
+        off: "Off",
+        readOnlyMonitor: "Read-only Monitor",
+        noTasks: "No active task",
+        noEvents: "No events yet",
+        toastSaved: "Saved{label} (backup created)",
+        toastSaveFail: "Save failed: {err}",
+        toastReset: "Restored default roster",
+        toastStarted: "Started task {id} (detached background worker)",
+        toastStartFail: "Start failed (please re-select route): {err}",
+        toastRefreshed: "Refreshed channels and model pool",
+        toastSummaryOk: "Sent summary to active chat",
+        toastSummaryNo: "Sending chat messages is unavailable in full-screen mode",
+        smokeRunning: "Running subscription-only smoke checks...",
+        smokeEmpty: "No subscription routes available to probe",
+        seat_analyst_a: "Seat A",
+        seat_analyst_b: "Seat B",
+        seat_analyst_c: "Seat C",
+        seat_decision: "Seat D · Final Synthesis",
+        seat_architect: "1 Architecture",
+        seat_implementer: "2 Implement",
+        seat_verifier: "3 Cross-Family Verify",
+        seat_design: "1 Design",
+        seat_implement: "2 Implement",
+        seat_verify: "3 Verify",
+        seat_spec: "1 Spec",
+        seat_build: "2 Build",
+        seat_outline: "1 Outline",
+        seat_draft: "2 Draft",
+        seat_fact_check: "3 Fact-Check",
+      },
+    };
+
+    function detectInitialLang(hostLocale) {
+      try {
+        const saved = localStorage.getItem("hgrid_lang");
+        if (saved === "zh" || saved === "en") return saved;
+      } catch (_) {}
+      const loc = String(hostLocale || (navigator && navigator.language) || "en").toLowerCase();
+      return loc.startsWith("zh") ? "zh" : "en";
+    }
 
     // --- Minimal SEP-1865 JSON-RPC postMessage Bridge (Zero external runtime deps) ---
     class HostBridge {
@@ -344,6 +563,15 @@
         if (ctx && ctx.theme) {
           document.documentElement.dataset.theme = ctx.theme === "dark" ? "dark" : "light";
         }
+        if (ctx && ctx.locale) {
+          try {
+            if (!localStorage.getItem("hgrid_lang")) {
+              state.lang = detectInitialLang(ctx.locale);
+              document.documentElement.lang = state.lang === "zh" ? "zh-CN" : "en";
+              if (state.data) render();
+            }
+          } catch (_) {}
+        }
       }
       async connect() {
         try {
@@ -394,12 +622,12 @@
 
     const bridge = new HostBridge();
     const state = {
+      lang: detectInitialLang(null),
       view: "console",
       data: null,
       consoleTab: "rosters",
       expertOpen: false,
       famOrderOpen: false,
-      // Global Console seat editor: { group: 'council_chains'|'role_chains', seat: string, fbOpen: boolean }
       editingGlobal: null,
       draftChains: {},
       globalSkipC: false,
@@ -408,7 +636,6 @@
       activeArtifact: "decision",
       artifactCache: {},
       pollTimer: null,
-      // Inline Pre-run Plan Card state
       editingPlanSeat: null,
       planPins: {},
       planSkipC: false,
@@ -416,6 +643,24 @@
       lastPlanId: null,
       planExecuting: false,
     };
+    document.documentElement.lang = state.lang === "zh" ? "zh-CN" : "en";
+
+    function t(key, vars) {
+      const dict = I18N[state.lang] || I18N.en;
+      let str = dict[key] != null ? dict[key] : (I18N.en[key] != null ? I18N.en[key] : key);
+      if (vars) {
+        for (const [k, v] of Object.entries(vars)) {
+          str = str.replace(new RegExp("\\{" + k + "\\}", "g"), String(v));
+        }
+      }
+      return str;
+    }
+
+    function seatLabel(stageId) {
+      const k = "seat_" + stageId;
+      const dict = I18N[state.lang] || I18N.en;
+      return dict[k] || stageId;
+    }
 
     let toastTimer = null;
     function showToast(msg) {
@@ -435,18 +680,15 @@
     function _channelKey(m) {
       return `${(m && m.harness) || ""}::${(m && m.account_id) || ""}`;
     }
-
     function _channelFull(m) {
       if (m && m.channel_label) return m.channel_label;
       if (m && m.account_id) return `${m.harness || ""} / ${m.account_id}`;
       return (m && m.harness) || "unknown";
     }
-
     function _channelShort(m) {
       const full = _channelFull(m);
       return full.replace(/\s*[（(][^）)]*[）)]\s*$/, "").replace(/\s*套餐$/, "").trim() || full;
     }
-
     function _channelDot(m) {
       const h = ((m && m.harness) || "").toLowerCase();
       if (h === "antigravity") return "dot-agy";
@@ -455,9 +697,8 @@
       if (h === "dsh") return "dot-dsh";
       return "dot-blue";
     }
-
     function _isMetered(m) {
-      return (m && (m.cost_mode === "metered_api" || m.kind === "metered_api"));
+      return Boolean(m && (m.cost_mode === "metered_api" || m.kind === "metered_api"));
     }
 
     function _groupChannels(routes) {
@@ -466,14 +707,9 @@
         const key = _channelKey(m);
         if (!map.has(key)) {
           map.set(key, {
-            key,
-            harness: m.harness || "",
-            account_id: m.account_id || "",
-            full: _channelFull(m),
-            short: _channelShort(m),
-            dot: _channelDot(m),
-            metered: _isMetered(m),
-            routes: [],
+            key, harness: m.harness || "", account_id: m.account_id || "",
+            full: _channelFull(m), short: _channelShort(m), dot: _channelDot(m),
+            metered: _isMetered(m), routes: [],
           });
         }
         map.get(key).routes.push(m);
@@ -485,15 +721,11 @@
     }
 
     function renderChannelBadge(m) {
-      const full = _channelFull(m);
-      const short = _channelShort(m);
-      const dot = _channelDot(m);
-      const metered = _isMetered(m);
       return `
-        <span class="ch-tag" title="${esc(full)}">
-          <span class="dot ${dot}"></span>
-          <span>${esc(short)}</span>
-          ${metered ? `<span class="billing-chip">按量</span>` : ""}
+        <span class="ch-tag" title="${esc(_channelFull(m))}">
+          <span class="dot ${_channelDot(m)}"></span>
+          <span>${esc(_channelShort(m))}</span>
+          ${_isMetered(m) ? `<span class="billing-chip">${esc(t("metered"))}</span>` : ""}
         </span>`;
     }
 
@@ -501,6 +733,7 @@
       const modelName = (routeObj && routeObj.model) || "unavailable";
       const familyName = (routeObj && routeObj.family) || "";
       const tip = routeObj ? `${_channelFull(routeObj)} · ${routeObj.route_id || ""}` : "";
+      const fbText = fallbackCount ? t("fallbacksCount", { n: fallbackCount }) : "";
       if (isSynthesis) {
         return `
           <button class="seat-card synthesis ${isSelected ? "selected" : ""}" onclick="${onClick}" title="${esc(tip)}">
@@ -510,7 +743,7 @@
               <span class="seat-model">${esc(modelName)}</span>
             </div>
             <div style="display:flex;align-items:center;gap:8px;">
-              ${fallbackCount ? `<span style="font-size:11px;color:var(--text-muted);">+${fallbackCount} 替补</span>` : ""}
+              ${fbText ? `<span style="font-size:11px;color:var(--text-muted);">${esc(fbText)}</span>` : ""}
               ${extraRight}
             </div>
           </button>`;
@@ -524,9 +757,13 @@
           <div class="seat-model">${esc(modelName)}</div>
           <div class="seat-meta">
             <span>${esc(familyName)}</span>
-            <span>${extraRight || (fallbackCount ? `+${fallbackCount} 替补` : "点击调整")}</span>
+            <span>${extraRight || esc(fbText || t("clickToAdjust"))}</span>
           </div>
         </button>`;
+    }
+
+    function renderLangButton() {
+      return `<button class="btn-tertiary" style="height:26px;padding:0 7px;font-size:11.5px;" onclick="window._toggleLang()" title="Switch language / 切换中英文">${state.lang === "zh" ? "EN" : "中文"}</button>`;
     }
 
     // --- Polling, Artifacts, Config Patch ---
@@ -545,9 +782,7 @@
               state.data.artifacts_manifest = res.artifacts_manifest || state.data.artifacts_manifest;
             }
             render();
-            if (["ready_to_apply", "completed", "failed", "rolled_back"].includes(res.status)) {
-              stopPolling();
-            }
+            if (["ready_to_apply", "completed", "failed", "rolled_back"].includes(res.status)) stopPolling();
           }
         } catch (_) {}
       }, 2500);
@@ -561,7 +796,7 @@
       state.activeArtifact = artifact;
       const key = taskId + ":" + artifact;
       if (!state.artifactCache[key]) {
-        state.artifactCache[key] = "正在按需拉取 " + artifact + "…";
+        state.artifactCache[key] = "Loading " + artifact + "...";
         render();
         try {
           let offset = 0, full = "", eof = false, hops = 0;
@@ -569,15 +804,15 @@
             const chunk = await bridge.callTool("hgrid_ui_read_artifact", {
               task_id: taskId, artifact, offset_bytes: offset, max_bytes: 65536
             });
-            if (!chunk || !chunk.ok) { full = "加载失败: " + ((chunk && chunk.error) || "unknown"); break; }
+            if (!chunk || !chunk.ok) { full = "Error: " + ((chunk && chunk.error) || "unknown"); break; }
             full += chunk.chunk_utf8 || "";
             offset = chunk.next_offset || 0;
             eof = Boolean(chunk.eof);
             hops++;
           }
-          state.artifactCache[key] = full || "(空文件)";
+          state.artifactCache[key] = full || "(empty)";
         } catch (err) {
-          state.artifactCache[key] = "加载异常: " + err.message;
+          state.artifactCache[key] = "Error: " + err.message;
         }
       }
       render();
@@ -591,17 +826,17 @@
           patch,
         });
         if (!res || !res.ok) {
-          showToast("保存失败: " + ((res && res.error) || "etag 冲突，请刷新"));
+          showToast(t("toastSaveFail", { err: (res && res.error) || "etag conflict" }));
           return false;
         }
         state.data.config_etag = res.new_etag;
         if (res.route_preview) state.data.route_preview = res.route_preview;
         if (res.config_toml_redacted) state.data.config_toml_redacted = res.config_toml_redacted;
-        showToast("已保存" + (label ? "：" + label : "") + "（已自动备份）");
+        showToast(t("toastSaved", { label: label ? (state.lang === "zh" ? "：" + label : ": " + label) : "" }));
         render();
         return true;
       } catch (err) {
-        showToast("保存异常: " + err.message);
+        showToast(t("toastSaveFail", { err: err.message }));
         return false;
       }
     }
@@ -611,29 +846,23 @@
         const res = await bridge.callTool("hgrid_ui_task_action", {
           action, task_id: taskId, idempotency_key: action + "_" + taskId + "_" + Date.now()
         });
-        showToast(res && res.ok ? `已执行 ${action}` : `执行失败: ${(res && res.error) || "unknown"}`);
+        showToast(res && res.ok ? `OK: ${action}` : `Failed: ${(res && res.error) || "unknown"}`);
         if (res && res.ok && state.data && res.task_status) {
           state.data.status = res.task_status;
           render();
         }
       } catch (err) {
-        showToast("执行异常: " + err.message);
+        showToast("Error: " + err.message);
       }
     }
 
-    // --- View 1: Inline Pre-run Plan Card (v3 Topology + Channel Pills + Optional C) ---
+    // --- View 1: Inline Pre-run Plan Card ---
     function renderPlanCard(d) {
       const allRoster = d.roster || [];
       const avail = d.available_models || [];
       const channels = _groupChannels(avail);
       const byRouteId = new Map(avail.map(m => [m.route_id, m]));
       const isCouncil = d.playbook_id === "council_decision";
-      const seatLabels = {
-        analyst_a: "A 评审", analyst_b: "B 评审", analyst_c: "C 评审", decision: "D 最终综合决策",
-        design: "1 架构设计", implement: "2 编码实现", verify: "3 跨家族验收",
-        spec: "1 需求规格", build: "2 应用构建", outline: "1 大纲规划", draft: "2 撰写初稿", fact_check: "3 事实核查",
-      };
-
       const rosterById = new Map(allRoster.map(r => [r.stage_id, r]));
       const cInitSkipped = Boolean(rosterById.get("analyst_c") && rosterById.get("analyst_c").skipped);
 
@@ -666,63 +895,54 @@
         const skipC = state.planSkipC;
         bodyHtml = `
           <div class="hdr" style="margin-bottom:8px;">
-            <div class="topo-label" style="margin-bottom:0;">并行盲审（${skipC ? "2 席并行 · 已去掉 C" : "3 席同时独立分析"}）</div>
-            <div class="mini-seg" title="快速切换本次并行人数">
-              <button class="${skipC ? "active" : ""}" onclick="window._planSetSkipC(true)">2 席 (A+B)</button>
-              <button class="${!skipC ? "active" : ""}" onclick="window._planSetSkipC(false)">3 席 (A+B+C)</button>
+            <div class="topo-label" style="margin-bottom:0;">${esc(skipC ? t("parallelBlind2") : t("parallelBlind3"))}</div>
+            <div class="mini-seg">
+              <button class="${skipC ? "active" : ""}" onclick="window._planSetSkipC(true)">${esc(t("seats2"))}</button>
+              <button class="${!skipC ? "active" : ""}" onclick="window._planSetSkipC(false)">${esc(t("seats3"))}</button>
             </div>
           </div>
           <div class="parallel-grid">
             ${["analyst_a", "analyst_b"].map(k => {
               const eff = effectiveRoute(k);
               return renderSeatCard({
-                label: seatLabels[k],
-                routeObj: eff,
-                isSelected: edSeat === k,
+                label: seatLabel(k), routeObj: eff, isSelected: edSeat === k,
                 onClick: `window._planSeat('${k}')`,
-                extraRight: eff && eff._pinned ? `<span class="pin-badge">已锁定</span>` : `<span class="auto-badge">自动</span>`,
+                extraRight: eff && eff._pinned ? `<span class="pin-badge">${esc(t("pinnedShort"))}</span>` : `<span class="auto-badge">${esc(t("autoShort"))}</span>`,
               });
             }).join("")}
             ${skipC ? `
               <button class="ghost-seat" onclick="window._planSetSkipC(false)">
-                <span style="font-size:12.5px;font-weight:600;">+ 恢复 C 评审</span>
-                <span style="font-size:11px;">本次仅 A + B 并行</span>
+                <span style="font-size:12.5px;font-weight:600;">${esc(t("restoreC"))}</span>
+                <span style="font-size:11px;">${esc(t("restoreCSub"))}</span>
               </button>` : (() => {
               const eff = effectiveRoute("analyst_c");
               return renderSeatCard({
-                label: seatLabels.analyst_c,
-                routeObj: eff,
-                isSelected: edSeat === "analyst_c",
+                label: seatLabel("analyst_c"), routeObj: eff, isSelected: edSeat === "analyst_c",
                 onClick: `window._planSeat('analyst_c')`,
-                extraRight: eff && eff._pinned ? `<span class="pin-badge">已锁定</span>` : `<span class="auto-badge">自动</span>`,
+                extraRight: eff && eff._pinned ? `<span class="pin-badge">${esc(t("pinnedShort"))}</span>` : `<span class="auto-badge">${esc(t("autoShort"))}</span>`,
               });
             })()}
           </div>
-          <div class="fanin-connector">↓ 汇总${skipC ? "两方" : "三方"}报告</div>
+          <div class="fanin-connector">${esc(skipC ? t("fanin2") : t("fanin3"))}</div>
           ${(() => {
             const eff = effectiveRoute("decision");
             return renderSeatCard({
-              label: seatLabels.decision,
-              routeObj: eff,
-              isSelected: edSeat === "decision",
-              onClick: `window._planSeat('decision')`,
-              isSynthesis: true,
-              extraRight: eff && eff._pinned ? `<span class="pin-badge">已锁定此路线</span>` : `<span class="auto-badge">运行时自动选路</span>`,
+              label: seatLabel("decision"), routeObj: eff, isSelected: edSeat === "decision",
+              onClick: `window._planSeat('decision')`, isSynthesis: true,
+              extraRight: eff && eff._pinned ? `<span class="pin-badge">${esc(t("pinnedLong"))}</span>` : `<span class="auto-badge">${esc(t("autoLong"))}</span>`,
             });
           })()}`;
       } else {
         const activeStages = allRoster.filter(r => !r.skipped);
         bodyHtml = `
-          <div class="topo-label">串行执行流程（点击任意环节微调）</div>
+          <div class="topo-label">${esc(t("serialFlow"))}</div>
           <div class="${activeStages.length === 3 ? "pipeline-grid" : "parallel-grid"}">
             ${activeStages.map((item, idx) => {
               const eff = effectiveRoute(item.stage_id);
               const card = renderSeatCard({
-                label: seatLabels[item.stage_id] || item.stage_id,
-                routeObj: eff,
-                isSelected: edSeat === item.stage_id,
+                label: seatLabel(item.stage_id), routeObj: eff, isSelected: edSeat === item.stage_id,
                 onClick: `window._planSeat('${esc(item.stage_id)}')`,
-                extraRight: eff && eff._pinned ? `<span class="pin-badge">已锁定</span>` : `<span class="auto-badge">自动</span>`,
+                extraRight: eff && eff._pinned ? `<span class="pin-badge">${esc(t("pinnedShort"))}</span>` : `<span class="auto-badge">${esc(t("autoShort"))}</span>`,
               });
               return (activeStages.length === 3 && idx < activeStages.length - 1) ? card + `<div class="pipe-arrow">→</div>` : card;
             }).join("")}
@@ -736,12 +956,15 @@
               <div class="hdr" style="margin-bottom:12px;">
                 <div style="display:flex;align-items:center;gap:8px;font-weight:600;flex-wrap:wrap;">
                   <span class="dot dot-green"></span>
-                  <span>发车前排班确认 · ${esc(d.playbook_id)}</span>
-                  ${modCount ? `<span class="pin-badge">已微调 ${modCount} 项 · 仅本次</span>` : ""}
+                  <span>${esc(t("planTitle"))} · ${esc(d.playbook_id)}</span>
+                  ${modCount ? `<span class="pin-badge">${esc(t("tweakedBadge", { n: modCount }))}</span>` : ""}
                 </div>
-                <button class="btn-primary" ${state.planExecuting ? "disabled" : ""} onclick="window._planExecute('${esc(d.plan_id)}')">
-                  ${state.planExecuting ? "正在启动…" : "▶ 立即执行"}
-                </button>
+                <div style="display:flex;align-items:center;gap:6px;">
+                  ${renderLangButton()}
+                  <button class="btn-primary" ${state.planExecuting ? "disabled" : ""} onclick="window._planExecute('${esc(d.plan_id)}')">
+                    ${esc(state.planExecuting ? t("launching") : t("runNow"))}
+                  </button>
+                </div>
               </div>
 
               ${bodyHtml}
@@ -749,27 +972,27 @@
               ${edSeat ? `
                 <div class="inline-editor">
                   <div class="hdr" style="margin-bottom:9px;">
-                    <strong style="font-size:12.5px;">单次微调 · ${esc(seatLabels[edSeat] || edSeat)}</strong>
+                    <strong style="font-size:12.5px;">${esc(t("singleTweakTitle", { seat: seatLabel(edSeat) }))}</strong>
                     <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
                       ${isCouncil && edSeat === "analyst_c" ? `
-                        <button class="btn-danger-ghost" onclick="window._planSetSkipC(true)">✕ 去掉该评审（改用 A+B）</button>` : ""}
-                      <span style="font-size:11px;color:var(--text-muted);">仅本次生效，锁定后遇 429 不自动切渠道</span>
+                        <button class="btn-danger-ghost" onclick="window._planSetSkipC(true)">${esc(t("removeCBtn"))}</button>` : ""}
+                      <span style="font-size:11px;color:var(--text-muted);">${esc(t("singleTweakHint"))}</span>
                     </div>
                   </div>
                   <div class="ed-row">
-                    <span class="ed-label">渠道</span>
+                    <span class="ed-label">${esc(t("channelLabel"))}</span>
                     <div class="ch-pills">
                       ${channels.map(ch => `
                         <button class="ch-pill ${activeCh && activeCh.key === ch.key ? "active" : ""}" onclick="window._planSetChannel('${esc(edSeat)}','${esc(ch.key)}')" title="${esc(ch.full)}">
                           <span class="dot ${ch.dot}"></span>
                           <span>${esc(ch.short)}</span>
-                          ${ch.metered ? `<span class="billing-chip">按量</span>` : ""}
+                          ${ch.metered ? `<span class="billing-chip">${esc(t("metered"))}</span>` : ""}
                           <span class="cnt">${ch.routes.length}</span>
                         </button>`).join("")}
                     </div>
                   </div>
                   <div class="ed-row" style="margin-bottom:0;">
-                    <span class="ed-label">模型</span>
+                    <span class="ed-label">${esc(t("modelLabel"))}</span>
                     <select class="clean" onchange="window._planSetRoute('${esc(edSeat)}', this.value)">
                       ${chRoutes.map(m => {
                         const extra = dupModels.has(m.model) ? ` · ${m.node}` : "";
@@ -777,14 +1000,14 @@
                         return `<option value="${esc(m.route_id)}" ${isSel ? "selected" : ""}>${esc(m.model)} (${esc(m.family)}${esc(extra)})</option>`;
                       }).join("")}
                     </select>
-                    <button class="btn-secondary" onclick="window._planCloseSeat()">完成</button>
+                    <button class="btn-secondary" onclick="window._planCloseSeat()">${esc(t("doneBtn"))}</button>
                   </div>
                 </div>` : ""}
             </div>
 
             <div class="ftr">
-              <span style="font-size:11.5px;color:var(--text-muted);">点击任意席位卡片可单次换渠道/模型 · ${d.prefer_subscription_over_metered ? "订阅优先" : "自由排序"}</span>
-              ${modCount ? `<button class="btn-tertiary" onclick="window._planReset()">恢复默认排班</button>` : ""}
+              <span style="font-size:11.5px;color:var(--text-muted);">${esc(t("planFooterHint"))} · ${esc(d.prefer_subscription_over_metered ? t("subFirst") : t("freeOrder"))}</span>
+              ${modCount ? `<button class="btn-tertiary" onclick="window._planReset()">${esc(t("resetDefault"))}</button>` : ""}
             </div>
           </div>
         </div>`;
@@ -798,7 +1021,7 @@
       const dotCls = status === "failed" ? "dot-red" : (status === "running" ? "dot-blue" : "dot-green");
       const canMsg = Boolean(bridge.hostCapabilities && bridge.hostCapabilities.message);
       const artKey = taskId + ":" + state.activeArtifact;
-      const artBody = state.artifactCache[artKey] || d.council_decision_summary || d.headline || "点击上方 Tab 按需加载完整报告（零对话 Token）";
+      const artBody = state.artifactCache[artKey] || d.council_decision_summary || d.headline || t("clickTabLoad");
 
       return `
         <div class="shell-card">
@@ -809,14 +1032,17 @@
                   <span class="dot ${dotCls}"></span>
                   <span>${esc(d.playbook_id || "HarnessGrid")} · <span class="mono">${esc(taskId)}</span></span>
                 </div>
-                <span style="font-size:12px;color:var(--text-secondary);">${esc(status)}</span>
+                <div style="display:flex;align-items:center;gap:6px;">
+                  ${renderLangButton()}
+                  <span style="font-size:12px;color:var(--text-secondary);">${esc(status)}</span>
+                </div>
               </div>
               ${roster.length ? `
                 <div class="parallel-grid" style="margin-bottom:10px;">
                   ${roster.map(r => `
                     <div class="seat-card" style="cursor:default;">
                       <div class="seat-top">
-                        <span class="seat-name">${esc(r.stage_id)}</span>
+                        <span class="seat-name">${esc(seatLabel(r.stage_id))}</span>
                         ${renderChannelBadge(r)}
                       </div>
                       <div class="seat-model">${esc(r.model)}</div>
@@ -830,10 +1056,10 @@
               <pre class="code">${esc(artBody)}</pre>
             </div>
             <div class="ftr">
-              <button class="btn-primary" onclick="window._taskAct('apply','${esc(taskId)}')">✓ Apply 采纳</button>
+              <button class="btn-primary" onclick="window._taskAct('apply','${esc(taskId)}')">${esc(t("applyBtn"))}</button>
               <div style="display:flex;gap:6px;">
-                <button class="btn-tertiary" onclick="window._taskAct('rollback','${esc(taskId)}')">Rollback</button>
-                ${canMsg ? `<button class="btn-tertiary" onclick="window._sendSummary('${esc(taskId)}')">发送摘要到对话</button>` : ""}
+                <button class="btn-tertiary" onclick="window._taskAct('rollback','${esc(taskId)}')">${esc(t("rollbackBtn"))}</button>
+                ${canMsg ? `<button class="btn-tertiary" onclick="window._sendSummary('${esc(taskId)}')">${esc(t("sendSummaryBtn"))}</button>` : ""}
               </div>
             </div>
           </div>
@@ -848,24 +1074,24 @@
         <div class="shell" style="max-width:460px;padding:10px;">
           <div class="card">
             <div class="row" style="background:var(--bg-subtle);min-height:38px;padding:8px 14px;">
-              <span style="font-size:12px;"><span class="dot dot-green"></span> 订阅优先: ${d.pool_mini_bar && d.pool_mini_bar.prefer_subscription_over_metered ? "开" : "关"} · 冷却 ${d.pool_mini_bar ? d.pool_mini_bar.active_cooldowns : 0}</span>
-              <span style="font-size:11px;color:var(--text-muted);">只读监控</span>
+              <span style="font-size:12px;"><span class="dot dot-green"></span> ${esc(t("monitorSub", { v: d.pool_mini_bar && d.pool_mini_bar.prefer_subscription_over_metered ? t("on") : t("off"), c: d.pool_mini_bar ? d.pool_mini_bar.active_cooldowns : 0 }))}</span>
+              <span style="display:flex;align-items:center;gap:6px;font-size:11px;color:var(--text-muted);">${renderLangButton()}${esc(t("readOnlyMonitor"))}</span>
             </div>
             <div class="pad">
               <div class="hdr" style="margin-bottom:8px;">
-                <strong>${esc(task.task_id || "暂无任务")}</strong>
+                <strong>${esc(task.task_id || t("noTasks"))}</strong>
                 <span style="font-size:12px;color:var(--text-secondary);">${esc(task.status || "")}</span>
               </div>
               ${events.map(ev => `
                 <div style="padding:6px 0;border-bottom:1px solid var(--border-hairline);font-size:12px;">
                   <span class="mono" style="color:var(--text-muted);">#${ev.seq}</span> ${esc(ev.user_message)}
-                </div>`).join("") || `<div style="color:var(--text-muted);font-size:12px;">暂无事件</div>`}
+                </div>`).join("") || `<div style="color:var(--text-muted);font-size:12px;">${esc(t("noEvents"))}</div>`}
             </div>
           </div>
         </div>`;
     }
 
-    // --- View 4: Global Console (v3 Topology + Click-to-Edit + Channel Pills + Optional C) ---
+    // --- View 4: Global Console ---
     function defaultChainFor(d, group, slot) {
       const routing = (d && d.routing) || {};
       const existing = (routing[group] && routing[group][slot]) || [];
@@ -881,10 +1107,7 @@
         const distinct = [];
         const seenFam = new Set();
         for (const item of archList) {
-          if (!seenFam.has(item.family)) {
-            seenFam.add(item.family);
-            distinct.push(item.route_id || item.model);
-          }
+          if (!seenFam.has(item.family)) { seenFam.add(item.family); distinct.push(item.route_id || item.model); }
         }
         const fallbackPool = [...new Set(archList.map(x => x.route_id || x.model))];
         const idxMap = { analyst_a: 0, analyst_b: 1, analyst_c: 2, decision: 0 };
@@ -894,10 +1117,10 @@
       return [...new Set(usableRoutes.map(r => r.route_id))].slice(0, 3);
     }
 
-    function _ensureDraftGroup(d, group, slots) {
+    function _ensureDraftGroup(d, group, slotKeys) {
       if (!state.draftChains[group]) {
         state.draftChains[group] = {};
-        slots.forEach(s => { state.draftChains[group][s.key] = defaultChainFor(d, group, s.key); });
+        slotKeys.forEach(k => { state.draftChains[group][k] = defaultChainFor(d, group, k); });
       }
       return state.draftChains[group];
     }
@@ -907,7 +1130,7 @@
       return byRouteId.get(entry) || usableRoutes.find(r => r.model === entry) || null;
     }
 
-    function renderGlobalSeatEditor(d, group, seat, label) {
+    function renderGlobalSeatEditor(d, group, seat) {
       const usableRoutes = ((d && d.routes) || []).filter(r => r.usable);
       const byRouteId = new Map(usableRoutes.map(r => [r.route_id, r]));
       const channels = _groupChannels(usableRoutes);
@@ -925,29 +1148,29 @@
       return `
         <div class="inline-editor">
           <div class="hdr" style="margin-bottom:9px;">
-            <strong style="font-size:12.5px;">调整「${esc(label)}」默认排班</strong>
+            <strong style="font-size:12.5px;">${esc(t("globalEditTitle", { seat: seatLabel(seat) }))}</strong>
             <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
               ${group === "council_chains" && seat === "analyst_c" ? `
-                <button class="btn-danger-ghost" onclick="window._globalSetSkipC(true)">✕ 去掉该评审（改用 A+B）</button>` : ""}
-              <span style="font-size:11px;color:var(--text-muted);">先点渠道，再选该渠道下的模型</span>
+                <button class="btn-danger-ghost" onclick="window._globalSetSkipC(true)">${esc(t("removeCBtn"))}</button>` : ""}
+              <span style="font-size:11px;color:var(--text-muted);">${esc(t("globalEditHint"))}</span>
             </div>
           </div>
 
           <div class="ed-row">
-            <span class="ed-label">渠道</span>
+            <span class="ed-label">${esc(t("channelLabel"))}</span>
             <div class="ch-pills">
               ${channels.map(ch => `
                 <button class="ch-pill ${activeCh && activeCh.key === ch.key ? "active" : ""}" onclick="window._setPrimaryChannel('${group}','${seat}','${esc(ch.key)}')" title="${esc(ch.full)}">
                   <span class="dot ${ch.dot}"></span>
                   <span>${esc(ch.short)}</span>
-                  ${ch.metered ? `<span class="billing-chip">按量</span>` : ""}
+                  ${ch.metered ? `<span class="billing-chip">${esc(t("metered"))}</span>` : ""}
                   <span class="cnt">${ch.routes.length}</span>
                 </button>`).join("")}
             </div>
           </div>
 
           <div class="ed-row">
-            <span class="ed-label">模型</span>
+            <span class="ed-label">${esc(t("modelLabel"))}</span>
             <select class="clean" onchange="window._setPrimary('${group}','${seat}',this.value)">
               ${chRoutes.map(m => {
                 const isSel = primaryRoute ? (primaryRoute.route_id === m.route_id) : (m.route_id === primary);
@@ -958,7 +1181,7 @@
 
           <div style="margin-top:4px;">
             <button class="btn-tertiary" onclick="window._toggleGlobalFb()">
-              ${fbOpen ? "▾" : "▸"} 管理遇 429 时的替补顺位（当前 ${fallbacks.length} 个）
+              ${fbOpen ? "▾" : "▸"} ${esc(t("manageFb", { n: fallbacks.length }))}
             </button>
             ${fbOpen ? `
               <div class="fb-box">
@@ -977,19 +1200,19 @@
                         <button class="icon-btn" onclick="window._delFb('${group}','${seat}',${idx})">×</button>
                       </span>
                     </div>`;
-                }).join("") || `<div style="font-size:12px;color:var(--text-muted);padding:4px 0;">暂无替补</div>`}
+                }).join("") || `<div style="font-size:12px;color:var(--text-muted);padding:4px 0;">${esc(t("noFb"))}</div>`}
                 <div style="display:flex;gap:8px;margin-top:8px;">
                   <select id="add-fb-${group}" class="clean" style="height:28px;font-size:12px;">
-                    ${availToAdd.length ? availToAdd.map(r => `<option value="${esc(r.route_id)}">[${esc(_channelShort(r))}] ${esc(r.model)}</option>`).join("") : `<option value="">已包含全部路线</option>`}
+                    ${availToAdd.length ? availToAdd.map(r => `<option value="${esc(r.route_id)}">[${esc(_channelShort(r))}] ${esc(r.model)}</option>`).join("") : `<option value="">${esc(t("allIncluded"))}</option>`}
                   </select>
-                  <button class="btn-secondary" style="height:28px;" ${availToAdd.length ? "" : "disabled"} onclick="window._addFb('${group}','${seat}')">+ 添加替补</button>
+                  <button class="btn-secondary" style="height:28px;" ${availToAdd.length ? "" : "disabled"} onclick="window._addFb('${group}','${seat}')">${esc(t("addFb"))}</button>
                 </div>
               </div>` : ""}
           </div>
 
           <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:11px;padding-top:9px;border-top:1px solid var(--border-hairline);">
-            <button class="btn-tertiary" onclick="window._closeGlobalEditor()">收起</button>
-            <button class="btn-primary" onclick="window._saveChains('${group}')">保存为全局默认</button>
+            <button class="btn-tertiary" onclick="window._closeGlobalEditor()">${esc(t("collapse"))}</button>
+            <button class="btn-primary" onclick="window._saveChains('${group}')">${esc(t("saveGlobal"))}</button>
           </div>
         </div>`;
     }
@@ -1002,58 +1225,48 @@
       const usableRoutes = ((d && d.routes) || []).filter(r => r.usable);
       const byRouteId = new Map(usableRoutes.map(r => [r.route_id, r]));
 
-      const councilSlots = [
-        { key: "analyst_a", label: "A 评审" },
-        { key: "analyst_b", label: "B 评审" },
-        { key: "analyst_c", label: "C 评审" },
-        { key: "decision", label: "D 最终综合决策" },
-      ];
-      const roleSlots = [
-        { key: "architect", label: "1 架构设计" },
-        { key: "implementer", label: "2 编码实现" },
-        { key: "verifier", label: "3 跨家族验收" },
-      ];
-      const councilDraft = _ensureDraftGroup(d, "council_chains", councilSlots);
-      const roleDraft = _ensureDraftGroup(d, "role_chains", roleSlots);
+      const councilKeys = ["analyst_a", "analyst_b", "analyst_c", "decision"];
+      const roleKeys = ["architect", "implementer", "verifier"];
+      const councilDraft = _ensureDraftGroup(d, "council_chains", councilKeys);
+      const roleDraft = _ensureDraftGroup(d, "role_chains", roleKeys);
       const eg = state.editingGlobal;
       const skipC = state.globalSkipC;
-      const labelMap = Object.fromEntries(councilSlots.concat(roleSlots).map(s => [s.key, s.label]));
 
       return `
         <div class="shell">
           <div class="hdr" style="margin-bottom:16px;">
             <strong style="font-size:16.5px;">HarnessGrid <span style="font-size:11.5px;color:var(--text-muted);font-weight:400;">v${esc(d.version || "0.2.0")}</span></strong>
             <div class="seg">
-              <button class="${state.consoleTab === "rosters" ? "active" : ""}" onclick="window._setTab('rosters')">默认排班</button>
-              <button class="${state.consoleTab === "pool" ? "active" : ""}" onclick="window._setTab('pool')">算力与额度</button>
+              <button class="${state.consoleTab === "rosters" ? "active" : ""}" onclick="window._setTab('rosters')">${esc(t("tabRosters"))}</button>
+              <button class="${state.consoleTab === "pool" ? "active" : ""}" onclick="window._setTab('pool')">${esc(t("tabPool"))}</button>
             </div>
-            <div style="display:flex;gap:6px;">
-              <button class="btn-secondary" onclick="window._refreshConsole()">刷新配置</button>
-              <button class="btn-secondary" onclick="window._smokeSub()">健康探活 (仅订阅)</button>
+            <div style="display:flex;align-items:center;gap:6px;">
+              ${renderLangButton()}
+              <button class="btn-secondary" onclick="window._refreshConsole()">${esc(t("refreshCfg"))}</button>
+              <button class="btn-secondary" onclick="window._smokeSub()">${esc(t("smokeBtn"))}</button>
             </div>
           </div>
           ${state.smokeText ? `<div class="card pad" style="margin-bottom:14px;font-size:12px;">${esc(state.smokeText)}</div>` : ""}
 
           ${state.consoleTab === "rosters" ? `
-            <!-- Block 1: Council Decision -->
             <div class="card pad" style="margin-bottom:16px;">
               <div class="section-hdr">
-                <div class="section-title">并行评审 <span class="mono" style="font-size:11.5px;color:var(--text-muted);font-weight:500;">council_decision</span></div>
+                <div class="section-title">${esc(t("councilTitle"))} <span class="mono" style="font-size:11.5px;color:var(--text-muted);font-weight:500;">council_decision</span></div>
                 <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
-                  <div class="mini-seg" title="切换默认并行人数">
-                    <button class="${skipC ? "active" : ""}" onclick="window._globalSetSkipC(true)">2 席 (A+B)</button>
-                    <button class="${!skipC ? "active" : ""}" onclick="window._globalSetSkipC(false)">3 席 (A+B+C)</button>
+                  <div class="mini-seg">
+                    <button class="${skipC ? "active" : ""}" onclick="window._globalSetSkipC(true)">${esc(t("seats2"))}</button>
+                    <button class="${!skipC ? "active" : ""}" onclick="window._globalSetSkipC(false)">${esc(t("seats3"))}</button>
                   </div>
-                  <span class="section-sub">点击任意席位卡片调整</span>
+                  <span class="section-sub">${esc(t("clickSeatHint"))}</span>
                 </div>
               </div>
 
-              <div class="topo-label">并行独立分析（${skipC ? "2 席同时盲审，已去掉 C 席" : "3 席同时盲审，互不可见"}）</div>
+              <div class="topo-label">${esc(skipC ? t("parallelGlobal2") : t("parallelGlobal3"))}</div>
               <div class="parallel-grid">
                 ${["analyst_a", "analyst_b"].map(k => {
                   const ch = councilDraft[k] || [];
                   return renderSeatCard({
-                    label: labelMap[k],
+                    label: seatLabel(k),
                     routeObj: _resolveRouteEntry(ch[0], byRouteId, usableRoutes),
                     isSelected: eg && eg.group === "council_chains" && eg.seat === k,
                     onClick: `window._openGlobalSeat('council_chains','${k}')`,
@@ -1062,12 +1275,12 @@
                 }).join("")}
                 ${skipC ? `
                   <button class="ghost-seat" onclick="window._globalSetSkipC(false)">
-                    <span style="font-size:12.5px;font-weight:600;">+ 启用 C 评审</span>
-                    <span style="font-size:11px;">当前仅 A + B 并行，点此恢复第 3 视角</span>
+                    <span style="font-size:12.5px;font-weight:600;">${esc(t("enableC"))}</span>
+                    <span style="font-size:11px;">${esc(t("enableCSub"))}</span>
                   </button>` : (() => {
                   const ch = (councilDraft.analyst_c || []).filter(x => x !== SKIP_SENTINEL);
                   return renderSeatCard({
-                    label: labelMap.analyst_c,
+                    label: seatLabel("analyst_c"),
                     routeObj: _resolveRouteEntry(ch[0], byRouteId, usableRoutes) || usableRoutes[0],
                     isSelected: eg && eg.group === "council_chains" && eg.seat === "analyst_c",
                     onClick: `window._openGlobalSeat('council_chains','analyst_c')`,
@@ -1076,12 +1289,12 @@
                 })()}
               </div>
 
-              <div class="fanin-connector">↓ 汇总${skipC ? "两方" : "三方"}独立报告</div>
+              <div class="fanin-connector">${esc(skipC ? t("faninGlobal2") : t("faninGlobal3"))}</div>
 
               ${(() => {
                 const ch = councilDraft.decision || [];
                 return renderSeatCard({
-                  label: labelMap.decision,
+                  label: seatLabel("decision"),
                   routeObj: _resolveRouteEntry(ch[0], byRouteId, usableRoutes),
                   isSelected: eg && eg.group === "council_chains" && eg.seat === "decision",
                   onClick: `window._openGlobalSeat('council_chains','decision')`,
@@ -1090,56 +1303,54 @@
                 });
               })()}
 
-              ${eg && eg.group === "council_chains" ? renderGlobalSeatEditor(d, "council_chains", eg.seat, labelMap[eg.seat]) : ""}
+              ${eg && eg.group === "council_chains" ? renderGlobalSeatEditor(d, "council_chains", eg.seat) : ""}
             </div>
 
-            <!-- Block 2: Dev & General Pipeline -->
             <div class="card pad" style="margin-bottom:16px;">
               <div class="section-hdr">
-                <div class="section-title">研发与通用流程 <span class="mono" style="font-size:11.5px;color:var(--text-muted);font-weight:500;">code_strict · app_builder · research_ops</span></div>
-                <span class="section-sub">点击任意环节调整</span>
+                <div class="section-title">${esc(t("devFlowTitle"))} <span class="mono" style="font-size:11.5px;color:var(--text-muted);font-weight:500;">code_strict · app_builder · research_ops</span></div>
+                <span class="section-sub">${esc(t("clickStageHint"))}</span>
               </div>
 
               <div class="pipeline-grid">
-                ${roleSlots.map((s, idx) => {
-                  const ch = roleDraft[s.key] || [];
+                ${roleKeys.map((k, idx) => {
+                  const ch = roleDraft[k] || [];
                   const card = renderSeatCard({
-                    label: s.label,
+                    label: seatLabel(k),
                     routeObj: _resolveRouteEntry(ch[0], byRouteId, usableRoutes),
-                    isSelected: eg && eg.group === "role_chains" && eg.seat === s.key,
-                    onClick: `window._openGlobalSeat('role_chains','${s.key}')`,
+                    isSelected: eg && eg.group === "role_chains" && eg.seat === k,
+                    onClick: `window._openGlobalSeat('role_chains','${k}')`,
                     fallbackCount: Math.max(0, ch.length - 1),
                   });
-                  return idx < roleSlots.length - 1 ? card + `<div class="pipe-arrow">→</div>` : card;
+                  return idx < roleKeys.length - 1 ? card + `<div class="pipe-arrow">→</div>` : card;
                 }).join("")}
               </div>
 
-              ${eg && eg.group === "role_chains" ? renderGlobalSeatEditor(d, "role_chains", eg.seat, labelMap[eg.seat]) : ""}
+              ${eg && eg.group === "role_chains" ? renderGlobalSeatEditor(d, "role_chains", eg.seat) : ""}
             </div>
 
-            <!-- Block 3: Global Guardrails -->
-            <div style="font-size:12px;font-weight:600;color:var(--text-secondary);margin:0 0 8px 4px;">全局路由护栏</div>
+            <div style="font-size:12px;font-weight:600;color:var(--text-secondary);margin:0 0 8px 4px;">${esc(t("guardrailsTitle"))}</div>
             <div class="card" style="margin-bottom:16px;">
               <div class="row">
                 <div>
-                  <div style="font-weight:500;">包月订阅优先，按量 API 垫底</div>
+                  <div style="font-weight:500;">${esc(t("subFirstTitle"))}</div>
                   <div style="font-size:12px;color:var(--text-secondary);">prefer_subscription_over_metered</div>
                 </div>
                 <label class="toggle"><input type="checkbox" ${routing.prefer_subscription_over_metered ? "checked" : ""} onchange="window._patchBool('prefer_subscription_over_metered', this.checked)" /><span></span></label>
               </div>
               <div class="row">
                 <div>
-                  <div style="font-weight:500;">校验席强制跨家族隔离</div>
+                  <div style="font-weight:500;">${esc(t("crossFamTitle"))}</div>
                   <div style="font-size:12px;color:var(--text-secondary);">enforce_cross_family_review</div>
                 </div>
                 <label class="toggle"><input type="checkbox" ${routing.enforce_cross_family_review ? "checked" : ""} onchange="window._patchBool('enforce_cross_family_review', this.checked)" /><span></span></label>
               </div>
               <div class="row">
                 <div>
-                  <div style="font-weight:500;">全局家族替补优先级</div>
-                  <div style="font-size:12px;color:var(--text-secondary);">${esc(fams.join(" → ") || "自动默认")}</div>
+                  <div style="font-weight:500;">${esc(t("famOrderTitle"))}</div>
+                  <div style="font-size:12px;color:var(--text-secondary);">${esc(fams.join(" → ") || t("autoDefault"))}</div>
                 </div>
-                <button class="btn-tertiary" onclick="window._toggleFamOrder()">${state.famOrderOpen ? "收起 ▾" : "调整顺序 ▸"}</button>
+                <button class="btn-tertiary" onclick="window._toggleFamOrder()">${esc(state.famOrderOpen ? t("collapseUp") : t("adjustOrder"))}</button>
               </div>
               ${state.famOrderOpen ? `
                 <div class="drawer">
@@ -1150,16 +1361,15 @@
                         <button class="icon-btn" ${idx === 0 ? "disabled" : ""} onclick="window._moveFam(${idx},-1)">↑</button>
                         <button class="icon-btn" ${idx === fams.length - 1 ? "disabled" : ""} onclick="window._moveFam(${idx},1)">↓</button>
                       </div>
-                    </div>`).join("") || `<div style="font-size:12px;color:var(--text-muted);">未配置 preferred_families</div>`}
+                    </div>`).join("") || `<div style="font-size:12px;color:var(--text-muted);">${esc(t("noFamCfg"))}</div>`}
                 </div>` : ""}
             </div>` : `
-            <!-- Tab 2: Pool & Budgets -->
             <div class="card" style="margin-bottom:16px;">
               ${budgets.map(b => `
                 <div class="row">
                   <div><strong>${esc(b.account_id)}</strong> (${esc(b.currency)})</div>
-                  <div class="mono" style="font-size:12px;">已结算 ${b.settled} + 预留 ${b.reserved} / 上限 ${b.daily_budget ?? "∞"}</div>
-                </div>`).join("") || `<div class="row" style="color:var(--text-muted);">当前无按量 API 计费账号</div>`}
+                  <div class="mono" style="font-size:12px;">${esc(t("budgetLine", { s: b.settled, r: b.reserved, c: b.daily_budget ?? "∞" }))}</div>
+                </div>`).join("") || `<div class="row" style="color:var(--text-muted);">${esc(t("noMeteredAcc"))}</div>`}
             </div>
             <div class="card" style="margin-bottom:16px;">
               ${accounts.map(a => `
@@ -1169,10 +1379,10 @@
                     <div>
                       <div style="font-weight:600;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
                         <span>${esc(a.channel_label || a.account_id)}</span>
-                        ${a.kind === "metered_api" ? `<span class="billing-chip">按量</span>` : `<span class="auto-badge">订阅</span>`}
+                        ${a.kind === "metered_api" ? `<span class="billing-chip">${esc(t("metered"))}</span>` : `<span class="auto-badge">${esc(t("subscription"))}</span>`}
                         <span style="font-size:11px;font-weight:400;color:var(--text-muted);">${esc(a.account_id)} · ${esc(a.harness)}</span>
                       </div>
-                      <div style="font-size:11.5px;color:var(--text-secondary);margin-top:2px;">${esc((a.models || []).join(" · ") || "未指定模型")}</div>
+                      <div style="font-size:11.5px;color:var(--text-secondary);margin-top:2px;">${esc((a.models || []).join(" · ") || t("noModelsCfg"))}</div>
                     </div>
                   </div>
                   <label class="toggle"><input type="checkbox" ${a.enabled ? "checked" : ""} onchange="window._toggleAcc('${esc(a.account_id)}', this.checked)" /><span></span></label>
@@ -1181,7 +1391,7 @@
 
           <div class="card">
             <div class="row" style="cursor:pointer;" onclick="window._toggleExpert()">
-              <span style="font-size:12.5px;color:var(--text-secondary);">${state.expertOpen ? "▾" : "▸"} 高级与底层配置（config.toml 只读预览 · 备份）</span>
+              <span style="font-size:12.5px;color:var(--text-secondary);">${state.expertOpen ? "▾" : "▸"} ${esc(t("expertTitle"))}</span>
               <span class="mono" style="font-size:11px;color:var(--text-muted);">etag: ${esc(d.config_etag || "-")}</span>
             </div>
             ${state.expertOpen ? `<div class="drawer"><pre class="code">${esc(d.config_toml_redacted || "")}</pre></div>` : ""}
@@ -1199,11 +1409,15 @@
       bridge.scheduleSizeReport();
     }
 
-    // --- Plan Card Handlers ---
-    window._planSeat = (sid) => {
-      state.editingPlanSeat = state.editingPlanSeat === sid ? null : sid;
+    window._toggleLang = () => {
+      state.lang = state.lang === "zh" ? "en" : "zh";
+      document.documentElement.lang = state.lang === "zh" ? "zh-CN" : "en";
+      try { localStorage.setItem("hgrid_lang", state.lang); } catch (_) {}
       render();
     };
+
+    // --- Plan Card Handlers ---
+    window._planSeat = (sid) => { state.editingPlanSeat = state.editingPlanSeat === sid ? null : sid; render(); };
     window._planCloseSeat = () => { state.editingPlanSeat = null; render(); };
     window._planSetSkipC = (skip) => {
       state.planSkipC = !!skip;
@@ -1211,7 +1425,6 @@
         delete state.planPins.analyst_c;
         if (state.editingPlanSeat === "analyst_c") state.editingPlanSeat = null;
       } else {
-        // If global default skipped C, ensure we pick a usable route when user re-enables C for this run
         const allRoster = (state.data && state.data.roster) || [];
         const cItem = allRoster.find(r => r.stage_id === "analyst_c");
         if (cItem && cItem.skipped && !state.planPins.analyst_c) {
@@ -1243,7 +1456,7 @@
       state.planSkipC = Boolean(cItem && cItem.skipped);
       state.editingPlanSeat = null;
       render();
-      showToast("已恢复默认排班");
+      showToast(t("toastReset"));
     };
     window._planExecute = async (planId) => {
       state.planExecuting = true;
@@ -1255,8 +1468,7 @@
           submitPins.analyst_c = SKIP_SENTINEL;
         }
         const res = await bridge.callTool("hgrid_ui_execute_plan", {
-          plan_id: planId,
-          pinned_routes: submitPins,
+          plan_id: planId, pinned_routes: submitPins,
         });
         state.planExecuting = false;
         if (res && res.task_id) {
@@ -1278,20 +1490,20 @@
           state.view = "run";
           render();
           startPolling(res.task_id, 0);
-          showToast("已启动任务 " + res.task_id + "（后台独立进程运行中）");
+          showToast(t("toastStarted", { id: res.task_id }));
         } else {
-          showToast("启动失败（请重新选择路线）: " + ((res && res.error) || "unknown"));
+          showToast(t("toastStartFail", { err: (res && res.error) || "unknown" }));
           render();
         }
       } catch (err) {
         state.planExecuting = false;
-        showToast("启动异常: " + err.message);
+        showToast(t("toastStartFail", { err: err.message }));
         render();
       }
     };
 
     // --- Global Console Handlers ---
-    window._setTab = (t) => { state.consoleTab = t; render(); };
+    window._setTab = (tname) => { state.consoleTab = tname; render(); };
     window._toggleExpert = () => { state.expertOpen = !state.expertOpen; render(); };
     window._toggleFamOrder = () => { state.famOrderOpen = !state.famOrderOpen; render(); };
     window._moveFam = (idx, delta) => {
@@ -1301,7 +1513,7 @@
       if (target < 0 || target >= arr.length) return;
       [arr[idx], arr[target]] = [arr[target], arr[idx]];
       state.data.routing.preferred_families = arr;
-      patchConfig({ preferred_families: arr }, "全局家族优先级");
+      patchConfig({ preferred_families: arr }, t("famOrderTitle"));
     };
     window._openGlobalSeat = (group, seat) => {
       if (state.editingGlobal && state.editingGlobal.group === group && state.editingGlobal.seat === seat) {
@@ -1330,7 +1542,7 @@
       if (state.data && state.data.routing) {
         state.data.routing.council_chains = JSON.parse(JSON.stringify(payload));
       }
-      await patchConfig({ council_chains: payload }, skip ? "并行评审改用 2 席 (A+B)" : "并行评审恢复 3 席 (A+B+C)");
+      await patchConfig({ council_chains: payload }, skip ? t("seats2") : t("seats3"));
     };
     window._setPrimaryChannel = (group, slot, chKey) => {
       state.consoleChannelOverride[`${group}:${slot}`] = chKey;
@@ -1377,7 +1589,7 @@
       if (state.data && state.data.routing) {
         state.data.routing[group] = JSON.parse(JSON.stringify(payload));
       }
-      await patchConfig({ [group]: payload }, group === "council_chains" ? "并行评审默认排班" : "研发角色默认排班");
+      await patchConfig({ [group]: payload }, group === "council_chains" ? t("councilTitle") : t("devFlowTitle"));
       state.editingGlobal = null;
       render();
     };
@@ -1392,10 +1604,10 @@
           const cCfg = (snap.routing && snap.routing.council_chains && snap.routing.council_chains.analyst_c) || [];
           state.globalSkipC = cCfg.length === 1 && cCfg[0] === SKIP_SENTINEL;
           render();
-          showToast("已刷新最新渠道与模型配置");
+          showToast(t("toastRefreshed"));
         }
       } catch (err) {
-        showToast("刷新失败: " + err.message);
+        showToast("Refresh failed: " + err.message);
       }
     };
     window._loadArt = (tid, art) => loadArtifact(tid, art);
@@ -1406,19 +1618,22 @@
     };
     window._toggleAcc = (id, v) => patchConfig({ account_enabled: { [id]: v } }, id);
     window._smokeSub = async () => {
-      state.smokeText = "正在探活包月订阅线路…"; render();
+      state.smokeText = t("smokeRunning"); render();
       try {
         const res = await bridge.callTool("hgrid_ui_run_smoke", { scope: "subscription_only" });
         const items = (res.results || []).map(r => `${r.ok ? "✓" : "✕"} ${r.route_id} (${r.latency_ms || 0}ms)`).join(" · ");
-        state.smokeText = items || "未发现可探活订阅路线";
+        state.smokeText = items || t("smokeEmpty");
       } catch (err) {
-        state.smokeText = "探活失败: " + err.message;
+        state.smokeText = "Smoke failed: " + err.message;
       }
       render();
     };
     window._sendSummary = async (tid) => {
-      const ok = await bridge.sendMessage("请基于 HarnessGrid 任务 " + tid + " 的终审结论继续下一步。");
-      showToast(ok ? "已发送摘要到当前对话" : "当前全屏模式不支持发送对话消息");
+      const msg = state.lang === "zh"
+        ? "请基于 HarnessGrid 任务 " + tid + " 的终审结论继续下一步。"
+        : "Please continue the next step based on HarnessGrid task " + tid + "'s final decision.";
+      const ok = await bridge.sendMessage(msg);
+      showToast(ok ? t("toastSummaryOk") : t("toastSummaryNo"));
     };
 
     bridge.onToolResult = (res) => {
@@ -1439,16 +1654,12 @@
       state.data = sc;
       state.view = sc.view || (sc.task_id ? "run" : "console");
       render();
-      if (sc.task_id && sc.status === "running") {
-        startPolling(sc.task_id, sc.last_seq || 0);
-      }
+      if (sc.task_id && sc.status === "running") startPolling(sc.task_id, sc.last_seq || 0);
     };
 
     if (typeof ResizeObserver !== "undefined") {
       const rootEl = document.getElementById("root");
-      if (rootEl) {
-        new ResizeObserver(() => bridge.scheduleSizeReport()).observe(rootEl);
-      }
+      if (rootEl) new ResizeObserver(() => bridge.scheduleSizeReport()).observe(rootEl);
     }
 
     (async () => {
