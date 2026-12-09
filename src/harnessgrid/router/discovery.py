@@ -129,6 +129,59 @@ def _probe_binary(names: Sequence[str]) -> dict[str, Any]:
     return {"installed": False, "binary": None, "version": ""}
 
 
+def parse_grok_models_output(text: str) -> list[str]:
+    """Parse `grok models` stdout into a clean deduplicated list of selectable model IDs."""
+    models: list[str] = []
+    seen: set[str] = set()
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or not (line.startswith("- ") or line.startswith("* ")):
+            continue
+        token = line[2:].strip().split()[0] if line[2:].strip() else ""
+        if not token or token == "default":
+            continue
+        if token not in seen:
+            seen.add(token)
+            models.append(token)
+    return models
+
+
+def discover_live_models(harness: str, *, timeout: int = 8) -> dict[str, Any]:
+    """Query a local CLI harness for its live available model list (zero LLM tokens)."""
+    harness_key = harness.strip().lower()
+    if harness_key == "grok":
+        binary = _probe_binary(HARNESS_BINARIES.get("grok", ("grok",))).get("binary")
+        if not binary:
+            return {"supported": True, "ok": False, "source": "cli_live", "models": [], "error": "binary_not_found"}
+        try:
+            proc = subprocess.run(
+                [binary, "models"],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+            parsed = parse_grok_models_output(proc.stdout or "")
+            return {
+                "supported": True,
+                "ok": proc.returncode == 0 and bool(parsed),
+                "source": "cli_live",
+                "models": parsed,
+                "error": None if parsed else (proc.stderr.strip()[:160] or "empty_model_list"),
+            }
+        except (OSError, subprocess.SubprocessError) as exc:
+            return {"supported": True, "ok": False, "source": "cli_live", "models": [], "error": str(exc)[:160]}
+
+    fallback = list(DEFAULT_HARNESS_MODELS.get(harness_key, ()))
+    return {
+        "supported": False,
+        "ok": True,
+        "source": "builtin_fallback",
+        "models": fallback,
+        "error": None,
+    }
+
+
 def probe_local_harnesses(
     adapters: Mapping[str, HarnessAdapter] | None = None,
 ) -> dict[str, dict[str, Any]]:

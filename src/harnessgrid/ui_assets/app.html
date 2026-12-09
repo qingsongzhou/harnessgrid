@@ -277,6 +277,20 @@
       border: 1px solid var(--border-hairline); font-family: var(--mono); font-size: 11.5px;
       white-space: pre-wrap; word-break: break-word; max-height: 260px; overflow-y: auto;
     }
+    .model-grid {
+      display: grid; grid-template-columns: repeat(auto-fill, minmax(175px, 1fr)); gap: 6px;
+      margin: 8px 0 10px; max-height: 210px; overflow-y: auto;
+    }
+    .model-opt {
+      display: flex; align-items: center; gap: 6px; padding: 5px 8px; border-radius: 7px;
+      background: var(--bg-surface); border: 1px solid var(--border-hairline);
+      font-size: 11.5px; cursor: pointer;
+    }
+    .model-opt:hover { border-color: var(--border-strong); }
+    .new-pill {
+      font-size: 9.5px; font-weight: 700; padding: 0 4px; border-radius: 4px;
+      background: var(--accent-soft); color: var(--accent); margin-left: auto;
+    }
     .toast {
       position: fixed; right: 16px; bottom: 16px; background: var(--text-primary); color: var(--bg-surface);
       padding: 8px 13px; border-radius: 8px; font-size: 12px; display: none; z-index: 99; box-shadow: var(--shadow-md);
@@ -358,6 +372,12 @@
         noMeteredAcc: "当前无按量 API 计费账号",
         budgetLine: "已结算 {s} + 预留 {r} / 上限 {c}",
         noModelsCfg: "未指定模型",
+        syncModelsBtn: "同步模型",
+        syncingModels: "探测中…",
+        syncLiveHint: "已从本地 CLI 探测到 {total} 个可用模型（新增 {n} 个），勾选要展示在排班中的模型：",
+        syncFallbackHint: "该 CLI 暂不支持动态列表，以下为当前已配与内置模型（可勾选保存）：",
+        saveCheckedModels: "保存勾选模型",
+        selectAllNew: "全部勾选",
         expertTitle: "高级与底层配置（config.toml 只读预览 · 备份）",
         applyBtn: "✓ Apply 采纳",
         rollbackBtn: "Rollback",
@@ -461,6 +481,12 @@
         noMeteredAcc: "No metered API accounts configured",
         budgetLine: "Settled {s} + Reserved {r} / Cap {c}",
         noModelsCfg: "No models listed",
+        syncModelsBtn: "Sync Models",
+        syncingModels: "Syncing...",
+        syncLiveHint: "Discovered {total} live CLI models ({n} new). Check the models to expose in rosters:",
+        syncFallbackHint: "This CLI has no live list command; showing configured & built-in models:",
+        saveCheckedModels: "Save Selected",
+        selectAllNew: "Select All",
         expertTitle: "Advanced & Raw Config (redacted config.toml · backups)",
         applyBtn: "✓ Apply Changes",
         rollbackBtn: "Rollback",
@@ -632,6 +658,7 @@
       draftChains: {},
       globalSkipC: false,
       consoleChannelOverride: {},
+      syncPanel: null, // { account_id, loading, supported, source, discovered_models, new_models, selected: Set }
       smokeText: "",
       activeArtifact: "decision",
       artifactCache: {},
@@ -1372,21 +1399,54 @@
                 </div>`).join("") || `<div class="row" style="color:var(--text-muted);">${esc(t("noMeteredAcc"))}</div>`}
             </div>
             <div class="card" style="margin-bottom:16px;">
-              ${accounts.map(a => `
-                <div class="row">
-                  <div style="display:flex;align-items:flex-start;gap:9px;">
-                    <span class="dot ${a.enabled ? _channelDot(a) : "dot-muted"}" style="margin-top:6px;"></span>
-                    <div>
-                      <div style="font-weight:600;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-                        <span>${esc(a.channel_label || a.account_id)}</span>
-                        ${a.kind === "metered_api" ? `<span class="billing-chip">${esc(t("metered"))}</span>` : `<span class="auto-badge">${esc(t("subscription"))}</span>`}
-                        <span style="font-size:11px;font-weight:400;color:var(--text-muted);">${esc(a.account_id)} · ${esc(a.harness)}</span>
+              ${accounts.map(a => {
+                const sp = state.syncPanel && state.syncPanel.account_id === a.account_id ? state.syncPanel : null;
+                return `
+                  <div class="row" style="flex-direction:column;align-items:stretch;gap:8px;">
+                    <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;">
+                      <div style="display:flex;align-items:flex-start;gap:9px;min-width:0;">
+                        <span class="dot ${a.enabled ? _channelDot(a) : "dot-muted"}" style="margin-top:6px;"></span>
+                        <div style="min-width:0;">
+                          <div style="font-weight:600;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                            <span>${esc(a.channel_label || a.account_id)}</span>
+                            ${a.kind === "metered_api" ? `<span class="billing-chip">${esc(t("metered"))}</span>` : `<span class="auto-badge">${esc(t("subscription"))}</span>`}
+                            <span style="font-size:11px;font-weight:400;color:var(--text-muted);">${esc(a.account_id)} · ${esc(a.harness)}</span>
+                          </div>
+                          <div style="font-size:11.5px;color:var(--text-secondary);margin-top:2px;">${esc((a.models || []).join(" · ") || t("noModelsCfg"))}</div>
+                        </div>
                       </div>
-                      <div style="font-size:11.5px;color:var(--text-secondary);margin-top:2px;">${esc((a.models || []).join(" · ") || t("noModelsCfg"))}</div>
+                      <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
+                        ${a.enabled ? `<button class="btn-secondary" style="height:26px;font-size:11.5px;" onclick="window._syncChannelModels('${esc(a.account_id)}')">${esc(sp && sp.loading ? t("syncingModels") : t("syncModelsBtn"))}</button>` : ""}
+                        <label class="toggle"><input type="checkbox" ${a.enabled ? "checked" : ""} onchange="window._toggleAcc('${esc(a.account_id)}', this.checked)" /><span></span></label>
+                      </div>
                     </div>
-                  </div>
-                  <label class="toggle"><input type="checkbox" ${a.enabled ? "checked" : ""} onchange="window._toggleAcc('${esc(a.account_id)}', this.checked)" /><span></span></label>
-                </div>`).join("")}
+                    ${sp && !sp.loading ? `
+                      <div class="inline-editor" style="margin-top:2px;">
+                        <div style="font-size:11.5px;color:var(--text-secondary);margin-bottom:6px;">
+                          ${esc(sp.supported ? t("syncLiveHint", { total: sp.discovered_models.length, n: sp.new_models.length }) : t("syncFallbackHint"))}
+                        </div>
+                        <div class="model-grid">
+                          ${sp.discovered_models.map(m => {
+                            const checked = sp.selected.has(m);
+                            const isNew = sp.new_models.includes(m);
+                            return `
+                              <label class="model-opt">
+                                <input type="checkbox" ${checked ? "checked" : ""} onchange="window._toggleSyncModel('${esc(m)}', this.checked)" />
+                                <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(m)}">${esc(m)}</span>
+                                ${isNew ? `<span class="new-pill">NEW</span>` : ""}
+                              </label>`;
+                          }).join("")}
+                        </div>
+                        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+                          <button class="btn-tertiary" onclick="window._syncSelectAll()">${esc(t("selectAllNew"))}</button>
+                          <div style="display:flex;gap:8px;">
+                            <button class="btn-tertiary" onclick="window._closeSyncPanel()">${esc(t("collapse"))}</button>
+                            <button class="btn-primary" style="height:28px;font-size:12px;" onclick="window._saveSyncedModels('${esc(a.account_id)}')">${esc(t("saveCheckedModels"))}</button>
+                          </div>
+                        </div>
+                      </div>` : ""}
+                  </div>`;
+              }).join("")}
             </div>`}
 
           <div class="card">
@@ -1617,6 +1677,52 @@
       patchConfig({ [k]: v }, k);
     };
     window._toggleAcc = (id, v) => patchConfig({ account_enabled: { [id]: v } }, id);
+    window._syncChannelModels = async (accId) => {
+      state.syncPanel = { account_id: accId, loading: true, supported: false, discovered_models: [], new_models: [], selected: new Set() };
+      render();
+      try {
+        const res = await bridge.callTool("hgrid_ui_sync_models", { account_id: accId });
+        if (res && (res.discovered_models || res.ok)) {
+          state.syncPanel = {
+            account_id: accId,
+            loading: false,
+            supported: Boolean(res.supported),
+            source: res.source || "builtin_fallback",
+            discovered_models: res.discovered_models || [],
+            new_models: res.new_models || [],
+            selected: new Set(res.configured_models || []),
+          };
+        } else {
+          state.syncPanel = null;
+          showToast("Sync failed: " + ((res && res.error) || "unknown"));
+        }
+      } catch (err) {
+        state.syncPanel = null;
+        showToast("Sync error: " + err.message);
+      }
+      render();
+    };
+    window._toggleSyncModel = (model, checked) => {
+      if (!state.syncPanel) return;
+      if (checked) state.syncPanel.selected.add(model);
+      else state.syncPanel.selected.delete(model);
+    };
+    window._syncSelectAll = () => {
+      if (!state.syncPanel) return;
+      state.syncPanel.discovered_models.forEach(m => state.syncPanel.selected.add(m));
+      render();
+    };
+    window._closeSyncPanel = () => { state.syncPanel = null; render(); };
+    window._saveSyncedModels = async (accId) => {
+      if (!state.syncPanel || state.syncPanel.account_id !== accId) return;
+      const chosen = state.syncPanel.discovered_models.filter(m => state.syncPanel.selected.has(m));
+      if (!chosen.length) { showToast("Select at least 1 model"); return; }
+      const ok = await patchConfig({ account_models: { [accId]: chosen } }, accId);
+      if (ok) {
+        state.syncPanel = null;
+        await window._refreshConsole();
+      }
+    };
     window._smokeSub = async () => {
       state.smokeText = t("smokeRunning"); render();
       try {
