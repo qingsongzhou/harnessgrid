@@ -44,7 +44,7 @@ TOOLS_MANIFEST: list[dict[str, Any]] = [
     },
     {
         "name": "hgrid_plan",
-        "description": "Preview the default collaboration roster & fallback models before running (renders an interactive Pre-run Plan Card where the user can tweak single-run models or click Run with zero LLM tokens).",
+        "description": "DEFAULT FIRST STEP for all HarnessGrid tasks in UI hosts. ALWAYS call hgrid_plan FIRST (instead of hgrid_run) to render the interactive Pre-run Plan Card showing the default collaboration roster & fallback models, so the user can tweak single-run models or click Run with zero LLM tokens.",
         "inputSchema": {
             "type": "object",
             "required": ["goal", "workspace_path"],
@@ -68,7 +68,7 @@ TOOLS_MANIFEST: list[dict[str, Any]] = [
     },
     {
         "name": "hgrid_run",
-        "description": "Run a quota-aware, contract-gated multi-harness workflow (code_strict, app_builder, research_ops, or parallel A/B/C->D council_decision).",
+        "description": "DIRECT RUN ONLY (skips Pre-run Plan Card). Do NOT call hgrid_run directly on a normal user request — ALWAYS call hgrid_plan first so the user can confirm/tweak the model roster on the card. Only call hgrid_run directly if the user explicitly says '直接跑 / 不用确认 / skip preview / run immediately', or in non-UI CLI hosts.",
         "inputSchema": {
             "type": "object",
             "required": ["goal", "workspace_path"],
