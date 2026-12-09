@@ -91,8 +91,10 @@ HarnessGrid 核心运行时基于 **零第三方依赖的纯 Python `>=3.11` 标
   - 基于 SQLite WAL 模式与 `BEGIN IMMEDIATE` 事务按计费域共享按量 API 日消费上限；并发预留严格防超支，状态库异常时直接拒绝付费调用，绝不归零放行。
 - **零明文密钥边界（Secret URI）**：
   - 配置文件禁止明文 API Key，运行时日志与产物全程经过密钥脱敏拦截；凭据仅在子进程调用瞬间通过 `op://`（1Password）、`env://`、`file://`、`cmd://` 延迟解析。
-- **协议优先的开放接入面**：
-  - 原生提供 CLI（`hgrid`）、零依赖 JSON-RPC 2.0 `stdio` MCP Server（`hgrid mcp`）、带 Bearer Token 与 Origin CSRF 校验的本地 HTTP + SSE 守护进程（`hgrid serve`），以及一键挂载统一 Skill 的 `hgrid connect`。
+- **协议优先的开放接入面 + 内置可视化 MCP App 控制台（SEP-1865）**：
+  - 原生提供 CLI（`hgrid`）、零依赖 JSON-RPC 2.0 `stdio` MCP Server（`hgrid mcp`，内置零 Node.js 依赖的 **SEP-1865 MCP App 交互界面** `ui://harnessgrid/app.html`）、带 Bearer Token 与 Origin CSRF 校验的本地 HTTP + SSE 守护进程（`hgrid serve`），以及一键安装 Skill 与可视化插件的 `hgrid connect --target all`。
+  - **发车前排班确认卡（`hgrid_plan`）**：在支持 MCP App 的宿主中发起任务前，对话内自动弹出可视化拓扑确认卡（支持 **2 席 `A+B → D` / 3 席 `A+B+C → D`** 一键切换，或 `设计 → 实现 → 验收` 流水线）。点击任意席位卡片即可按 **「渠道（订阅/按量）→ 模型」** 两级微调（仅对本次生效、不污染全局配置），点击 **`▶ 立即执行`** 直接通过脱离式后台子进程（`hgrid worker`）**零 Token 启动**。
+  - **外科手术式 TOML 配置修补器（`ControlService`）**：全屏控制台对默认排班、2/3 席切换、渠道开关与家族优先级的修改，均经过 `flock` + `etag` 乐观锁、白名单字段校验、`tomllib` AST 语法校验、`0600` 滚动备份与原子 `os.replace`，完整保留用户注释且全程隐藏敏感 `secret_uri`。
 
 ---
 
@@ -161,14 +163,19 @@ hgrid rollback <task_id>     # 时光机一键撤回至任务前精确状态
 hgrid resume                 # 唤醒已到冷却重置时间的挂起任务
 ```
 
-### 5. MCP 与本地服务接入
+### 5. 可视化插件、MCP 与本地服务接入
 
 ```bash
-hgrid connect --dry-run      # 预览统一 SKILL.md 挂载与 MCP 配置片段
-hgrid connect                # 一键安装本地统一 SKILL.md
-hgrid mcp                    # 启动 JSON-RPC 2.0 stdio MCP 服务
-hgrid serve                  # 启动带鉴权的本地 HTTP + SSE 服务
+hgrid connect --target all --dry-run       # 预览统一 SKILL.md 与可视化插件安装
+hgrid connect --target all                 # 一键安装本地统一 SKILL.md + 可视化 MCP App 插件
+hgrid connect --target antigravity-plugin  # 仅安装可视化 MCP App 插件
+hgrid mcp                                  # 启动 JSON-RPC 2.0 stdio MCP 服务（自动识别 SEP-1865 UI 宿主）
+hgrid serve                                # 启动带鉴权的本地 HTTP + SSE 服务
 ```
+
+在支持 SEP-1865 MCP App 的宿主中接入后：
+- 发起任务默认调用 `hgrid_plan` 弹出**发车前排班确认卡**：清晰展示并行盲审拓扑（支持一键切 `2 席 (A+B)` / `3 席 (A+B+C)`）与带色点的 **「渠道胶囊 → 模型」** 选择，确认后点 **`▶ 立即执行`** 零 Token 原地启动；
+- 打开全局控制台可可视化管理各工作流默认排班、遇 429 替补顺位、渠道启停、按量日预算、仅订阅探活与脱敏 `config.toml` 只读预览。
 
 ---
 
