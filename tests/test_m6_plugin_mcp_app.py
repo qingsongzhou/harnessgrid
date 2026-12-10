@@ -433,7 +433,12 @@ class TestM6PluginMCPApp(unittest.TestCase):
                         "backup-one": "暂缓公开，先完成 wheel 安装验收。",
                         "review-b": "补齐发布前历史审查。",
                         "review-c": " \n ",
-                        "decision": "# 暂缓公开\n先完成安装验收和历史审查。",
+                        "decision": (
+                            "# 开源发布准备评估\n"
+                            "## 发布判断\n暂缓公开\n"
+                            "## 主要原因\n- 缺少干净环境 wheel 安装验收\n- 需补齐发布前 Git 历史审查\n"
+                            "## 下一步\n1. 跑通干净环境安装盲测\n2. 完成历史审计后再公开发布"
+                        ),
                     }[model]
                     return HarnessResponse(exit_code=0, stdout=report, stderr="", requested_model=model)
 
@@ -483,12 +488,124 @@ class TestM6PluginMCPApp(unittest.TestCase):
                 self.assertEqual((progress["completed_reviews"], progress["total_reviews"]), (2, 3))
                 self.assertIn({"stage_id": "analyst_c", "state": "invalid"}, progress["seats"])
                 self.assertIn("暂缓公开", progress["summary"])
+                self.assertIn("主要原因", progress["summary"])
+                self.assertIn("下一步", progress["summary"])
                 run = engine.runs_dir / task_id
                 self.assertFalse((run / "council" / "analyst_c.md").exists())
                 frozen = json.loads((run / "plan.json").read_text())
                 self.assertEqual(frozen["confirmed_routes"]["analyst_a"], [
                     routes["primary"], routes["backup-two"], routes["backup-one"],
                 ])
+
+    def test_preamble_only_review_rejected_and_exhausted_confirmed_backups_wait_without_leaving_scope(self) -> None:
+        """Preamble-only reviews are excluded from quorum; exhausted confirmed backups pause and never touch unconfirmed routes."""
+        import time
+        from harnessgrid.workflow.engine import validate_parallel_review
+        from harnessgrid.ui_assets import load_app_html
+
+        # Unit checks on validate_parallel_review
+        self.assertEqual(validate_parallel_review("   \n\t "), (False, "empty_review"))
+        self.assertEqual(
+            validate_parallel_review("好的，我先来查看仓库结构并评估开源发布准备情况。"),
+            (False, "preamble_only_review"),
+        )
+        self.assertEqual(
+            validate_parallel_review("Sure, let me inspect the repository and review the codebase."),
+            (False, "preamble_only_review"),
+        )
+        self.assertEqual(validate_parallel_review("补齐发布前历史审查。"), (True, None))
+        self.assertEqual(validate_parallel_review("暂缓公开，先完成 wheel 安装验收。"), (True, None))
+
+        # Scenario: analyst_a is locked to primary-only (hits 429 -> waiting_quota), analyst_b succeeds,
+        # analyst_c returns only an opening preamble (invalid), and outside-plan is healthy but MUST NOT be called.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            db = StateDB(root / "state")
+            cfg = GridConfig(routing=RoutingConfig(auto_discover_harnesses=False))
+            routes = {}
+            for model in ("primary", "outside-plan", "review-b", "review-c", "decision"):
+                route = RouteSpec(
+                    node="local", harness="mock", account_id=model, family=model, model=model,
+                    tier=ModelTier.FLAGSHIP, capabilities=("reasoning", "architecture"),
+                    cost_mode=CostMode.SUBSCRIPTION_QUOTA,
+                )
+                db.upsert_route(route)
+                routes[model] = route.route_id
+            calls = []
+
+            def invoke(req: HarnessRequest, _account: object) -> HarnessResponse:
+                model = req.route.model
+                calls.append((req.stage_id, model))
+                if model == "primary":
+                    return HarnessResponse(exit_code=1, stdout="", stderr="429 rate limit", requested_model=model)
+                if model == "review-b":
+                    return HarnessResponse(
+                        exit_code=0,
+                        stdout="发布判断：暂缓公开。\n主要原因：缺少干净环境 wheel 安装验收。\n下一步：补齐干净环境测试。",
+                        stderr="",
+                        requested_model=model,
+                    )
+                if model == "review-c":
+                    return HarnessResponse(
+                        exit_code=0,
+                        stdout="好的，我先查看当前仓库文件和提交记录。",
+                        stderr="",
+                        requested_model=model,
+                    )
+                raise AssertionError(f"Unexpected call to unconfirmed or blocked route: {model}")
+
+            engine = WorkflowEngine(cfg, db, adapters={"mock": MockHarnessAdapter(invoke)})
+            server = HarnessGridMCPServer(cfg, db, engine=engine, config_path=root / "config.toml")
+            server.handle_message({
+                "id": 1, "method": "initialize",
+                "params": {"clientInfo": {"name": "codex"}, "capabilities": {
+                    "extensions": {"io.modelcontextprotocol/ui": {}},
+                }},
+            })
+            plan = server._call_tool("hgrid_plan", {
+                "goal": "评估 HarnessGrid 开源发布准备",
+                "workspace_path": str(workspace),
+                "playbook": "council_decision",
+                "pinned_routes": {
+                    "analyst_a": routes["primary"],
+                    "analyst_b": routes["review-b"],
+                    "analyst_c": routes["review-c"],
+                    "decision": routes["decision"],
+                },
+            })
+            started = server._call_tool("hgrid_ui_execute_plan", {
+                "plan_id": plan["plan_id"],
+                "fallback_routes": {"analyst_a": []},
+            })
+            task_id = started["task_id"]
+            for _ in range(100):
+                task = db.get_task(task_id)
+                if task and task["status"] in ("waiting_quota", "ready_to_apply", "failed"):
+                    break
+                time.sleep(0.02)
+            task = db.get_task(task_id)
+            self.assertEqual(task["status"], "waiting_quota")
+            # Outside-plan route must NEVER be invoked
+            self.assertNotIn("outside-plan", [m for _, m in calls])
+            self.assertEqual([m for s, m in calls if s == "analyst_a"], ["primary"])
+            # Valid review B is preserved; preamble-only review C is rejected and not persisted
+            run_dir = engine.runs_dir / task_id
+            self.assertTrue((run_dir / "council" / "analyst_b.md").is_file())
+            self.assertFalse((run_dir / "council" / "analyst_c.md").exists())
+            progress = server.control.poll_events(task_id=task_id)["council_progress"]
+            self.assertEqual((progress["completed_reviews"], progress["total_reviews"]), (1, 3))
+            self.assertIn({"stage_id": "analyst_a", "state": "waiting"}, progress["seats"])
+            self.assertIn({"stage_id": "analyst_b", "state": "complete"}, progress["seats"])
+            self.assertIn({"stage_id": "analyst_c", "state": "invalid"}, progress["seats"])
+            self.assertTrue(progress["next_wakeup_at"])
+
+            # Verify multi-section summary isn't truncated to 3 lines
+            html = load_app_html()
+            self.assertIn("seat-backup", html)
+            self.assertIn("_planPrimaryOnly", html)
+            self.assertIn("council-summary", html)
 
     def test_p0_channel_labels_mixed_family_pin_validation_and_size_reporting(self) -> None:
         """P0 regressions: display_name, mixed-family discovery, strict pin validation, and SEP-1865 size-changed."""

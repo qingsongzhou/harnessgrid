@@ -209,6 +209,21 @@ def humanize_stage_failed(
     return f"Stage {stage_id} failed ({family} / {model}, {error_code}{detail})."
 
 
+def humanize_invalid_review(
+    stage_id: str,
+    reason_code: str = "empty_review",
+    *,
+    locale: str | None = None,
+) -> str:
+    if _is_zh(locale):
+        if reason_code == "preamble_only_review":
+            return f"阶段 {stage_id} 仅返回开场白，未收到有效评审，已从汇总人数中剔除。"
+        return f"阶段 {stage_id} 返回空内容，未收到有效评审，已从汇总人数中剔除。"
+    if reason_code == "preamble_only_review":
+        return f"Stage {stage_id} returned only an opening preamble (no valid review); excluded from quorum."
+    return f"Stage {stage_id} returned an empty response (no valid review); excluded from quorum."
+
+
 def humanize_quorum_degraded(
     succeeded_ids: Sequence[str],
     failed_items: Sequence[Mapping[str, Any]],

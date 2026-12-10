@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -34,6 +35,7 @@ from ..server.humanizer import (
     humanize_failover,
     humanize_failure,
     humanize_frozen_design_skipped,
+    humanize_invalid_review,
     humanize_quorum_degraded,
     humanize_quorum_insufficient,
     humanize_repair,
@@ -52,6 +54,45 @@ from .workspace import FolderSandboxDriver, GitWorktreeDriver, ReadOnlyWorkspace
 
 SKIP_ROUTE_SENTINEL = "__skip__"
 OPTIONAL_SKIPPABLE_ANALYSTS = frozenset({"analyst_c"})
+
+_PLACEHOLDER_REVIEW_RE = re.compile(r"^(?:\.+|n/?a|none|null|todo|tbd|无|略|-+|—+)$", re.IGNORECASE)
+_PREAMBLE_ONLY_EN_RE = re.compile(
+    r"^(?:(?:sure|ok(?:ay)?|got it|understood|certainly|absolutely|alright)[,!.:\s]*)?"
+    r"(?:i(?:'ll| will|'m going to| am going to)|let me|starting|beginning|going to|"
+    r"checking|inspecting|looking into|reviewing|analyzing|examining)\b",
+    re.IGNORECASE,
+)
+_PREAMBLE_ONLY_ZH_RE = re.compile(
+    r"^(?:(?:好的|收到|明白|没问题|当然|可以|嗯|行)[，,！!。.\s]*)?"
+    r"(?:我(?:将|马上|现在|会|正在|先)?(?:来|去)?|让我(?:先)?(?:来|去)?|正在|开始|先(?:来|去)?)"
+    r"(?:查看|检查|读取|分析|评估|梳理|了解|看看|调研|审阅|审查|排查|处理)"
+)
+_SUBSTANTIVE_KEYWORDS_RE = re.compile(
+    r"(?:建议|结论|暂缓|推荐|风险|问题|缺口|阻断|通过|不建议|不具备|具备|发布判断|下一步|"
+    r"\b(?:recommend|verdict|conclusion|risk|blocker|delay|ready|not ready|must|should|gap|pass|fail)\b)",
+    re.IGNORECASE,
+)
+
+
+def validate_parallel_review(raw_text: str) -> tuple[bool, str | None]:
+    """Validate whether a parallel council analyst produced a substantive review.
+
+    Rejects empty/placeholder output and short opening preambles that contain
+    no concrete analysis or recommendation.
+    """
+    cleaned = sanitize_text(raw_text or "").strip()
+    if not cleaned or _PLACEHOLDER_REVIEW_RE.fullmatch(cleaned):
+        return False, "empty_review"
+
+    non_empty_lines = [line.strip() for line in cleaned.splitlines() if line.strip()]
+    has_list_structure = sum(
+        1 for line in non_empty_lines if re.match(r"^(?:[-*•]|\d+[.)]|#{1,6}\s)", line)
+    ) >= 2
+    if len(cleaned) <= 240 and len(non_empty_lines) <= 2 and not has_list_structure:
+        is_preamble = bool(_PREAMBLE_ONLY_EN_RE.match(cleaned) or _PREAMBLE_ONLY_ZH_RE.match(cleaned))
+        if is_preamble and not _SUBSTANTIVE_KEYWORDS_RE.search(cleaned):
+            return False, "preamble_only_review"
+    return True, None
 
 
 class WorkflowEngine:
@@ -352,14 +393,21 @@ class WorkflowEngine:
                 if reservation is not None:
                     actual = resp.actual_cost if resp.actual_cost is not None else reservation.reserved_amount
                     self.state_db.settle_budget(reservation.reservation_id, actual)
-                if stage.parallel_group and not sanitize_text(resp.stdout or "").strip():
-                    self.state_db.record_route_outcome(route.route_id, outcome="repair_needed", duration_ms=resp.duration_ms)
-                    self._emit_event(
-                        task_id=task_id, stage_id=stage.stage_id, event_type="stage_invalid_report",
-                        user_message=f"{stage.stage_id} returned an empty review.",
-                        tech_detail={"route_id": route.route_id, "code": "empty_review"},
-                    )
-                    return False, resp, candidate, "empty_review"
+                if stage.parallel_group:
+                    valid_review, invalid_code = validate_parallel_review(resp.stdout or "")
+                    if not valid_review:
+                        code = invalid_code or "empty_review"
+                        self.state_db.record_route_outcome(
+                            route.route_id, outcome="repair_needed", duration_ms=resp.duration_ms
+                        )
+                        self._emit_event(
+                            task_id=task_id,
+                            stage_id=stage.stage_id,
+                            event_type="stage_invalid_report",
+                            user_message=humanize_invalid_review(stage.stage_id, code),
+                            tech_detail={"route_id": route.route_id, "code": code},
+                        )
+                        return False, resp, candidate, code
                 self.state_db.record_route_outcome(route.route_id, outcome="success", duration_ms=resp.duration_ms)
                 routes_used.append(
                     {

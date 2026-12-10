@@ -173,7 +173,7 @@ hgrid serve                            # Start authenticated local HTTP + SSE da
 ```
 
 When connected to a SEP-1865 MCP App host:
-- Calling `hgrid_plan` renders an inline **Pre-run Plan Card** with topology view (`A/B/C → D` or `2-seat A+B → D` toggle, `Design → Build → Verify`), color-coded **Channel → Model** pills, single-run overrides, and zero-token **`▶ Run`**.
+- Calling `hgrid_plan` renders an inline **Pre-run Plan Card** with topology view (`A/B/C → D` or `2-seat A+B → D` toggle, `Design → Build → Verify`), color-coded **Channel → Model** pills, per-seat subscription backup ordering, and zero-token **Confirm roster and run**.
 - In Antigravity, the global sidebar console lets you edit default rosters, toggle channels, inspect metered budgets, run subscription-only smoke tests, and review redacted `config.toml` safely.
 
 #### Codex desktop plan card

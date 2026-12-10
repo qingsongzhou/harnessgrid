@@ -602,8 +602,8 @@ class ControlService:
             decision = self.engine.runs_dir / str(task["task_id"]) / "council" / "decision.md"
             if decision.is_file():
                 with decision.open(encoding="utf-8") as stream:
-                    lines = [line.strip() for line in stream.read(1800).splitlines() if line.strip()]
-                summary = "\n".join(lines[:3])[:650]
+                    lines = [line.strip() for line in stream.read(4096).splitlines() if line.strip()]
+                summary = "\n".join(lines[:14])[:1200]
         return {
             "completed_reviews": sum(states.get(seat) == "complete" for seat in reviews),
             "total_reviews": len(reviews),
