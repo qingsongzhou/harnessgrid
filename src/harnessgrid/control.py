@@ -28,6 +28,7 @@ from .workflow.playbooks import list_playbooks
 CONTROL_SCHEMA_VERSION = "hgrid.control.v1"
 MAX_MCP_PAYLOAD_BYTES = 512 * 1024  # 512 KiB hard guard (50% headroom under host 1 MiB cap)
 DEFAULT_ARTIFACT_CHUNK_BYTES = 128 * 1024
+MAX_SEAT_BACKUPS = 4
 MAX_ROLLING_BACKUPS = 20
 
 WHITELIST_PATCH_KEYS = frozenset(
@@ -556,7 +557,8 @@ class ControlService:
         if not task:
             return {"ok": False, "error": f"task_not_found:{task_id}"}
         limit = max(1, min(int(limit), 100))
-        all_events = [ev for ev in self.state_db.list_events(task_id) if int(ev["seq"]) > int(after_seq)]
+        events = self.state_db.list_events(task_id)
+        all_events = [ev for ev in events if int(ev["seq"]) > int(after_seq)]
         sliced = all_events[:limit]
         next_seq = int(sliced[-1]["seq"]) if sliced else int(after_seq)
         return enforce_response_size_guard(
@@ -569,8 +571,46 @@ class ControlService:
                 "next_seq": next_seq,
                 "has_more": len(all_events) > limit,
                 "artifacts_manifest": self._artifacts_manifest(task_id),
+                "council_progress": self.council_progress(task, events),
             }
         )
+
+    def council_progress(self, task: Mapping[str, Any], events: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
+        if task["playbook_id"] != "council_decision":
+            return None
+        roster = next(
+            (ev["tech_detail"].get("roster", []) for ev in reversed(events)
+             if ev["event_type"] == "execution_plan_announced"),
+            [],
+        )
+        states = {}
+        for ev in events:
+            state = {
+                "stage_started": "running",
+                "stage_completed": "complete",
+                "stage_invalid_report": "invalid",
+                "stage_failed": "failed",
+                "route_failover": "switching" if ev["tech_detail"].get("next_route") else "waiting",
+                "waiting_quota": "waiting",
+            }.get(ev["event_type"])
+            if state and ev.get("stage_id"):
+                states[ev["stage_id"]] = state
+        active = [item["stage_id"] for item in roster if not item["skipped"]]
+        reviews = [seat for seat in active if seat.startswith("analyst_")]
+        summary = None
+        if task["status"] in ("ready_to_apply", "completed", "applied", "rolled_back"):
+            decision = self.engine.runs_dir / str(task["task_id"]) / "council" / "decision.md"
+            if decision.is_file():
+                with decision.open(encoding="utf-8") as stream:
+                    lines = [line.strip() for line in stream.read(1800).splitlines() if line.strip()]
+                summary = "\n".join(lines[:3])[:650]
+        return {
+            "completed_reviews": sum(states.get(seat) == "complete" for seat in reviews),
+            "total_reviews": len(reviews),
+            "seats": [{"stage_id": seat, "state": states.get(seat, "pending")} for seat in active],
+            "next_wakeup_at": task.get("next_wakeup_at"),
+            "summary": summary,
+        }
 
     def read_artifact(
         self,
@@ -816,7 +856,8 @@ class ControlService:
 
         self._reload_config_if_present()
         probed = probe_local_harnesses()
-        synced = sync_discovered_routes(self.config, self.state_db, probe_report=probed)
+        sync_discovered_routes(self.config, self.state_db, probe_report=probed)
+        synced = self.state_db.list_routes()
         playbook = load_playbook(playbook_id)
 
         roster = self.engine._build_execution_roster(
@@ -853,6 +894,7 @@ class ControlService:
             copy_item["account_id"] = acc_id
             copy_item["channel_label"] = self._channel_label(harness_name, acc_id) if acc_id else harness_name
             copy_item["selection_mode"] = "pinned" if sid in explicit_pins else "auto"
+            copy_item["fallback_route_ids"] = copy_item.get("fallback_route_ids", [])[:2]
             enriched_roster.append(copy_item)
 
         plan_id = f"pln_{uuid.uuid4().hex[:10]}"
@@ -868,6 +910,8 @@ class ControlService:
             "pinned_routes": dict(pinned_routes or {}),
             "check_command": list(check_command) if check_command else None,
             "roster": enriched_roster,
+            "available_route_ids": [m["route_id"] for m in available_models],
+            "route_cost_modes": {m["route_id"]: m["cost_mode"] for m in available_models},
             "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         }
         (plans_dir / f"{plan_id}.json").write_text(
@@ -893,10 +937,58 @@ class ControlService:
         )
 
     def load_plan(self, plan_id: str) -> dict[str, Any] | None:
+        if not re.fullmatch(r"pln_[0-9a-f]{10}", plan_id):
+            return None
         p = self.engine.runs_dir / "_plans" / f"{plan_id}.json"
         if not p.is_file():
             return None
         return json.loads(p.read_text(encoding="utf-8"))
+
+    def confirm_plan_routes(
+        self,
+        plan: Mapping[str, Any],
+        pins: Mapping[str, str],
+        backups: Mapping[str, Any],
+    ) -> tuple[dict[str, str], dict[str, list[str]]]:
+        from .workflow.engine import OPTIONAL_SKIPPABLE_ANALYSTS, SKIP_ROUTE_SENTINEL
+        from .workflow.playbooks import load_playbook
+
+        stages = {item["stage_id"]: item for item in plan["roster"]}
+        skippable = load_playbook(str(plan["playbook_id"])).skippable_stages
+        frozen_skips = skippable if plan.get("design_context") else frozenset()
+        if (pins.keys() | backups.keys()) - stages.keys() or (pins.keys() | backups.keys()) & frozen_skips:
+            raise ValueError("The plan contains changes to an unavailable seat.")
+        routes = {route.route_id: route for route in self.state_db.list_routes()}
+        visible = set(plan.get("available_route_ids", routes))
+        primary_routes = {}
+        confirmed = {}
+        for stage_id, seat in stages.items():
+            if stage_id in frozen_skips:
+                continue
+            primary = pins.get(stage_id, seat.get("route_id") or (SKIP_ROUTE_SENTINEL if seat["skipped"] else None))
+            if primary == SKIP_ROUTE_SENTINEL and stage_id in OPTIONAL_SKIPPABLE_ANALYSTS:
+                primary_routes[stage_id] = primary
+                continue
+            chain = backups.get(stage_id, [
+                route for route in seat.get("fallback_route_ids", []) if route != primary
+            ])
+            if not isinstance(chain, list) or len(chain) > MAX_SEAT_BACKUPS or any(
+                not isinstance(route, str) for route in chain
+            ):
+                raise ValueError(f"Invalid backup order for {stage_id}.")
+            ordered_ids = [primary, *chain]
+            if len(set(ordered_ids)) != len(ordered_ids) or any(
+                route_id not in visible or route_id not in routes for route_id in ordered_ids
+            ):
+                raise ValueError(f"Select an available model and distinct backups for {stage_id}.")
+            if any(routes[route_id].cost_mode != CostMode.SUBSCRIPTION_QUOTA for route_id in chain):
+                raise ValueError(f"Backups for {stage_id} must use subscription routes.")
+            costs = plan.get("route_cost_modes", {})
+            if primary in costs and routes[primary].cost_mode.value != costs[primary]:
+                raise ValueError(f"The billing mode for {stage_id} changed. Preview a new plan.")
+            primary_routes[stage_id] = primary
+            confirmed[stage_id] = ordered_ids
+        return primary_routes, confirmed
 
     def sync_channel_models(self, *, account_id: str) -> dict[str, Any]:
         """Probe live models available for a configured channel account (zero LLM tokens)."""

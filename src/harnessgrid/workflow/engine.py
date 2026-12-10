@@ -130,6 +130,7 @@ class WorkflowEngine:
         pinned_routes: Mapping[str, str],
         strategy_override: str | None,
         has_frozen_design: bool,
+        confirmed_routes: Mapping[str, Sequence[str]] | None = None,
     ) -> list[dict[str, Any]]:
         roster: list[dict[str, Any]] = []
         group_families: dict[str, list[str]] = {}
@@ -166,7 +167,11 @@ class WorkflowEngine:
             elif st.role_type == "verifier" and not pin:
                 ex_fams.extend(planned_impl_families)
 
-            req = replace(st, exclude_families=tuple(ex_fams), pinned_route_id=pin)
+            route_ids = (confirmed_routes or {}).get(st.stage_id)
+            req = replace(
+                st, exclude_families=tuple(ex_fams), pinned_route_id=pin,
+                confirmed_route_ids=tuple(route_ids) if route_ids is not None else None,
+            )
             ranked = self.selector.rank_routes(req, strategy_override=strategy_override)
             if ranked:
                 top = ranked[0].route
@@ -186,6 +191,10 @@ class WorkflowEngine:
                         "family": top.family,
                         "harness": top.harness,
                         "score": ranked[0].score,
+                        "fallback_route_ids": [
+                            item.route.route_id for item in ranked[1:]
+                            if item.route.cost_mode == CostMode.SUBSCRIPTION_QUOTA
+                        ],
                     }
                 )
             else:
@@ -255,7 +264,10 @@ class WorkflowEngine:
 
     def _earliest_cooldown_reset(self) -> str:
         with self.state_db.read_conn() as conn:
-            row = conn.execute("SELECT MIN(reset_at) AS earliest FROM cooldowns").fetchone()
+            row = conn.execute(
+                "SELECT reset_at AS earliest FROM cooldowns WHERE julianday(reset_at) > julianday('now') "
+                "ORDER BY julianday(reset_at) LIMIT 1"
+            ).fetchone()
         if row and row["earliest"]:
             return str(row["earliest"])
         return datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -289,6 +301,8 @@ class WorkflowEngine:
 
         for idx, candidate in enumerate(ranked):
             route = candidate.route
+            if stage.confirmed_route_ids is not None and not self.selector._is_eligible(route)[0]:
+                continue
             adapter = self.adapters.get(route.harness)
             if adapter is None:
                 failovers.append(
@@ -338,6 +352,14 @@ class WorkflowEngine:
                 if reservation is not None:
                     actual = resp.actual_cost if resp.actual_cost is not None else reservation.reserved_amount
                     self.state_db.settle_budget(reservation.reservation_id, actual)
+                if stage.parallel_group and not sanitize_text(resp.stdout or "").strip():
+                    self.state_db.record_route_outcome(route.route_id, outcome="repair_needed", duration_ms=resp.duration_ms)
+                    self._emit_event(
+                        task_id=task_id, stage_id=stage.stage_id, event_type="stage_invalid_report",
+                        user_message=f"{stage.stage_id} returned an empty review.",
+                        tech_detail={"route_id": route.route_id, "code": "empty_review"},
+                    )
+                    return False, resp, candidate, "empty_review"
                 self.state_db.record_route_outcome(route.route_id, outcome="success", duration_ms=resp.duration_ms)
                 routes_used.append(
                     {
@@ -395,7 +417,10 @@ class WorkflowEngine:
                 failovers.append(
                     {"stage": stage.stage_id, "skipped_route": route.route_id, "reason": classified.code}
                 )
-                next_id = ranked[idx + 1].route.route_id if idx + 1 < len(ranked) else None
+                remaining = ranked[idx + 1:]
+                if stage.confirmed_route_ids is not None:
+                    remaining = [item for item in remaining if self.selector._is_eligible(item.route)[0]]
+                next_id = remaining[0].route.route_id if remaining else None
                 self._emit_event(
                     task_id=task_id,
                     stage_id=stage.stage_id,
@@ -440,6 +465,7 @@ class WorkflowEngine:
         strategy_override: str | None = None,
         check_command: Sequence[str] | None = None,
         pinned_routes: Mapping[str, str] | None = None,
+        confirmed_routes: Mapping[str, Sequence[str]] | None = None,
         idempotency_key: str | None = None,
         stop_after_stage: str | None = None,
         task_id: str | None = None,
@@ -462,6 +488,8 @@ class WorkflowEngine:
             "frozen_design_sha256": frozen_design_sha,
             "check_command": list(check_command) if check_command else None,
             "pinned_routes": dict(pinned_routes or {}),
+            **({"confirmed_routes": {stage: list(routes) for stage, routes in confirmed_routes.items()}}
+               if confirmed_routes is not None else {}),
             "strategy_override": strategy_override,
             "stages": [s.stage_id for s in playbook.stages],
         }
@@ -562,6 +590,7 @@ class WorkflowEngine:
 
         check_cmd = tuple(plan_payload["check_command"]) if plan_payload.get("check_command") else None
         pinned_routes: Mapping[str, str] = plan_payload.get("pinned_routes") or {}
+        confirmed_routes: Mapping[str, Sequence[str]] = plan_payload.get("confirmed_routes") or {}
         strategy_override: str | None = plan_payload.get("strategy_override")
         has_frozen_design = bool(plan_payload.get("frozen_design_sha256"))
         last_artifact = None
@@ -572,6 +601,7 @@ class WorkflowEngine:
             pinned_routes=pinned_routes,
             strategy_override=strategy_override,
             has_frozen_design=has_frozen_design,
+            confirmed_routes=confirmed_routes,
         )
         self._emit_event(
             task_id=task_id,
@@ -627,7 +657,10 @@ class WorkflowEngine:
                 for s in pending_batch:
                     pin = pinned_routes.get(s.stage_id)
                     ex_fams = tuple(assigned_families) if (s.diversify_within_group and not pin) else ()
-                    st_cfg = replace(s, exclude_families=ex_fams, pinned_route_id=pin)
+                    st_cfg = replace(
+                        s, exclude_families=ex_fams, pinned_route_id=pin,
+                        confirmed_route_ids=tuple(confirmed_routes[s.stage_id]) if s.stage_id in confirmed_routes else None,
+                    )
                     preview = self.selector.rank_routes(st_cfg, strategy_override=strategy_override)
                     if preview:
                         fam = preview[0].route.family
@@ -711,6 +744,8 @@ class WorkflowEngine:
 
                 if failed_analysts:
                     group_absent[group_name] = failed_analysts
+                else:
+                    group_absent.pop(group_name, None)
 
                 self._save_checkpoint(
                     run_dir,
@@ -744,6 +779,13 @@ class WorkflowEngine:
                     if any_exhausted and self.config.routing.on_all_routes_exhausted == "wait_reset":
                         wakeup = self._earliest_cooldown_reset()
                         self.state_db.update_task(task_id, status="waiting_quota", next_wakeup_at=wakeup)
+                        for analyst in failed_analysts:
+                            if analyst["error_code"] == "all_routes_exhausted":
+                                self._emit_event(
+                                    task_id=task_id, stage_id=analyst["stage_id"], event_type="waiting_quota",
+                                    user_message=humanize_waiting_quota(),
+                                    tech_detail={"next_wakeup_at": wakeup},
+                                )
                         return {"task_id": task_id, "status": "waiting_quota", "next_wakeup_at": wakeup, "roster": roster}
 
                     first_err = failed_analysts[0]["error_code"]
@@ -786,6 +828,7 @@ class WorkflowEngine:
                 base_stage,
                 exclude_families=exclude_fams,
                 pinned_route_id=pinned_routes.get(base_stage.stage_id),
+                confirmed_route_ids=tuple(confirmed_routes[base_stage.stage_id]) if base_stage.stage_id in confirmed_routes else None,
             )
 
             max_attempts = (stage.max_repairs + 1) if stage.write_mode == "sandbox_write" else 1

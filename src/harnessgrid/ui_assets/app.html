@@ -315,7 +315,7 @@
         planTitle: "发车前排班确认",
         tweakedBadge: "已微调 {n} 项 · 仅本次",
         launching: "正在启动…",
-        runNow: "▶ 立即执行",
+        runNow: "确认排班并执行",
         parallelBlind2: "并行盲审（2 席并行 · 已去掉 C）",
         parallelBlind3: "并行盲审（3 席同时独立分析）",
         parallelGlobal2: "并行独立分析（2 席同时盲审，已去掉 C 席）",
@@ -332,12 +332,29 @@
         faninGlobal3: "↓ 汇总三方独立报告",
         serialFlow: "串行执行流程（点击任意环节微调）",
         pinnedShort: "已锁定",
-        autoShort: "自动",
+        autoShort: "推荐",
         pinnedLong: "已锁定此路线",
-        autoLong: "运行时自动选路",
+        autoLong: "确认后锁定",
         singleTweakTitle: "单次微调 · {seat}",
         removeCBtn: "✕ 去掉该评审（改用 A+B）",
-        singleTweakHint: "仅本次生效，锁定后遇 429 不自动切渠道",
+        singleTweakHint: "仅本次生效，主模型受限时按候补顺序切换",
+        firstBackup: "第一候补：{model}",
+        backupOrder: "本次候补顺序",
+        primaryOnly: "只用主模型",
+        backupUp: "提前候补",
+        backupDown: "后移候补",
+        backupRemove: "移除候补",
+        councilProgress: "已收到 {done}/{total} 份有效评审",
+        councilSynthesis: "正在汇总评审",
+        councilWaiting: "有模型暂时不可用，任务正在等待",
+        councilWaitingUntil: "可在 {time} 后重试",
+        waitingSeats: "等待席位：{seats}",
+        councilWorking: "评审进行中",
+        councilComplete: "评审结论",
+        councilFailed: "本次评审未能完成",
+        invalidReview: "{seat} 未返回有效评审",
+        detailsLabel: "评审与技术详情",
+        summaryPending: "正在加载结论…",
         channelLabel: "渠道",
         modelLabel: "模型",
         doneBtn: "完成",
@@ -424,7 +441,7 @@
         planTitle: "Pre-run Roster",
         tweakedBadge: "{n} tweaked · this run only",
         launching: "Starting...",
-        runNow: "▶ Run Now",
+        runNow: "Confirm roster and run",
         parallelBlind2: "Parallel blind review (2 seats · C skipped)",
         parallelBlind3: "Parallel blind review (3 independent seats)",
         parallelGlobal2: "Parallel independent review (2 seats · C disabled)",
@@ -441,12 +458,29 @@
         faninGlobal3: "↓ Synthesize 3 independent reports",
         serialFlow: "Serial workflow (click any stage to tweak)",
         pinnedShort: "Pinned",
-        autoShort: "Auto",
+        autoShort: "Suggested",
         pinnedLong: "Route pinned",
-        autoLong: "Auto-routed at runtime",
+        autoLong: "Locked on confirmation",
         singleTweakTitle: "Single-run override · {seat}",
         removeCBtn: "✕ Skip Seat C (Use A+B)",
-        singleTweakHint: "This run only; pinned routes do not failover on 429",
+        singleTweakHint: "This run only. Backups are tried in order when the primary is unavailable.",
+        firstBackup: "First backup: {model}",
+        backupOrder: "Backup order for this run",
+        primaryOnly: "Primary model only",
+        backupUp: "Move backup earlier",
+        backupDown: "Move backup later",
+        backupRemove: "Remove backup",
+        councilProgress: "{done}/{total} valid reviews received",
+        councilSynthesis: "Summarizing reviews",
+        councilWaiting: "A model is unavailable. The task is waiting.",
+        councilWaitingUntil: "Retry after {time}",
+        waitingSeats: "Waiting seats: {seats}",
+        councilWorking: "Review in progress",
+        councilComplete: "Review conclusion",
+        councilFailed: "The review could not finish",
+        invalidReview: "{seat} returned no valid review",
+        detailsLabel: "Reviews and technical details",
+        summaryPending: "Loading conclusion…",
         channelLabel: "Channel",
         modelLabel: "Model",
         doneBtn: "Done",
@@ -535,6 +569,15 @@
       return loc.startsWith("zh") ? "zh" : "en";
     }
 
+    function readToolResult(result) {
+      if (result?.structuredContent) return result.structuredContent;
+      const content = Array.isArray(result?.content) && result.content.find(item => item.type === "text");
+      if (content?.text) {
+        try { return JSON.parse(content.text); } catch (_) { return { text: content.text }; }
+      }
+      return result || {};
+    }
+
     // --- Minimal SEP-1865 JSON-RPC postMessage Bridge (Zero external runtime deps) ---
     class HostBridge {
       constructor() {
@@ -546,7 +589,9 @@
         this._lastSize = { width: 0, height: 0 };
         this._sizeRaf = null;
         this.onToolResult = null;
-        window.addEventListener("message", (ev) => this._handleMessage(ev.data));
+        window.addEventListener("message", (ev) => {
+          if (ev.source === window.parent && ev.source !== window) this._handleMessage(ev.data);
+        });
       }
       _post(msg) {
         if (window.parent && window.parent !== window) {
@@ -632,12 +677,10 @@
         });
       }
       async callTool(name, args = {}) {
-        const res = await this.request("tools/call", { name, arguments: args });
-        if (res && res.structuredContent) return res.structuredContent;
-        if (res && Array.isArray(res.content) && res.content[0] && res.content[0].text) {
-          try { return JSON.parse(res.content[0].text); } catch (_) { return { text: res.content[0].text }; }
-        }
-        return res || {};
+        const result = await this.request("tools/call", { name, arguments: args });
+        const data = readToolResult(result);
+        if (result?.isError) throw new Error(data.error || data.text || name);
+        return data;
       }
       async sendMessage(text) {
         if (!this.hostCapabilities || !this.hostCapabilities.message) return false;
@@ -665,10 +708,12 @@
       pollTimer: null,
       editingPlanSeat: null,
       planPins: {},
+      planBackups: {},
       planSkipC: false,
       planChannelOverride: {},
       lastPlanId: null,
       planExecuting: false,
+      detailsOpen: false,
     };
     document.documentElement.lang = state.lang === "zh" ? "zh-CN" : "en";
 
@@ -756,11 +801,11 @@
         </span>`;
     }
 
-    function renderSeatCard({ label, routeObj, isSelected, onClick, extraRight = "", isSynthesis = false, fallbackCount = 0 }) {
+    function renderSeatCard({ label, routeObj, isSelected, onClick, extraRight = "", isSynthesis = false, fallbackCount = 0, firstBackup = "" }) {
       const modelName = (routeObj && routeObj.model) || "unavailable";
       const familyName = (routeObj && routeObj.family) || "";
       const tip = routeObj ? `${_channelFull(routeObj)} · ${routeObj.route_id || ""}` : "";
-      const fbText = fallbackCount ? t("fallbacksCount", { n: fallbackCount }) : "";
+      const fbText = firstBackup || (fallbackCount ? t("fallbacksCount", { n: fallbackCount }) : "");
       if (isSynthesis) {
         return `
           <button class="seat-card synthesis ${isSelected ? "selected" : ""}" onclick="${onClick}" title="${esc(tip)}">
@@ -797,22 +842,33 @@
     function startPolling(taskId, afterSeq) {
       stopPolling();
       let seq = afterSeq || 0;
-      state.pollTimer = setInterval(async () => {
-        if (document.hidden) return;
+      let pending = false;
+      const timer = setInterval(async () => {
+        if (document.hidden || pending) return;
+        pending = true;
         try {
           const res = await bridge.callTool("hgrid_ui_poll_events", { task_id: taskId, after_seq: seq, limit: 50 });
+          if (state.pollTimer !== timer || state.data?.task_id !== taskId) return;
           if (res && res.ok) {
             seq = res.next_seq || seq;
             if (state.data) {
               state.data.status = res.status;
-              state.data.events = (state.data.events || []).concat(res.events || []);
+              state.data.events = (state.data.events || []).concat(res.events || []).slice(-8);
               state.data.artifacts_manifest = res.artifacts_manifest || state.data.artifacts_manifest;
+              state.data.council_progress = res.council_progress || state.data.council_progress;
             }
             render();
-            if (["ready_to_apply", "completed", "failed", "rolled_back"].includes(res.status)) stopPolling();
+            if (!res.has_more && ["ready_to_apply", "completed", "failed", "rolled_back"].includes(res.status)) {
+              stopPolling();
+            }
           }
-        } catch (_) {}
+        } catch (_) {
+          // A transient host or worker error is retried on the next poll.
+        } finally {
+          pending = false;
+        }
       }, 2500);
+      state.pollTimer = timer;
     }
 
     function stopPolling() {
@@ -884,6 +940,12 @@
     }
 
     // --- View 1: Inline Pre-run Plan Card ---
+    function planBackupsFor(stageId, primaryId) {
+      const original = state.data?.roster?.find(item => item.stage_id === stageId);
+      const routes = state.planBackups[stageId] || original?.fallback_route_ids || [];
+      return routes.filter(route => route !== primaryId);
+    }
+
     function renderPlanCard(d) {
       const allRoster = d.roster || [];
       const avail = d.available_models || [];
@@ -902,13 +964,24 @@
         if (item && item.route_id && byRouteId.has(item.route_id)) {
           return Object.assign({}, byRouteId.get(item.route_id), { _pinned: item.selection_mode === "pinned" });
         }
-        if (item && !item.skipped) return Object.assign({}, item, { _pinned: item.selection_mode === "pinned" });
-        return avail[0] ? Object.assign({}, avail[0], { _pinned: false }) : null;
+        return null;
       };
-
-      const modCount = Object.keys(state.planPins).length + (state.planSkipC !== cInitSkipped ? 1 : 0);
+      const firstBackup = (stageId, route) => {
+        const id = planBackupsFor(stageId, route?.route_id)[0];
+        const backup = byRouteId.get(id);
+        return backup ? t("firstBackup", { model: _channelShort(backup) + " · " + backup.model }) : t("primaryOnly");
+      };
+      const modCount = new Set([...Object.keys(state.planPins), ...Object.keys(state.planBackups)]).size
+        + (state.planSkipC !== cInitSkipped ? 1 : 0);
       const edSeat = state.editingPlanSeat;
       const edEff = edSeat ? effectiveRoute(edSeat) : null;
+      const backups = edSeat ? planBackupsFor(edSeat, edEff?.route_id) : [];
+      const backupOptions = avail.filter(m => m.cost_mode === "subscription_quota"
+        && m.route_id !== edEff?.route_id && !backups.includes(m.route_id));
+      const missingPrimary = allRoster.some(item => {
+        if (isCouncil && item.stage_id === "analyst_c") return !state.planSkipC && !effectiveRoute(item.stage_id);
+        return !item.skipped && !effectiveRoute(item.stage_id);
+      });
       const selChKey = (edSeat && state.planChannelOverride[edSeat])
         || (edEff ? _channelKey(edEff) : (channels[0] ? channels[0].key : ""));
       const activeCh = channels.find(c => c.key === selChKey) || channels[0] || null;
@@ -933,6 +1006,7 @@
               const eff = effectiveRoute(k);
               return renderSeatCard({
                 label: seatLabel(k), routeObj: eff, isSelected: edSeat === k,
+                firstBackup: firstBackup(k, eff),
                 onClick: `window._planSeat('${k}')`,
                 extraRight: eff && eff._pinned ? `<span class="pin-badge">${esc(t("pinnedShort"))}</span>` : `<span class="auto-badge">${esc(t("autoShort"))}</span>`,
               });
@@ -945,6 +1019,7 @@
               const eff = effectiveRoute("analyst_c");
               return renderSeatCard({
                 label: seatLabel("analyst_c"), routeObj: eff, isSelected: edSeat === "analyst_c",
+                firstBackup: firstBackup("analyst_c", eff),
                 onClick: `window._planSeat('analyst_c')`,
                 extraRight: eff && eff._pinned ? `<span class="pin-badge">${esc(t("pinnedShort"))}</span>` : `<span class="auto-badge">${esc(t("autoShort"))}</span>`,
               });
@@ -955,6 +1030,7 @@
             const eff = effectiveRoute("decision");
             return renderSeatCard({
               label: seatLabel("decision"), routeObj: eff, isSelected: edSeat === "decision",
+              firstBackup: firstBackup("decision", eff),
               onClick: `window._planSeat('decision')`, isSynthesis: true,
               extraRight: eff && eff._pinned ? `<span class="pin-badge">${esc(t("pinnedLong"))}</span>` : `<span class="auto-badge">${esc(t("autoLong"))}</span>`,
             });
@@ -968,6 +1044,7 @@
               const eff = effectiveRoute(item.stage_id);
               const card = renderSeatCard({
                 label: seatLabel(item.stage_id), routeObj: eff, isSelected: edSeat === item.stage_id,
+                firstBackup: firstBackup(item.stage_id, eff),
                 onClick: `window._planSeat('${esc(item.stage_id)}')`,
                 extraRight: eff && eff._pinned ? `<span class="pin-badge">${esc(t("pinnedShort"))}</span>` : `<span class="auto-badge">${esc(t("autoShort"))}</span>`,
               });
@@ -988,7 +1065,7 @@
                 </div>
                 <div style="display:flex;align-items:center;gap:6px;">
                   ${renderLangButton()}
-                  <button class="btn-primary" ${state.planExecuting ? "disabled" : ""} onclick="window._planExecute('${esc(d.plan_id)}')">
+                  <button class="btn-primary" ${state.planExecuting || missingPrimary ? "disabled" : ""} onclick="window._planExecute('${esc(d.plan_id)}')">
                     ${esc(state.planExecuting ? t("launching") : t("runNow"))}
                   </button>
                 </div>
@@ -1020,7 +1097,8 @@
                   </div>
                   <div class="ed-row" style="margin-bottom:0;">
                     <span class="ed-label">${esc(t("modelLabel"))}</span>
-                    <select class="clean" onchange="window._planSetRoute('${esc(edSeat)}', this.value)">
+                    <select class="clean" aria-label="${esc(t("modelLabel"))}" onchange="window._planSetRoute('${esc(edSeat)}', this.value)">
+                      ${!edEff ? '<option value="" selected disabled>—</option>' : ""}
                       ${chRoutes.map(m => {
                         const extra = dupModels.has(m.model) ? ` · ${m.node}` : "";
                         const isSel = !!(edEff && edEff.route_id === m.route_id);
@@ -1028,6 +1106,23 @@
                       }).join("")}
                     </select>
                     <button class="btn-secondary" onclick="window._planCloseSeat()">${esc(t("doneBtn"))}</button>
+                  </div>
+                  <div style="margin-top:12px;">
+                    <strong>${esc(t("backupOrder"))}</strong>
+                    ${backups.length ? `<ol>${backups.map((id, index) => {
+                      const model = byRouteId.get(id);
+                      return `<li>
+                        ${esc(model ? _channelShort(model) + " · " + model.model : id)}
+                        <button class="icon-btn" aria-label="${esc(t("backupUp"))}" ${index === 0 ? "disabled" : ""} onclick="window._planEditBackup('${esc(edSeat)}', ${index}, -1)">↑</button>
+                        <button class="icon-btn" aria-label="${esc(t("backupDown"))}" ${index === backups.length - 1 ? "disabled" : ""} onclick="window._planEditBackup('${esc(edSeat)}', ${index}, 1)">↓</button>
+                        <button class="icon-btn" aria-label="${esc(t("backupRemove"))}" onclick="window._planEditBackup('${esc(edSeat)}', ${index}, 0)">×</button>
+                      </li>`;
+                    }).join("")}</ol>` : `<p>${esc(t("primaryOnly"))}</p>`}
+                    ${backups.length < 4 && backupOptions.length ? `
+                      <select class="clean" aria-label="${esc(t("addFb"))}" onchange="window._planAddBackup('${esc(edSeat)}', this.value)">
+                        <option value="" selected disabled>${esc(t("addFb"))}</option>
+                        ${backupOptions.map(m => `<option value="${esc(m.route_id)}">${esc(_channelShort(m) + " · " + m.model)}</option>`).join("")}
+                      </select>` : ""}
                   </div>
                 </div>` : ""}
             </div>
@@ -1041,7 +1136,62 @@
     }
 
     // --- View 2: Inline Running / Decision Card ---
+    function renderCouncilCard(d) {
+      const progress = d.council_progress || {};
+      const seats = progress.seats || [];
+      const total = progress.total_reviews || (d.roster || []).filter(item =>
+        !item.skipped && item.stage_id.startsWith("analyst_")).length;
+      const completed = progress.completed_reviews || 0;
+      const waiting = d.status === "waiting_quota";
+      const failed = d.status === "failed";
+      const finished = ["ready_to_apply", "completed", "applied", "rolled_back"].includes(d.status);
+      const summarizing = seats.some(seat => seat.stage_id === "decision" && seat.state === "running");
+      const heading = finished ? "councilComplete" : failed ? "councilFailed" : waiting
+        ? "councilWaiting" : summarizing ? "councilSynthesis" : "councilWorking";
+      const retryTime = progress.next_wakeup_at && new Date(progress.next_wakeup_at);
+      const waitingSeats = seats.filter(item => item.state === "waiting").map(item => seatLabel(item.stage_id));
+      const summary = String(progress.summary || d.council_decision_summary || "").trim()
+        .replace(/^#{1,6}\s+/gm, "").replace(/\*\*/g, "");
+      const artifacts = d.artifacts_manifest || [];
+      const known = new Set(artifacts.map(item => item.artifact));
+      const tabs = ["decision", "analyst_a", "analyst_b", "analyst_c"].filter(id => known.has(id));
+      const taskId = d.task_id;
+      const body = state.artifactCache[taskId + ":" + state.activeArtifact];
+      return `
+        <div class="shell-card">
+          <div class="card">
+            <div class="pad">
+              <div class="hdr">
+                <strong>${esc(t(heading))}</strong>
+                ${renderLangButton()}
+              </div>
+              <div aria-live="polite">
+                ${total ? `<p>${esc(t("councilProgress", { done: completed, total }))}</p>` : ""}
+                ${waiting && waitingSeats.length ? `<p>${esc(t("waitingSeats", { seats: waitingSeats.join(" · ") }))}</p>` : ""}
+                ${waiting && retryTime && !Number.isNaN(retryTime.getTime()) ? `
+                  <p>${esc(t("councilWaitingUntil", { time: retryTime.toLocaleTimeString() }))}</p>` : ""}
+                ${seats.filter(seat => seat.state === "invalid").map(seat =>
+                  `<p>${esc(t("invalidReview", { seat: seatLabel(seat.stage_id) }))}</p>`).join("")}
+                ${finished ? `<div style="white-space:pre-wrap;">${esc(summary || t("summaryPending"))}</div>` : ""}
+              </div>
+              <button class="btn-tertiary" aria-expanded="${state.detailsOpen}" onclick="window._toggleRunDetails()">
+                ${esc(t("detailsLabel"))}
+              </button>
+              ${state.detailsOpen ? `
+                <div>
+                  <p class="mono">${esc(taskId)} · ${esc(d.status)}</p>
+                  ${(d.events || []).map(ev => `<div>#${esc(ev.seq)} ${esc(ev.user_message)}</div>`).join("")}
+                  ${tabs.length ? `<div class="utabs">${tabs.map(id => `
+                    <button class="utab ${state.activeArtifact === id ? "active" : ""}" onclick="window._loadArt('${esc(taskId)}','${id}')">${esc(seatLabel(id))}</button>
+                  `).join("")}</div><pre class="code">${esc(body || t("clickTabLoad"))}</pre>` : ""}
+                </div>` : ""}
+            </div>
+          </div>
+        </div>`;
+    }
+
     function renderInlineCard(d) {
+      if (d.playbook_id === "council_decision") return renderCouncilCard(d);
       const taskId = d.task_id || (d.task && d.task.task_id) || "unknown";
       const status = d.status || (d.task && d.task.status) || "running";
       const roster = (d.roster || []).filter(r => !r.skipped);
@@ -1049,6 +1199,7 @@
       const canMsg = Boolean(bridge.hostCapabilities && bridge.hostCapabilities.message);
       const artKey = taskId + ":" + state.activeArtifact;
       const artBody = state.artifactCache[artKey] || d.council_decision_summary || d.headline || t("clickTabLoad");
+      const recentEvents = (d.events || []).slice(-8);
 
       return `
         <div class="shell-card">
@@ -1073,6 +1224,13 @@
                         ${renderChannelBadge(r)}
                       </div>
                       <div class="seat-model">${esc(r.model)}</div>
+                    </div>`).join("")}
+                </div>` : ""}
+              ${recentEvents.length ? `
+                <div role="log" style="margin-bottom:10px;">
+                  ${recentEvents.map(ev => `
+                    <div style="padding:4px 0;border-bottom:1px solid var(--border-hairline);font-size:12px;">
+                      <span class="mono" style="color:var(--text-muted);">#${esc(ev.seq)}</span> ${esc(ev.user_message)}
                     </div>`).join("")}
                 </div>` : ""}
               <div class="utabs">
@@ -1477,12 +1635,32 @@
     };
 
     // --- Plan Card Handlers ---
+    window._toggleRunDetails = () => { state.detailsOpen = !state.detailsOpen; render(); };
+    window._planAddBackup = (sid, routeId) => {
+      const primary = state.planPins[sid] || state.data?.roster?.find(item => item.stage_id === sid)?.route_id;
+      const backups = planBackupsFor(sid, primary);
+      if (routeId && backups.length < 4 && !backups.includes(routeId)) {
+        state.planBackups[sid] = [...backups, routeId];
+        render();
+      }
+    };
+    window._planEditBackup = (sid, index, direction) => {
+      const primary = state.planPins[sid] || state.data?.roster?.find(item => item.stage_id === sid)?.route_id;
+      const backups = planBackupsFor(sid, primary);
+      const target = index + direction;
+      if (index < 0 || index >= backups.length || target < 0 || target >= backups.length) return;
+      if (direction) [backups[index], backups[target]] = [backups[target], backups[index]];
+      else backups.splice(index, 1);
+      state.planBackups[sid] = backups;
+      render();
+    };
     window._planSeat = (sid) => { state.editingPlanSeat = state.editingPlanSeat === sid ? null : sid; render(); };
     window._planCloseSeat = () => { state.editingPlanSeat = null; render(); };
     window._planSetSkipC = (skip) => {
       state.planSkipC = !!skip;
       if (skip) {
         delete state.planPins.analyst_c;
+        delete state.planBackups.analyst_c;
         if (state.editingPlanSeat === "analyst_c") state.editingPlanSeat = null;
       } else {
         const allRoster = (state.data && state.data.roster) || [];
@@ -1512,6 +1690,7 @@
       const allRoster = (state.data && state.data.roster) || [];
       const cItem = allRoster.find(r => r.stage_id === "analyst_c");
       state.planPins = {};
+      state.planBackups = {};
       state.planChannelOverride = {};
       state.planSkipC = Boolean(cItem && cItem.skipped);
       state.editingPlanSeat = null;
@@ -1519,6 +1698,7 @@
       showToast(t("toastReset"));
     };
     window._planExecute = async (planId) => {
+      if (state.planExecuting) return;
       state.planExecuting = true;
       state.editingPlanSeat = null;
       render();
@@ -1529,6 +1709,10 @@
         }
         const res = await bridge.callTool("hgrid_ui_execute_plan", {
           plan_id: planId, pinned_routes: submitPins,
+          fallback_routes: Object.fromEntries(Object.keys(state.planBackups).map(sid => {
+            const primary = submitPins[sid] || state.data?.roster?.find(item => item.stage_id === sid)?.route_id;
+            return [sid, planBackupsFor(sid, primary)];
+          })),
         });
         state.planExecuting = false;
         if (res && res.task_id) {
@@ -1743,10 +1927,12 @@
     };
 
     bridge.onToolResult = (res) => {
-      const sc = (res && res.structuredContent) || res || {};
+      const sc = readToolResult(res);
+      stopPolling();
       if (sc.view === "plan" && sc.plan_id && sc.plan_id !== state.lastPlanId) {
         const cItem = (sc.roster || []).find(r => r.stage_id === "analyst_c");
         state.planPins = {};
+        state.planBackups = {};
         state.planChannelOverride = {};
         state.planSkipC = Boolean(cItem && cItem.skipped);
         state.editingPlanSeat = null;
@@ -1757,10 +1943,11 @@
         const cCfg = (sc.routing && sc.routing.council_chains && sc.routing.council_chains.analyst_c) || [];
         state.globalSkipC = cCfg.length === 1 && cCfg[0] === SKIP_SENTINEL;
       }
+      if (state.data?.task_id !== sc.task_id) state.detailsOpen = false;
       state.data = sc;
       state.view = sc.view || (sc.task_id ? "run" : "console");
       render();
-      if (sc.task_id && sc.status === "running") startPolling(sc.task_id, sc.last_seq || 0);
+      if (sc.task_id && ["running", "waiting_quota"].includes(sc.status)) startPolling(sc.task_id, sc.last_seq || 0);
     };
 
     if (typeof ResizeObserver !== "undefined") {

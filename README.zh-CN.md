@@ -173,9 +173,45 @@ hgrid mcp                                  # 启动 JSON-RPC 2.0 stdio MCP 服�
 hgrid serve                                # 启动带鉴权的本地 HTTP + SSE 服务
 ```
 
-在支持 SEP-1865 MCP App 的宿主中接入后：
-- 发起任务默认调用 `hgrid_plan` 弹出**发车前排班确认卡**：清晰展示并行盲审拓扑（支持一键切 `2 席 (A+B)` / `3 席 (A+B+C)`）与带色点的 **「渠道胶囊 → 模型」** 选择，确认后点 **`▶ 立即执行`** 零 Token 原地启动；
-- 打开全局控制台可可视化管理各工作流默认排班、遇 429 替补顺位、渠道启停、按量日预算、仅订阅探活与脱敏 `config.toml` 只读预览。
+支持 MCP Apps 的宿主可通过 `hgrid_plan` 打开发车前排班确认卡，查看 2/3 席并行评审或串行工作流，
+在卡片里按渠道选模型，再点击「立即执行」。Antigravity 的全局控制台还可以编辑默认排班和渠道设置、
+查看按量预算、执行订阅探活以及预览脱敏后的配置。
+
+#### Codex 桌面端排班卡
+
+用 Python 3.11 或更高版本构建并注册本地插件目录：
+
+```bash
+python3 scripts/build_codex_plugin.py "$HOME/.local/share/harnessgrid/codex-marketplace"
+codex plugin marketplace add "$HOME/.local/share/harnessgrid/codex-marketplace"
+```
+
+在 Codex 桌面端打开 **插件 → HarnessGrid Local → HarnessGrid**，点击**安装**。如果看不到这个来源，重启桌面端刷新目录。
+安装后开一个本地聊天。插件包含 Skill、MCP 服务、工作流和排班卡，并使用构建时的 Python 解释器。
+如果之前手动注册过同名 MCP，先确认插件安装成功，再运行 `codex mcp remove harnessgrid` 移除重复的手动配置。
+恢复时，可以卸载 `harnessgrid@harnessgrid-local` 并移除 `harnessgrid-local` 来源。
+
+##### 单独注册 MCP
+
+从当前源码安装或更新 `hgrid` 后，安装 Skill 并在 Codex 注册本地 MCP。如果已有
+`harnessgrid` 注册项，先用 `codex mcp get harnessgrid` 核对其命令指向更新后的版本。
+
+```bash
+hgrid connect --target skills
+codex mcp add harnessgrid --env HGRID_MCP_UI=always -- "$(command -v hgrid)" mcp
+codex mcp list
+```
+
+##### 使用排班卡
+
+在支持 MCP Apps 的 Codex 桌面版本中，打开新的本地聊天，输入
+「用 HarnessGrid 调用 `hgrid_plan`，先显示排班，等我点击执行」。点击某个席位可调整本次渠道和模型，
+点击「立即执行」后在同一张卡片查看进度。
+插件已经设置 `HGRID_MCP_UI=always`，用于兼容未将 MCP Apps 能力转发给本地 MCP 服务的 Codex 版本。
+若本地版本将 MCP Apps 列为实验功能，可用 `codex features list` 检查
+`enable_mcp_apps`。支持该开关的版本可在 Codex 配置的 `[features]` 下设
+`enable_mcp_apps = true`，再重启桌面端。如果仅显示文本排班，可在聊天中确认或调整，运行后用
+`hgrid_status` 查询进度。
 
 ---
 

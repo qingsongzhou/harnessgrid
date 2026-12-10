@@ -174,7 +174,44 @@ hgrid serve                            # Start authenticated local HTTP + SSE da
 
 When connected to a SEP-1865 MCP App host:
 - Calling `hgrid_plan` renders an inline **Pre-run Plan Card** with topology view (`A/B/C → D` or `2-seat A+B → D` toggle, `Design → Build → Verify`), color-coded **Channel → Model** pills, single-run overrides, and zero-token **`▶ Run`**.
-- Opening the global sidebar console lets you edit default rosters, toggle channels, inspect metered budgets, run subscription-only smoke tests, and review redacted `config.toml` safely.
+- In Antigravity, the global sidebar console lets you edit default rosters, toggle channels, inspect metered budgets, run subscription-only smoke tests, and review redacted `config.toml` safely.
+
+#### Codex desktop plan card
+
+Build and register the local marketplace with Python 3.11 or newer:
+
+```bash
+python3 scripts/build_codex_plugin.py "$HOME/.local/share/harnessgrid/codex-marketplace"
+codex plugin marketplace add "$HOME/.local/share/harnessgrid/codex-marketplace"
+```
+
+In Codex desktop, open **Plugins → HarnessGrid Local → HarnessGrid** and select **Install**.
+If the source is missing, restart the desktop app to reload the catalog. Open a new local chat after installing.
+The plugin bundles the Skill, server, playbooks, and card. The bundle uses the Python interpreter that built it.
+If you previously registered the standalone HarnessGrid MCP server, confirm the plugin is installed before removing
+the duplicate with `codex mcp remove harnessgrid`. To undo the plugin installation, uninstall
+`harnessgrid@harnessgrid-local` and remove the `harnessgrid-local` marketplace.
+
+##### Standalone MCP setup
+
+Install or update `hgrid` from the current source, then register the local MCP server and install the skill.
+If `harnessgrid` is already registered, use `codex mcp get harnessgrid` to check that it points to the updated executable.
+
+```bash
+hgrid connect --target skills
+codex mcp add harnessgrid --env HGRID_MCP_UI=always -- "$(command -v hgrid)" mcp
+codex mcp list
+```
+
+##### Use the plan card
+
+In a local Codex desktop chat with MCP Apps available, ask HarnessGrid to call `hgrid_plan` and wait for
+you to click Run. Select a seat to change its channel and model for this run, then click Run to follow progress in the card.
+The plugin sets the same `HGRID_MCP_UI=always` option as the standalone setup, so the card and callbacks are available
+even when Codex does not forward its MCP Apps capability to local servers.
+If your Codex version lists `enable_mcp_apps` as an experimental feature in `codex features list`, set it to
+`true` under `[features]` in the Codex configuration and restart the desktop client. A text-only chat can
+confirm or adjust the roster in conversation and follow a run with `hgrid_status`.
 
 ---
 

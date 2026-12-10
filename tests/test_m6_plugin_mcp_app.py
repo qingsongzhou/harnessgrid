@@ -6,6 +6,7 @@ import json
 import stat
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from harnessgrid.config import GridConfig, RoutingConfig, load_config
@@ -142,6 +143,25 @@ class TestM6PluginMCPApp(unittest.TestCase):
             )["result"]["contents"][0]
             self.assertIn("ui/initialize", res_read["text"])
             self.assertLess(len(res_read["text"].encode("utf-8")), 10 * 1024 * 1024)
+
+            # Codex advertises the standard extension and reads the OpenAI display preference.
+            codex_mcp = HarnessGridMCPServer(cfg, db, config_path=cfg_path)
+            codex_mcp.handle_message(
+                {
+                    "id": 1, "method": "initialize",
+                    "params": {
+                        "clientInfo": {"name": "codex-cli"},
+                        "capabilities": {"extensions": {"io.modelcontextprotocol/ui": {}}},
+                    },
+                }
+            )
+            codex_tools = codex_mcp.handle_message({"id": 2, "method": "tools/list"})["result"]["tools"]
+            codex_by_name = {tool["name"]: tool for tool in codex_tools}
+            plan_meta = codex_by_name["hgrid_plan"]["_meta"]
+            self.assertEqual(plan_meta["ui"]["resourceUri"], res_read["uri"])
+            self.assertEqual(plan_meta["openai/ui"]["preferredModelDisplayMode"], "inline")
+            for name in ("hgrid_ui_execute_plan", "hgrid_ui_poll_events"):
+                self.assertEqual(codex_by_name[name]["_meta"]["ui"]["visibility"], ["app"])
 
             # 4. Entrypoint `{}` empty-arg launch succeeds cleanly
             console_resp = ui_mcp.handle_message(
@@ -361,8 +381,114 @@ class TestM6PluginMCPApp(unittest.TestCase):
             self.assertEqual(t["status"], "ready_to_apply")
             self.assertEqual(seen_models.get("decision"), "gpt-6.2-sol")
 
+            progress = srv.handle_message(
+                {
+                    "id": 3, "method": "tools/call",
+                    "params": {
+                        "name": "hgrid_ui_poll_events",
+                        "arguments": {"task_id": task_id, "after_seq": 0, "limit": 50},
+                    },
+                }
+            )["result"]["structuredContent"]
+            self.assertEqual(progress["status"], "ready_to_apply")
+            self.assertTrue(progress["events"])
+            self.assertGreater(progress["next_seq"], 0)
+
             # Global config.toml must remain completely untouched
             self.assertEqual(cfg_path.read_text(encoding="utf-8"), original_toml)
+
+    def test_release_readiness_confirmed_order_and_valid_reviews_on_both_hosts(self) -> None:
+        """Both UI hosts share the confirmation, ordered failover and review quorum."""
+        import time
+
+        for host in ("codex", "antigravity"):
+            with self.subTest(host=host), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                workspace = root / "workspace"
+                workspace.mkdir()
+                db = StateDB(root / "state")
+                cfg = GridConfig(routing=RoutingConfig(auto_discover_harnesses=False))
+                models = ("primary", "backup-one", "backup-two", "outside-plan", "review-b", "review-c", "decision")
+                routes = {}
+                for model in models:
+                    route = RouteSpec(
+                        node="local", harness="mock", account_id=model, family=model, model=model,
+                        tier=ModelTier.FLAGSHIP, capabilities=("reasoning", "architecture"),
+                        cost_mode=CostMode.SUBSCRIPTION_QUOTA,
+                    )
+                    db.upsert_route(route)
+                    routes[model] = route.route_id
+                calls = []
+
+                def invoke(req: HarnessRequest, _account: object) -> HarnessResponse:
+                    model = req.route.model
+                    calls.append((req.stage_id, model))
+                    if model in ("primary", "backup-two"):
+                        return HarnessResponse(exit_code=1, stdout="", stderr="429 rate limit", requested_model=model)
+                    if model == "decision":
+                        self.assertIn("wheel 安装验收", req.prompt)
+                        self.assertIn("发布前历史审查", req.prompt)
+                        self.assertNotIn('"stage_id": "analyst_c", "report"', req.prompt)
+                    report = {
+                        "backup-one": "暂缓公开，先完成 wheel 安装验收。",
+                        "review-b": "补齐发布前历史审查。",
+                        "review-c": " \n ",
+                        "decision": "# 暂缓公开\n先完成安装验收和历史审查。",
+                    }[model]
+                    return HarnessResponse(exit_code=0, stdout=report, stderr="", requested_model=model)
+
+                engine = WorkflowEngine(cfg, db, adapters={"mock": MockHarnessAdapter(invoke)})
+                server = HarnessGridMCPServer(cfg, db, engine=engine, config_path=root / "config.toml")
+                server.handle_message({
+                    "id": 1, "method": "initialize",
+                    "params": {"clientInfo": {"name": host}, "capabilities": {
+                        "extensions": {"io.modelcontextprotocol/ui": {}},
+                    }},
+                })
+                args = {
+                    "goal": "评估 HarnessGrid 开源发布准备",
+                    "workspace_path": str(workspace),
+                    "playbook": "council_decision",
+                    "pinned_routes": {
+                        "analyst_a": routes["primary"], "analyst_b": routes["review-b"],
+                        "analyst_c": routes["review-c"], "decision": routes["decision"],
+                    },
+                }
+                plan = server._call_tool("hgrid_plan", args)
+                self.assertEqual(server._call_tool("hgrid_run", args)["error"], "plan_confirmation_required")
+                with db.read_conn() as conn:
+                    self.assertEqual(conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0], 0)
+                self.assertEqual(calls, [])
+
+                confirm = {"plan_id": plan["plan_id"], "fallback_routes": {
+                    "analyst_a": [routes["backup-two"], routes["backup-one"]],
+                }}
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    starts = list(pool.map(lambda _: server._call_tool("hgrid_ui_execute_plan", confirm), range(2)))
+                task_id = starts[0]["task_id"]
+                self.assertEqual(starts[1]["task_id"], task_id)
+
+                for _ in range(100):
+                    task = db.get_task(task_id)
+                    if task and task["status"] in ("ready_to_apply", "failed"):
+                        break
+                    time.sleep(0.02)
+                progress = server.control.poll_events(task_id=task_id)["council_progress"]
+                self.assertEqual(db.get_task(task_id)["status"], "ready_to_apply")
+                self.assertEqual(
+                    [model for seat, model in calls if seat == "analyst_a"],
+                    ["primary", "backup-two", "backup-one"],
+                )
+                self.assertEqual(calls.count(("decision", "decision")), 1)
+                self.assertEqual((progress["completed_reviews"], progress["total_reviews"]), (2, 3))
+                self.assertIn({"stage_id": "analyst_c", "state": "invalid"}, progress["seats"])
+                self.assertIn("暂缓公开", progress["summary"])
+                run = engine.runs_dir / task_id
+                self.assertFalse((run / "council" / "analyst_c.md").exists())
+                frozen = json.loads((run / "plan.json").read_text())
+                self.assertEqual(frozen["confirmed_routes"]["analyst_a"], [
+                    routes["primary"], routes["backup-two"], routes["backup-one"],
+                ])
 
     def test_p0_channel_labels_mixed_family_pin_validation_and_size_reporting(self) -> None:
         """P0 regressions: display_name, mixed-family discovery, strict pin validation, and SEP-1865 size-changed."""

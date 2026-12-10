@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import subprocess
@@ -16,12 +17,15 @@ from .config import GridConfig
 from .control import ControlService, MAX_MCP_PAYLOAD_BYTES, enforce_response_size_guard
 from .router.discovery import probe_local_harnesses, sync_discovered_routes
 from .router.state_db import StateDB
-from .security import sanitize_text
+from .security import atomic_write_json, sanitize_text
 from .ui_assets import APP_HTML_MIME, APP_HTML_URI, load_app_html
 from .workflow.engine import WorkflowEngine
 from .workflow.playbooks import list_playbooks
 
-INLINE_UI_META = {"ui": {"resourceUri": APP_HTML_URI}}
+INLINE_UI_META = {
+    "ui": {"resourceUri": APP_HTML_URI},
+    "openai/ui": {"preferredModelDisplayMode": "inline"},
+}
 CONSOLE_UI_META = {
     "ui": {"resourceUri": APP_HTML_URI},
     "com.google.antigravity/ui": {
@@ -68,7 +72,7 @@ TOOLS_MANIFEST: list[dict[str, Any]] = [
     },
     {
         "name": "hgrid_run",
-        "description": "DIRECT RUN ONLY (skips Pre-run Plan Card). Do NOT call hgrid_run directly on a normal user request — ALWAYS call hgrid_plan first so the user can confirm/tweak the model roster on the card. Only call hgrid_run directly if the user explicitly says '直接跑 / 不用确认 / skip preview / run immediately', or in non-UI CLI hosts.",
+        "description": "Direct execution for text-only MCP clients. In MCP App clients, use hgrid_plan and wait for the user to confirm the roster on the card.",
         "inputSchema": {
             "type": "object",
             "required": ["goal", "workspace_path"],
@@ -214,13 +218,17 @@ UI_TOOLS_MANIFEST: list[dict[str, Any]] = [
     },
     {
         "name": "hgrid_ui_execute_plan",
-        "description": "App-only zero-token execution of a pre-flight plan_id with optional single-run pinned_routes overrides.",
+        "description": "Confirm and execute the displayed plan with optional primary model and ordered backup overrides for this run.",
         "inputSchema": {
             "type": "object",
             "required": ["plan_id"],
             "properties": {
                 "plan_id": {"type": "string"},
                 "pinned_routes": {"type": "object", "additionalProperties": {"type": "string"}},
+                "fallback_routes": {
+                    "type": "object",
+                    "additionalProperties": {"type": "array", "items": {"type": "string"}, "maxItems": 4},
+                },
                 "save_as_global_default": {"type": "boolean", "default": False},
                 "expected_etag": {"type": "string"},
                 "chains_patch": {"type": "object"},
@@ -320,7 +328,11 @@ class HarnessGridMCPServer:
         enriched.extend(UI_TOOLS_MANIFEST)
         return enriched
 
-    def _call_tool(self, name: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
+    def _call_tool(
+        self, name: str, arguments: Mapping[str, Any], *,
+        confirmed_routes: dict[str, list[str]] | None = None,
+        confirmed_task_id: str | None = None,
+    ) -> dict[str, Any]:
         if name == "hgrid_capabilities":
             probed = probe_local_harnesses()
             synced = sync_discovered_routes(self.config, self.state_db, probe_report=probed)
@@ -351,32 +363,59 @@ class HarnessGridMCPServer:
             plan_rec = self.control.load_plan(plan_id)
             if not plan_rec:
                 return {"ok": False, "error": f"plan_not_found:{plan_id}"}
-            if arguments.get("save_as_global_default") and arguments.get("chains_patch"):
-                self.control.patch_config(
-                    expected_etag=str(arguments.get("expected_etag") or self.control.patcher.compute_etag()),
-                    patch=arguments["chains_patch"],
-                )
             merged_pins = dict(plan_rec.get("pinned_routes") or {})
             if isinstance(arguments.get("pinned_routes"), Mapping):
                 merged_pins.update({str(k): str(v) for k, v in arguments["pinned_routes"].items() if v})
             pins_ok, pins_err = self.control.validate_plan_pins(plan_rec, merged_pins)
             if not pins_ok:
                 return {"ok": False, "error": pins_err or "invalid_pinned_routes"}
-            return self._call_tool(
-                "hgrid_run",
-                {
-                    "goal": plan_rec["goal"],
-                    "workspace_path": plan_rec["workspace_path"],
-                    "playbook": plan_rec["playbook_id"],
-                    "design_context": plan_rec.get("design_context"),
-                    "strategy": plan_rec.get("strategy_override"),
-                    "pinned_routes": merged_pins or None,
-                    "check_command": plan_rec.get("check_command"),
-                    "async_mode": "true",
-                },
-            )
+            backups = arguments.get("fallback_routes", {})
+            if not isinstance(backups, Mapping):
+                return {"ok": False, "error": "invalid_fallback_routes"}
+            primaries, confirmed = self.control.confirm_plan_routes(plan_rec, merged_pins, backups)
+            plans_dir = self.engine.runs_dir / "_plans"
+            receipt_path = plans_dir / f"{plan_id}.launch.json"
+            task_id = f"tsk_{plan_id.removeprefix('pln_')}"
+            receipt = {"confirmed_routes": confirmed, "pinned_routes": primaries}
+            with (plans_dir / f"{plan_id}.lock").open("a") as lock:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+                if receipt_path.is_file():
+                    previous = json.loads(receipt_path.read_text(encoding="utf-8"))
+                    if any(previous.get(key) != value for key, value in receipt.items()):
+                        return {"ok": False, "error": "plan_already_confirmed"}
+                    if "result" in previous:
+                        return previous["result"]
+                    if self.state_db.get_task(task_id):
+                        return self._call_tool("hgrid_status", {"task_id": task_id})
+                elif arguments.get("save_as_global_default") and arguments.get("chains_patch"):
+                    patch = self.control.patch_config(
+                        expected_etag=str(arguments.get("expected_etag") or self.control.patcher.compute_etag()),
+                        patch=arguments["chains_patch"],
+                    )
+                    if not patch.get("ok"):
+                        return patch
+                atomic_write_json(receipt_path, receipt)
+                result = self._call_tool(
+                    "hgrid_run",
+                    {
+                        "goal": plan_rec["goal"],
+                        "workspace_path": plan_rec["workspace_path"],
+                        "playbook": plan_rec["playbook_id"],
+                        "design_context": plan_rec.get("design_context"),
+                        "strategy": plan_rec.get("strategy_override"),
+                        "pinned_routes": primaries,
+                        "check_command": plan_rec.get("check_command"),
+                        "async_mode": "true",
+                    },
+                    confirmed_routes=confirmed,
+                    confirmed_task_id=task_id,
+                )
+                atomic_write_json(receipt_path, {**receipt, "result": result})
+                return result
 
         if name == "hgrid_run":
+            if self.ui_enabled and confirmed_routes is None:
+                return {"ok": False, "error": "plan_confirmation_required"}
             async_mode = str(arguments.get("async_mode", "auto"))
             run_async = async_mode == "true" or (async_mode == "auto" and self.ui_enabled)
             run_kwargs = dict(
@@ -386,10 +425,11 @@ class HarnessGridMCPServer:
                 design_context=arguments.get("design_context"),
                 strategy_override=arguments.get("strategy"),
                 pinned_routes=arguments.get("pinned_routes"),
+                confirmed_routes=confirmed_routes,
                 check_command=arguments.get("check_command"),
             )
             if run_async:
-                task_id = f"tsk_{uuid.uuid4().hex[:10]}"
+                task_id = confirmed_task_id or f"tsk_{uuid.uuid4().hex[:10]}"
                 run_dir = self.engine.runs_dir / task_id
                 run_dir.mkdir(parents=True, exist_ok=True)
                 # Use a detached OS subprocess in production so MCP restarts never orphan running tasks
@@ -462,7 +502,8 @@ class HarnessGridMCPServer:
                 decision_file = deliv_path.parent / "council" / "decision.md"
                 if decision_file.is_file():
                     council_decision_md = decision_file.read_text(encoding="utf-8")[:65536]
-            events = self.state_db.list_events(task_id)[-20:] if self.ui_enabled else self.state_db.list_events(task_id)[-100:]
+            all_events = self.state_db.list_events(task_id)
+            events = all_events[-20:] if self.ui_enabled else all_events[-100:]
             payload: dict[str, Any] = {
                 "view": "decision" if council_decision_md else "run",
                 "task_id": task_id,
@@ -480,7 +521,10 @@ class HarnessGridMCPServer:
                 "council_decision_summary": (council_decision_md[:1200] if council_decision_md else None),
                 "events": events,
                 "last_seq": events[-1]["seq"] if events else 0,
+                "council_progress": self.control.council_progress(task, all_events),
             }
+            if self.ui_enabled and task["playbook_id"] == "council_decision":
+                payload["artifacts_manifest"] = self.control._artifacts_manifest(task_id)
             # Pure-text hosts receive full markdown; UI hosts lazy-load full docs via hgrid_ui_read_artifact
             if not self.ui_enabled:
                 payload["council_decision_markdown"] = council_decision_md

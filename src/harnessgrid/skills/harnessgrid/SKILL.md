@@ -23,21 +23,20 @@ Use this skill whenever the user mentions **HarnessGrid** / **`hgrid`**, asks to
 | `research_ops` | Outline -> Draft (Folder Sandbox) -> Fact-Check | Non-code folders, reports, PM/ops documents |
 | `council_decision` | **Parallel blind `analyst_a`, `analyst_b`, `analyst_c` -> Synthesizer `decision` (D)** | Architecture trade-offs, product/strategy decisions needing 3 independent perspectives before D decides |
 
-## 3. Running Workflows via MCP (Preferred — Renders Interactive UI Card!) or CLI
+## 3. Running Workflows via MCP or CLI
 
-> **IMPORTANT**: Whenever `harnessgrid` / `harnessgrid_harnessgrid` MCP tools (`hgrid_plan`, `hgrid_run`, `hgrid_status`, `hgrid_capabilities`, `hgrid_apply`, `hgrid_rollback`) are available in the host (e.g. Antigravity), **ALWAYS call the MCP tools instead of shell `hgrid ...`**. Calling MCP tools automatically renders the interactive **HarnessGrid MCP App card** inline in the conversation; running shell `hgrid` via `run_command` only prints plain terminal text and will NOT open the UI card!
+> When the HarnessGrid MCP tools are available, call them directly to display the plan. In desktop clients with MCP Apps enabled, such as Antigravity or a compatible Codex build, the tool can display the interactive card. In text-only clients, show the roster from the MCP result and wait for the user to confirm before starting the run.
 
 1. **MCP Tools (`hgrid mcp` / `harnessgrid_harnessgrid`)**:
-   - **Pre-run Confirmation & Single-run Tweak (Default in UI hosts)**:
-     - Unless the user explicitly says **"直接跑 / 立刻执行 / 不用确认 / run immediately"**, ALWAYS call `hgrid_plan(goal=..., workspace_path=..., playbook=..., design_context=..., strategy=..., pinned_routes=...)` FIRST!
-     - `hgrid_plan` pops up an interactive **Pre-run Plan Card** inline showing the planned roster (parallel A/B/C -> D or Design -> Impl -> Verify) and fallback hints. The user can optionally expand `调整本次模型 ▾` for single-run overrides (without mutating global `config.toml`) and click **`▶ 立即执行`** with **zero LLM tokens**, turning the card directly into a live running monitor!
-     - After calling `hgrid_plan`, briefly summarize the proposed roster in 2-3 lines and tell the user they can tweak models directly on the card or click `▶ 立即执行`. Do **not** call `hgrid_run` in the same turn unless the user asked to skip confirmation.
-   - **Direct Launch (`hgrid_run`)**:
-     - When the user explicitly requests immediate execution without preview, call `hgrid_run(goal=..., workspace_path=..., playbook=..., design_context=..., strategy=..., pinned_routes=...)`.
+   - **Interactive confirmation**:
+     - In an MCP App host, call `hgrid_plan` and wait for the user to click **Confirm roster and run**. This applies to reruns and requests to start immediately. A fresh plan is needed when the task inputs or approved routes change.
+     - The card shows the main model and ordered subscription backups for each seat. The user can adjust them for this run. Confirmation locks those routes and starts the monitor on the same card.
+   - **Text-only execution (`hgrid_run`)**:
+     - Preview the assignment and get the user's confirmation, or use `hgrid_run` when they explicitly request immediate execution. Direct launch is available from text-only MCP or the CLI.
    - For **A/B/C -> D Council Mode**:
      - Default diverse families (no pinned models): `hgrid_plan(playbook="council_decision", goal=..., workspace_path=...)` — HarnessGrid automatically spreads `analyst_a`, `analyst_b`, `analyst_c` across distinct model families in parallel (none sees the others' output), then feeds all 3 reports to `decision` (D).
      - User-specified models/harnesses: inspect `route_id`s via `hgrid_capabilities` / `hgrid doctor --json`, then pass `pinned_routes={"analyst_a": "...", "analyst_b": "...", "analyst_c": "...", "decision": "..."}`.
-   - Call `hgrid_status(task_id=...)` to read `deliverables`, `council_decision_markdown` (if council mode), and dual-tone events.
+   - The card refreshes its own progress. Use `hgrid_status(task_id=...)` for a requested update or to recover a card, and summarize progress and the conclusion. Keep route IDs, raw logs, and intermediate reports in on-demand details.
    - To chain a council decision into implementation: pass the approved `decision.md` content as `design_context` into a subsequent `code_strict` or `app_builder` plan/run!
 2. **CLI Fallback (for CLI-only harnesses without MCP)**:
    ```bash

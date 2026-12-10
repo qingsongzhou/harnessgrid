@@ -367,6 +367,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             design_context=spec.get("design_context"),
             strategy_override=spec.get("strategy_override"),
             pinned_routes=spec.get("pinned_routes"),
+            confirmed_routes=spec.get("confirmed_routes"),
             check_command=spec.get("check_command"),
         )
         print(json.dumps(res, ensure_ascii=False))
