@@ -2,6 +2,10 @@
 
 Welcome to **HarnessGrid (`hgrid`)**. Follow these invariants when implementing or extending any module:
 
+## Explicit HarnessGrid workflow requests
+
+When the user asks to run a workflow via HarnessGrid in an interactive host, call `hgrid_plan` first and wait for card confirmation. Keep constraints such as no browsing or file access in the task goal. If the requested constraints cannot be met, explain the limitation and stop. Never substitute chat role-play or host subagents. This applies to workflow requests only, not development or diagnostics.
+
 ## Core Architectural Invariants
 
 1. **Zero Mandatory Third-Party Runtime Dependencies**

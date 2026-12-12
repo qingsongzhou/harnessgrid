@@ -48,7 +48,7 @@ TOOLS_MANIFEST: list[dict[str, Any]] = [
     },
     {
         "name": "hgrid_plan",
-        "description": "Call hgrid_plan first in UI hosts. Put only the task and constraints in goal. Omit card preview and confirmation instructions. The interactive card shows the roster. Reply with one short confirmation hint only, no roster recap or analysis. Wait for the card click.",
+        "description": "Call hgrid_plan first for HarnessGrid workflows, including short council decisions. This previews the roster without running reviewers. Put task constraints such as no browsing or file access in goal, not preview instructions. Constraints are prompt instructions, not sandbox guarantees. Never substitute chat answers or host subagents. In UI hosts reply with one short hint and wait for card confirmation.",
         "inputSchema": {
             "type": "object",
             "required": ["goal", "workspace_path"],
@@ -322,7 +322,10 @@ class HarnessGridMCPServer:
         enriched: list[dict[str, Any]] = []
         for tool in TOOLS_MANIFEST:
             item = dict(tool)
-            if item["name"] in {"hgrid_plan", "hgrid_run", "hgrid_status"}:
+            # Direct run is rejected in interactive sessions. Advertise only the card entry.
+            if item["name"] == "hgrid_run":
+                continue
+            if item["name"] in {"hgrid_plan", "hgrid_status"}:
                 item["_meta"] = INLINE_UI_META
             enriched.append(item)
         enriched.extend(UI_TOOLS_MANIFEST)

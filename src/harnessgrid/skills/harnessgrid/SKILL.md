@@ -7,6 +7,8 @@ description: Invoke HarnessGrid (`hgrid`) to run quota-aware multi-harness workf
 
 Use this skill whenever the user mentions **HarnessGrid** / **`hgrid`**, asks to check available local harnesses/models, requests multi-model coding or quota-failover execution, or asks for **multi-expert independent analysis followed by a final synthesizer decision (A/B/C -> D)**.
 
+For explicit HarnessGrid workflow requests, never substitute host subagents or a simulated council. In interactive hosts call hgrid_plan first, even for a short question. Pass review constraints in goal. If a required guarantee cannot be provided, explain the limitation and stop without executing. Do not treat prompt instructions as enforced isolation.
+
 ## 1. Conversational Discovery & Routing Preview
 
 - When the user asks **"what harnesses/models are available?"**:

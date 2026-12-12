@@ -123,10 +123,10 @@ class TestM6PluginMCPApp(unittest.TestCase):
             )
             self.assertIn("resources", init_resp["result"]["capabilities"])
             ui_tools = ui_mcp.handle_message({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})["result"]["tools"]
-            self.assertEqual(len(ui_tools), 15)
+            self.assertEqual(len(ui_tools), 14)
             by_name = {t["name"]: t for t in ui_tools}
             self.assertEqual(by_name["hgrid_plan"]["_meta"]["ui"]["resourceUri"], APP_HTML_URI)
-            self.assertEqual(by_name["hgrid_run"]["_meta"]["ui"]["resourceUri"], APP_HTML_URI)
+            self.assertNotIn("hgrid_run", by_name)
             self.assertEqual(by_name["hgrid_ui_execute_plan"]["_meta"]["ui"]["visibility"], ["app"])
             self.assertEqual(by_name["hgrid_ui_patch_config"]["_meta"]["ui"]["visibility"], ["app"])
             self.assertEqual(

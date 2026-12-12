@@ -62,6 +62,8 @@ class CodexPluginPackageTest(unittest.TestCase):
             tools = {tool["name"]: tool for tool in replies[2]["tools"]}
             self.assertEqual(tools["hgrid_plan"]["_meta"]["ui"]["resourceUri"], uri)
             self.assertIn("hgrid_ui_execute_plan", tools)
+            self.assertNotIn("hgrid_run", tools)
+            self.assertIn("Never substitute", tools["hgrid_plan"]["description"])
             self.assertIn("hgrid_ui_poll_events", tools)
             self.assertEqual(
                 replies[3]["contents"][0]["text"],
