@@ -21,12 +21,7 @@ class PlaybookSpec:
 
 
 def _default_playbooks_dir() -> Path:
-    # Support both editable source tree (<repo>/playbooks) and packaged installs
-    here = Path(__file__).resolve()
-    repo_candidate = here.parents[3] / "playbooks"
-    if repo_candidate.is_dir():
-        return repo_candidate
-    return here.parent / "playbooks"
+    return Path(__file__).resolve().parent / "templates"
 
 
 def load_playbook(playbook_id: str, *, playbooks_dir: Path | None = None) -> PlaybookSpec:

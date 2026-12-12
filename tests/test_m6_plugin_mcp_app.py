@@ -424,7 +424,12 @@ class TestM6PluginMCPApp(unittest.TestCase):
                     model = req.route.model
                     calls.append((req.stage_id, model))
                     if model in ("primary", "backup-two"):
+                        self.assertIn("user value", req.prompt)
                         return HarnessResponse(exit_code=1, stdout="", stderr="429 rate limit", requested_model=model)
+                    if model == "review-b":
+                        self.assertIn("technical feasibility", req.prompt)
+                    if model == "review-c":
+                        self.assertIn("user experience", req.prompt)
                     if model == "decision":
                         self.assertIn("wheel 安装验收", req.prompt)
                         self.assertIn("发布前历史审查", req.prompt)
@@ -863,7 +868,7 @@ class TestM6PluginMCPApp(unittest.TestCase):
         self.assertIn("const I18N = {", html)
         self.assertIn("window._toggleLang", html)
         self.assertIn("Pre-run Roster", html)
-        self.assertIn("发车前排班确认", html)
+        self.assertIn("确认本次排班", html)
         self.assertIn("Skip Seat C (Use A+B)", html)
 
     def test_channel_model_sync_parser_multiline_toml_patch_and_fable_profiling(self) -> None:

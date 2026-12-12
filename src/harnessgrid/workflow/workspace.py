@@ -136,15 +136,12 @@ class GitWorktreeDriver(WorkspaceDriver):
             )
 
         # 3. Collect modified + untracked files and validate path safety
-        porcelain = _git(sandbox.sandbox_path, "status", "--porcelain", "-uall").stdout
+        porcelain = _git(sandbox.sandbox_path, "status", "--porcelain", "--no-renames", "-z", "-uall").stdout
         raw_files: list[str] = []
-        for line in porcelain.splitlines():
+        for line in porcelain.split("\0"):
             if not line.strip():
                 continue
-            rel = line[3:].strip()
-            if " -> " in rel:
-                rel = rel.split(" -> ", 1)[1].strip()
-            raw_files.append(rel)
+            raw_files.append(line[3:])
 
         try:
             safe_files = assert_safe_relative_paths(raw_files)
@@ -153,13 +150,16 @@ class GitWorktreeDriver(WorkspaceDriver):
 
         # 4. Build deterministic binary patch including untracked files
         # Use an isolated temporary index so we don't alter worktree commits
-        _git(sandbox.sandbox_path, "add", "-N", "--", *safe_files) if safe_files else None
+        new_files = [rel for rel in safe_files if (sandbox.sandbox_path / rel).exists()]
+        if new_files:
+            _git(sandbox.sandbox_path, "add", "-N", "--", *new_files)
         diff_proc = subprocess.run(
             ["git", "diff", "--binary", "HEAD"],
             cwd=str(sandbox.sandbox_path),
             capture_output=True,
             check=False,
         )
+        diff_proc.check_returncode()
         patch_bytes = diff_proc.stdout
         if safe_files:
             # Reset intent-to-add markers cleanly while preserving working files
@@ -194,47 +194,40 @@ class GitWorktreeDriver(WorkspaceDriver):
             raise WorkspaceViolationError("source_repo_dirty", "Cannot apply: source repo is dirty")
 
         artifact = self.capture_and_verify(sandbox)
-        applied_meta = sandbox.sandbox_path.parent / "applied_files.json"
-        atomic_write_json(
-            applied_meta,
-            {
-                "base_snapshot_ref": sandbox.base_snapshot_ref,
-                "files_changed": list(artifact.files_changed),
-                "patch_sha256": artifact.patch_sha256,
-            },
-        )
-        if not artifact.patch_bytes:
-            return
-
-        patch_file = sandbox.sandbox_path.parent / "apply.patch"
-        patch_file.write_bytes(artifact.patch_bytes)
-        try:
-            proc = subprocess.run(
-                ["git", "apply", "--binary", str(patch_file)],
-                cwd=str(sandbox.source_path),
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            if proc.returncode != 0:
-                raise RuntimeError(f"git apply failed: {proc.stderr.strip()}")
-        finally:
-            if patch_file.exists():
-                patch_file.unlink()
+        _file_states(sandbox.sandbox_path, artifact.files_changed)
+        if artifact.patch_bytes:
+            subprocess.run(["git", "apply", "--binary", "-"], input=artifact.patch_bytes,
+                           cwd=sandbox.source_path, check=True, capture_output=True)
+        # Reverse only this patch. Never clean or restore the entire source tree.
+        root = sandbox.sandbox_path.parent
+        (root / "applied.patch").write_bytes(artifact.patch_bytes)
+        atomic_write_json(root / "applied_files.json", {
+            "patch_sha256": artifact.patch_sha256,
+            "after": _file_states(sandbox.source_path, artifact.files_changed),
+        })
 
     def rollback(self, sandbox: SandboxInfo) -> None:
-        _git(sandbox.source_path, "checkout", "--", ".")
-        applied_meta = sandbox.sandbox_path.parent / "applied_files.json"
-        if applied_meta.is_file():
-            meta = json.loads(applied_meta.read_text(encoding="utf-8"))
-            tracked = set(_git(sandbox.source_path, "ls-files").stdout.splitlines())
-            for rel in meta.get("files_changed", []):
-                if rel not in tracked:
-                    target = sandbox.source_path / rel
-                    if target.is_file() or target.is_symlink():
-                        target.unlink()
-        # Clean empty parent directories if any newly created untracked dirs remain
-        _git(sandbox.source_path, "clean", "-fd", check=False)
+        root = sandbox.sandbox_path.parent
+        meta = json.loads((root / "applied_files.json").read_text(encoding="utf-8"))
+        patch = (root / "applied.patch").read_bytes()
+        if (sha256_bytes(patch) != meta["patch_sha256"]
+                or _git(sandbox.source_path, "rev-parse", "HEAD").stdout.strip() != sandbox.base_snapshot_ref
+                or _git(sandbox.source_path, "diff", "--cached", "--name-only").stdout.strip()
+                or _file_states(sandbox.source_path, meta["after"]) != meta["after"]):
+            raise WorkspaceViolationError("source_changed", "Review source changes before rollback")
+        if patch:
+            subprocess.run(["git", "apply", "--reverse", "--binary", "-"], input=patch,
+                           cwd=sandbox.source_path, check=True, capture_output=True)
+
+
+def _file_states(root: Path, paths: Sequence[str]) -> dict:
+    states = {}
+    for rel in assert_safe_relative_paths(list(paths)):
+        path = root / rel
+        if path.is_symlink() or not path.resolve().is_relative_to(root.resolve()):
+            raise WorkspaceViolationError("unsafe_path", "Cannot restore a linked path")
+        states[rel] = [sha256_bytes(path.read_bytes()), path.stat().st_mode] if path.exists() else None
+    return states
 
 
 def _snapshot_tree(root: Path) -> dict[str, str]:
@@ -346,6 +339,10 @@ class FolderSandboxDriver(WorkspaceDriver):
         base_manifest: dict[str, str] = json.loads((run_root / "base_manifest.json").read_text(encoding="utf-8"))
         curr_manifest = _snapshot_tree(sandbox.sandbox_path)
 
+        if _snapshot_tree(sandbox.source_path) != base_manifest:
+            raise WorkspaceViolationError("source_changed", "Review source changes before applying")
+        atomic_write_json(run_root / "applied_manifest.json", curr_manifest)
+
         # Copy added/modified files
         for rel, hsh in curr_manifest.items():
             if base_manifest.get(rel) != hsh:
@@ -366,6 +363,10 @@ class FolderSandboxDriver(WorkspaceDriver):
         base_copy = run_root / "base_snapshot"
         base_manifest: dict[str, str] = json.loads((run_root / "base_manifest.json").read_text(encoding="utf-8"))
         current_source = _snapshot_tree(sandbox.source_path)
+
+        expected = json.loads((run_root / "applied_manifest.json").read_text(encoding="utf-8"))
+        if current_source != expected or _snapshot_tree(base_copy) != base_manifest:
+            raise WorkspaceViolationError("source_changed", "Review source changes before rollback")
 
         # Remove files not in baseline
         for rel in current_source:

@@ -13,6 +13,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from harnessgrid.config import GridConfig, RoutingConfig
+from harnessgrid.workflow.workspace import WorkspaceViolationError
 from harnessgrid.contracts import CostMode, HarnessRequest, HarnessResponse, ModelTier, RouteSpec
 from harnessgrid.harnesses.mock import MockHarnessAdapter
 from harnessgrid.router.state_db import StateDB
@@ -147,13 +148,55 @@ class TestM3WorkflowAndWorkspaces(unittest.TestCase):
             self.assertNotIn("design", stages_run)
 
             # Time-machine apply & rollback
+            patch_target = Path(res["deliverables_path"]).parent / "worktree" / "calc.py"
+            approved = patch_target.read_bytes()
+            patch_target.write_text("unreviewed")
+            with self.assertRaisesRegex(WorkspaceViolationError, "patch has changed"):
+                engine.apply_task(res["task_id"])
+            patch_target.write_bytes(approved)
             engine.apply_task(res["task_id"])
             self.assertIn("return a + b", (repo / "calc.py").read_text(encoding="utf-8"))
             self.assertTrue((repo / "CHANGELOG.txt").exists())
 
+            (repo / "other.txt").write_text("keep")
+            (repo / "calc.py").write_text("my changes")
+            with self.assertRaisesRegex(WorkspaceViolationError, "source changes"):
+                engine.rollback_task(res["task_id"])
+            self.assertEqual((repo / "calc.py").read_text(), "my changes")
+            (repo / "calc.py").write_bytes(approved)
             engine.rollback_task(res["task_id"])
+            self.assertEqual((repo / "other.txt").read_text(), "keep")
             self.assertEqual(sha256_bytes((repo / "calc.py").read_bytes()), orig_calc_sha)
             self.assertFalse((repo / "CHANGELOG.txt").exists())
+
+    def test_no_delivery_on_missing_pass_or_partial_write_before_limit(self) -> None:
+        for reason in ("reviewer_rejected", "partial_write"):
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                repo = root / "repo"
+                _init_sample_git_repo(repo)
+                db = StateDB(root / "state")
+                _seed_dual_family_routes(db)
+                writes = []
+
+                def handler(req, _attempt):
+                    if req.stage_id == "implement":
+                        self.assertIn("design handoff", req.prompt)
+                        writes.append(req.route.route_id)
+                        (req.cwd / "draft").write_text("partial")
+                        if reason == "partial_write":
+                            return HarnessResponse(exit_code=1, stdout="", stderr="HTTP 429 rate limit",
+                                                   requested_model=req.route.model)
+                    return HarnessResponse(exit_code=0, stdout="design handoff" if req.stage_id == "design" else "",
+                                           stderr="", requested_model=req.route.model)
+
+                engine = WorkflowEngine(GridConfig(), db, adapters={"mock": MockHarnessAdapter(handler)})
+                result = engine.run_task(goal="test", workspace_path=repo, playbook_id="code_strict")
+                self.assertEqual(result["error_code"], reason)
+                self.assertEqual(len(writes), 1)
+                with self.assertRaises(WorkspaceViolationError):
+                    engine.apply_task(result["task_id"])
+                self.assertFalse((repo / "draft").exists())
 
     def test_unauthorized_git_commit_triggers_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -210,6 +253,11 @@ class TestM3WorkflowAndWorkspaces(unittest.TestCase):
 
             engine.apply_task(res["task_id"])
             self.assertTrue((notes_dir / "campaign_draft.md").exists())
+            (notes_dir / "later.md").write_text("later")
+            with self.assertRaisesRegex(WorkspaceViolationError, "source changes"):
+                engine.rollback_task(res["task_id"])
+            self.assertEqual((notes_dir / "later.md").read_text(), "later")
+            (notes_dir / "later.md").unlink()
 
             engine.rollback_task(res["task_id"])
             self.assertFalse((notes_dir / "campaign_draft.md").exists())

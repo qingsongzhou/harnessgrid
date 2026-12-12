@@ -86,6 +86,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_demo = sub.add_parser("demo", help="Run 60-second zero-API-key failover & auto-repair demonstration")
     p_demo.add_argument("--json", action="store_true")
+    p_demo.add_argument("--council", action="store_true", help="Simulate a release decision with one empty review")
 
     p_serve = sub.add_parser("serve", help="Start local authenticated HTTP + SSE daemon API")
     p_serve.add_argument("--host", default=None)
@@ -117,14 +118,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.command == "demo":
-        res = run_zero_key_demo()
+        res = run_zero_key_demo(council=args.council)
         if args.json:
             print(json.dumps(res, ensure_ascii=False, indent=2))
+        elif args.council:
+            print(f"Offline simulation | {res['valid_reviews']}/{res['total_reviews']} valid reviews")
+            print(res["decision"])
         else:
-            print(f"=== HarnessGrid Zero-Key Demo ({res['task_id']}) ===")
+            print("=== HarnessGrid | Offline simulation with a temporary Git repository ===")
             for ev in res["events"]:
                 print(f"  [{ev['seq']}] ({ev['type']}) {ev['message']}")
             ver = res["deliverables"]["verification"]
+            print(f"Applied in temporary repository | Rollback verified: {res['rollback_verified']}")
             print(f"\nVerdict: {ver['verdict']} | Failovers: {len(ver['failovers'])} | Patch SHA-256: {ver['patch_sha256'][:16]}...")
         return 0 if res["ok"] else 1
 

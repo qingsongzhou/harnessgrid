@@ -855,8 +855,9 @@ class ControlService:
         from .workflow.playbooks import load_playbook
 
         self._reload_config_if_present()
-        probed = probe_local_harnesses()
-        sync_discovered_routes(self.config, self.state_db, probe_report=probed)
+        if self.config.routing.auto_discover_harnesses or self.config.accounts:
+            probed = probe_local_harnesses()
+            sync_discovered_routes(self.config, self.state_db, probe_report=probed)
         synced = self.state_db.list_routes()
         playbook = load_playbook(playbook_id)
 

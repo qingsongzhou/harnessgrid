@@ -197,13 +197,18 @@ class TestM4DaemonMCPConnectDemo(unittest.TestCase):
 
             removed = connect_local_hosts(home_dir=home, uninstall=True)
             self.assertTrue(removed["ok"])
+            self.assertEqual((existing_skill_dir / "SKILL.md").read_text(), "user custom skill")
             self.assertFalse((home / ".claude" / "skills" / "harnessgrid").exists())
 
     def test_zero_key_demo_direct_and_cli(self) -> None:
         res = run_zero_key_demo()
         self.assertTrue(res["ok"])
         self.assertEqual(res["deliverables"]["verification"]["verdict"], "PASS")
-        self.assertEqual(len(res["deliverables"]["verification"]["failovers"]), 1)
+        verification = res["deliverables"]["verification"]
+        self.assertEqual(len(verification["failovers"]), 2)
+        self.assertNotEqual(verification["routes_used"][-1]["family"], verification["routes_used"][-2]["family"])
+        self.assertTrue(res["rollback_verified"])
+        self.assertEqual(run_zero_key_demo(council=True)["valid_reviews"], 2)
 
         repo_root = Path(__file__).resolve().parents[1]
         proc = subprocess.run(

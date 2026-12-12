@@ -1,5 +1,11 @@
 # Security Policy & Isolation Boundaries
 
+## Reporting
+
+Use the repository's private vulnerability reporting option if enabled, or contact a maintainer privately. If no private channel is available, request one without posting details. Do not paste tokens, task folders or project files into public issues. Use a synthetic reproducer. Pause affected workflows and preserve backups until reviewed.
+
+Review generated patches, prompts, logs and artifacts before sharing. Automated redaction is best effort. Provider tools can transfer project context outside the machine. Run only trusted checks and inspect the actual CLI permissions.
+
 ## Threat Model & Honest Isolation Disclosure
 
 HarnessGrid coordinates local and remote AI coding harnesses inside isolated workspaces (`GitWorktreeDriver` and `FolderSandboxDriver`).

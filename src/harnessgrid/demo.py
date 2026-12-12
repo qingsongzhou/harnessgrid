@@ -6,6 +6,7 @@ import json
 import subprocess
 import sys
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -16,7 +17,7 @@ from .router.state_db import StateDB
 from .workflow.engine import WorkflowEngine
 
 
-def run_zero_key_demo() -> dict[str, Any]:
+def run_zero_key_demo(*, council: bool = False) -> dict[str, Any]:
     """Run an end-to-end local failover + auto-repair + cross-family verification demo with zero API keys."""
     with tempfile.TemporaryDirectory(prefix="hgrid-demo-") as tmp:
         root = Path(tmp)
@@ -53,7 +54,7 @@ def run_zero_key_demo() -> dict[str, Any]:
             harness="mock",
             account_id="demo_openai_sub",
             family="openai",
-            model="gpt-6.2-astra",
+            model="demo-primary",
             tier=ModelTier.FLAGSHIP,
             capabilities=("reasoning", "backend_code", "verification"),
             cost_mode=CostMode.SUBSCRIPTION_QUOTA,
@@ -63,13 +64,17 @@ def run_zero_key_demo() -> dict[str, Any]:
             harness="mock",
             account_id="demo_gemini_sub",
             family="gemini",
-            model="gemini-4-neon",
+            model="demo-builder",
             tier=ModelTier.BALANCED,
             capabilities=("reasoning", "backend_code", "verification", "frontend_ui"),
             cost_mode=CostMode.SUBSCRIPTION_QUOTA,
         )
         db.upsert_route(r_primary)
         db.upsert_route(r_secondary)
+        standby = replace(r_primary, account_id="demo_standby", model="demo-standby")
+        reviewer = replace(r_primary, account_id="demo_review", model="demo-reviewer", family="review")
+        db.upsert_route(standby)
+        db.upsert_route(reviewer)
 
         cfg = GridConfig(
             routing=RoutingConfig(
@@ -82,8 +87,21 @@ def run_zero_key_demo() -> dict[str, Any]:
         impl_attempts = {"n": 0}
 
         def demo_handler(req: HarnessRequest, _attempt: int) -> HarnessResponse:
+            if council:
+                output = {
+                    "analyst_a": "Publish a preview for users with two subscriptions.",
+                    "analyst_b": "Wait for a clean install and a history audit before publication.",
+                    "analyst_c": " ",
+                    "decision": "Wait for installation and history checks. Two reviews available. UX review missing.",
+                }[req.stage_id]
+                return HarnessResponse(exit_code=0, stdout=output, stderr="", requested_model=req.route.model)
+            if req.stage_id == "design":
+                return HarnessResponse(exit_code=0, stdout="Multiply by (1 - pct).", stderr="",
+                                       requested_model=req.route.model)
             if req.stage_id == "implement":
-                if req.route.route_id == r_primary.route_id:
+                if "Multiply by (1 - pct)." not in req.prompt:
+                    raise RuntimeError("Design did not reach the implementation stage")
+                if req.route.route_id in (r_primary.route_id, standby.route_id):
                     return HarnessResponse(
                         exit_code=1,
                         stdout="",
@@ -121,18 +139,45 @@ def run_zero_key_demo() -> dict[str, Any]:
             )
 
         engine = WorkflowEngine(cfg, db, adapters={"mock": MockHarnessAdapter(demo_handler)})
+        if council:
+            result = engine.run_task(
+                goal="Assess readiness for an open source release",
+                workspace_path=repo, playbook_id="council_decision",
+                confirmed_routes={seat: [route.route_id] for seat, route in zip(
+                    ("analyst_a", "analyst_b", "analyst_c", "decision"),
+                    (r_primary, r_secondary, standby, reviewer), strict=True)},
+            )
+            reports = engine.runs_dir / result["task_id"] / "council"
+            count = len(list(reports.glob("analyst_*.md")))
+            return {"ok": count == 2 and result["status"] == "ready_to_apply",
+                    "simulated": True, "valid_reviews": count, "total_reviews": 3,
+                    "decision": (reports / "decision.md").read_text().strip()}
+        original = (repo / "pricing.py").read_bytes()
         result = engine.run_task(
             goal="Fix apply_discount() bug and pass unit tests",
             workspace_path=repo,
             playbook_id="code_strict",
+            confirmed_routes={
+                "design": [r_primary.route_id],
+                "implement": [r_primary.route_id, standby.route_id, r_secondary.route_id],
+                "verify": [reviewer.route_id],
+            },
             check_command=[sys.executable, "-m", "unittest", "test_pricing.py"],
         )
         events = db.list_events(result["task_id"])
         deliverables = json.loads(Path(result["deliverables_path"]).read_text(encoding="utf-8"))
         proof_text = Path(result["proof_path"]).read_text(encoding="utf-8")
+        if (repo / "pricing.py").read_bytes() != original:
+            raise RuntimeError("Source changed before approval")
+        engine.apply_task(result["task_id"])
+        applied = (repo / "pricing.py").read_bytes() != original
+        engine.rollback_task(result["task_id"])
+        restored = (repo / "pricing.py").read_bytes() == original
 
         return {
-            "ok": result["status"] == "ready_to_apply",
+            "ok": result["status"] == "ready_to_apply" and applied and restored,
+            "simulated": True,
+            "rollback_verified": restored,
             "task_id": result["task_id"],
             "status": result["status"],
             "events": [

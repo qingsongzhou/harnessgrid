@@ -381,7 +381,7 @@ class TestCouncilDecision(unittest.TestCase):
             def handler(req: HarnessRequest, _attempt: int) -> HarnessResponse:
                 return HarnessResponse(
                     exit_code=0,
-                    stdout=f"# {req.stage_id}\n{long_body}",
+                    stdout=f"# {req.stage_id}\n{long_body}" + ("\nVERDICT:PASS" if req.stage_id == "fact_check" else ""),
                     stderr="",
                     requested_model=req.route.model,
                 )

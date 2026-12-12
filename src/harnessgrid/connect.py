@@ -61,6 +61,8 @@ def _install_antigravity_plugin(
             return {"target": "antigravity_plugin", "path": str(plugin_dir), "action": "remove_managed"}
         return {"target": "antigravity_plugin", "path": str(plugin_dir), "action": "skip_unmanaged"}
 
+    if plugin_dir.exists() and not marker.is_file():
+        raise FileExistsError("Unmanaged Antigravity plugin directory. Back it up before installing.")
     if not dry_run:
         plugin_dir.mkdir(parents=True, exist_ok=True)
         (plugin_dir / "assets").mkdir(parents=True, exist_ok=True)
@@ -128,14 +130,23 @@ def connect_local_hosts(
                 if marker.is_file():
                     actions.append({"target": label, "path": str(dest_dir), "action": "remove_managed"})
                     if not dry_run:
-                        shutil.rmtree(dest_dir, ignore_errors=True)
+                        backups = sorted(dest_dir.glob("SKILL.md.bak-*"))
+                        if dest_skill.is_file() and dest_skill.read_bytes() != _bundled_skill_path().read_bytes():
+                            raise FileExistsError("Skill modified or from another version. Back it up before uninstalling.")
+                        if backups:
+                            shutil.copy2(backups[-1], dest_skill)
+                        else:
+                            dest_skill.unlink(missing_ok=True)
+                        marker.unlink()
+                        if not any(dest_dir.iterdir()):
+                            dest_dir.rmdir()
                 else:
                     actions.append({"target": label, "path": str(dest_dir), "action": "skip_unmanaged"})
                 continue
 
             backup_path: str | None = None
             if dest_skill.is_file() and not marker.is_file():
-                backup_file = dest_dir / f"SKILL.md.bak-{timestamp}"
+                backup_file = dest_dir / f"SKILL.md.bak-{timestamp}-{datetime.now(timezone.utc).microsecond:06d}"
                 backup_path = str(backup_file)
                 if not dry_run:
                     shutil.copy2(dest_skill, backup_file)

@@ -1,0 +1,43 @@
+# Desktop integrations · 桌面接入
+
+Start from a source checkout with the README environment activated. Keep its Python interpreter in place while the plugin is installed. Use a fresh profile to test. Avoid registering the same server twice.
+
+先按中文首页安装，保持虚拟环境已激活。插件引用当前 Python 路径，卸载前请保留该环境。优先使用干净配置，避免全局 MCP 和本地插件重复注册。
+
+## Codex
+
+```bash
+python scripts/build_codex_plugin.py "$HOME/.local/share/harnessgrid/market-0.2.1"
+codex plugin marketplace add "$HOME/.local/share/harnessgrid/market-0.2.1"
+codex plugin add harnessgrid@harnessgrid-local
+```
+
+Alternatively, after registering the marketplace, install from Plugins → HarnessGrid Local → HarnessGrid. Restart if the catalog is stale and open a new local chat. If a previous marketplace is registered, check `codex plugin marketplace list` before changing it. The builder requires a new directory. Keep the generated marketplace local as its manifest uses an absolute interpreter path.
+
+第三条命令也可用插件栏目中的安装按钮代替。看不到市场时重启并新建本地对话。已有旧版时先核对市场和安装来源，按下方步骤卸载旧版，再用新目录构建。构建产物含本机解释器路径，不要直接分发。
+
+Remove / 卸载
+
+```bash
+codex plugin remove harnessgrid@harnessgrid-local
+codex plugin marketplace remove harnessgrid-local
+```
+
+## Antigravity
+
+```bash
+hgrid connect --target antigravity-plugin --dry-run
+hgrid connect --target antigravity-plugin
+```
+
+Reload the host and open a new chat. The plugin installs in `~/.gemini/config/plugins/harnessgrid`. Check its MCP server and skill. If a universal skill already exists, the plugin reuses it. Remove with `hgrid connect --target antigravity-plugin --uninstall`.
+
+重启宿主后新建对话。插件优先复用已有通用技能。如目标目录由其他工具管理，请先备份核对，避免覆盖。卸载前保存自己修改的文件。单独安装的通用技能需另行用 `hgrid connect --target skills --uninstall` 卸载。
+
+## First run · 首次运行
+
+1. Run `hgrid doctor --json`. If no routes appear, check the CLI login, executable search path and `~/.config/harnessgrid/config.toml`. Compare with [the example](../examples/harnessgrid.example.toml). Keep credentials out of prompts and reports.
+2. Ask for `hgrid_plan` with `council_decision` in a disposable project. A card should appear. Inspect the selected providers and charges before clicking **Confirm roster and run**.
+3. Missing card? Check MCP Apps support, reopen the chat and check for duplicate servers. The standalone command is `hgrid mcp`. A text-only host can preview a plan, but its direct run tool does not enforce card approval.
+
+没有渠道先检查 CLI 登录、桌面端 PATH 和配置。没有卡片先核对 MCP Apps 支持和重复配置。纯文本宿主需在对话里另行确认，直接运行接口不会强制等待卡片。安装时若提示找不到 Python，使用新环境重建插件。

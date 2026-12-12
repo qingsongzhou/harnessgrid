@@ -34,7 +34,7 @@ Use this skill whenever the user mentions **HarnessGrid** / **`hgrid`**, asks to
    - **Text-only execution (`hgrid_run`)**:
      - Preview the assignment and get the user's confirmation, or use `hgrid_run` when they explicitly request immediate execution. Direct launch is available from text-only MCP or the CLI.
    - For **A/B/C -> D Council Mode**:
-     - Default diverse families (no pinned models): `hgrid_plan(playbook="council_decision", goal=..., workspace_path=...)` — HarnessGrid automatically spreads `analyst_a`, `analyst_b`, `analyst_c` across distinct model families in parallel (none sees the others' output), then feeds all 3 reports to `decision` (D).
+     - Use `hgrid_plan(playbook="council_decision", goal=..., workspace_path=...)`. Prefer different model families. Check actual assignments before claiming diversity. A and B, plus optional C, review independently. Only valid reports reach D, with at least two required. Mention missing perspectives and disagreements.
      - User-specified models/harnesses: inspect `route_id`s via `hgrid_capabilities` / `hgrid doctor --json`, then pass `pinned_routes={"analyst_a": "...", "analyst_b": "...", "analyst_c": "...", "decision": "..."}`.
    - The card refreshes its own progress. Use `hgrid_status(task_id=...)` for a requested update or to recover a card, and summarize progress and the conclusion. Keep route IDs, raw logs, and intermediate reports in on-demand details.
    - To chain a council decision into implementation: pass the approved `decision.md` content as `design_context` into a subsequent `code_strict` or `app_builder` plan/run!

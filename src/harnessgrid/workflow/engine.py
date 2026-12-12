@@ -351,10 +351,15 @@ class WorkflowEngine:
                 )
                 continue
 
+            writer = self._driver_for_task(self.state_db.get_task(task_id)) if stage.write_mode == "sandbox_write" else None
+            before = writer.capture_and_verify(sandbox).patch_sha256 if writer else None
             reservation: BudgetReservation | None = None
             acc = self.config.accounts.get(route.account_id)
-            if route.cost_mode == CostMode.METERED_API and acc and acc.daily_budget is not None:
-                reserve_amt = acc.attempt_reserve if acc.attempt_reserve is not None else 0.0
+            if route.cost_mode == CostMode.METERED_API:
+                if not acc or not (acc.daily_budget and acc.daily_budget > 0 and acc.attempt_reserve and acc.attempt_reserve > 0):
+                    failovers.append({"stage": stage.stage_id, "skipped_route": route.route_id, "reason": "missing_budget"})
+                    continue
+                reserve_amt = acc.attempt_reserve
                 reservation = self.state_db.reserve_budget(
                     account_id=acc.account_id,
                     task_id=task_id,
@@ -377,7 +382,12 @@ class WorkflowEngine:
                 tech_detail={"route_id": route.route_id, "score": candidate.score},
             )
 
-            extra_env = self._build_env_for_account(route.account_id)
+            try:
+                extra_env = self._build_env_for_account(route.account_id)
+            except Exception:
+                if reservation is not None:
+                    self.state_db.release_budget(reservation.reservation_id)
+                raise
             req = HarnessRequest(
                 task_id=task_id,
                 stage_id=stage.stage_id,
@@ -387,13 +397,19 @@ class WorkflowEngine:
                 write_mode=stage.write_mode,
                 extra_env=extra_env,
             )
-            resp = adapter.invoke(req)
+            try:
+                resp = adapter.invoke(req)
+            except Exception:
+                if reservation is not None:
+                    # Unknown billing outcome. Keep the conservative charge.
+                    self.state_db.settle_budget(reservation.reservation_id, reservation.reserved_amount)
+                raise
 
             if resp.exit_code == 0:
                 if reservation is not None:
                     actual = resp.actual_cost if resp.actual_cost is not None else reservation.reserved_amount
                     self.state_db.settle_budget(reservation.reservation_id, actual)
-                if stage.parallel_group:
+                if stage.parallel_group or stage.collect_from_group:
                     valid_review, invalid_code = validate_parallel_review(resp.stdout or "")
                     if not valid_review:
                         code = invalid_code or "empty_review"
@@ -417,7 +433,9 @@ class WorkflowEngine:
                         "requested_model": resp.requested_model,
                         "observed_model": resp.observed_model,
                         "evidence": resp.evidence_level,
-                        "single_family_fallback": candidate.single_family_fallback,
+                        "single_family_fallback": candidate.single_family_fallback or (
+                            stage.role_type == "verifier" and route.family in stage.exclude_families
+                        ),
                     }
                 )
                 self._emit_event(
@@ -451,7 +469,17 @@ class WorkflowEngine:
 
             if classified.bucket == FailureBucket.FAILOVER_ROUTE:
                 if reservation is not None:
-                    self.state_db.release_budget(reservation.reservation_id)
+                    if resp.actual_cost is not None:
+                        self.state_db.settle_budget(reservation.reservation_id, resp.actual_cost)
+                    else:
+                        self.state_db.release_budget(reservation.reservation_id)
+                if writer and writer.capture_and_verify(sandbox).patch_sha256 != before:
+                    self._emit_event(
+                        task_id=task_id, stage_id=stage.stage_id, event_type="task_failed_closed",
+                        user_message="Work stopped after a partial edit. Review the workspace before retrying.",
+                        tech_detail={"code": "partial_write", "route_id": route.route_id},
+                    )
+                    return False, resp, candidate, "partial_write"
                 scope_key = (
                     f"account:{route.account_id}" if classified.scope == "account" else f"route:{route.route_id}"
                 )
@@ -735,9 +763,15 @@ class WorkflowEngine:
                 def _run_analyst(st_req: StageRequirement) -> tuple[StageRequirement, bool, Any, RankedRoute | None, str | None, list[dict[str, Any]], list[dict[str, Any]]]:
                     local_routes: list[dict[str, Any]] = []
                     local_failovers: list[dict[str, Any]] = []
+                    focus = {
+                        "analyst_a": "Assess user value, alternatives and trade-offs.",
+                        "analyst_b": "Assess technical feasibility, evidence and reproducible checks.",
+                        "analyst_c": "Assess user experience, friction and adoption risks.",
+                    }.get(st_req.stage_id, "Assess risks and alternatives.")
                     prompt_text = (
                         f"Goal: {plan_payload['goal']}\n"
                         f"Independent Analyst Stage: {st_req.stage_id} ({st_req.role_type})\n"
+                        f"Unless the goal assigns a different role, focus on this question: {focus}\n"
                         "Provide your independent analysis, key trade-offs, risks, and recommended solution."
                     )
                     ok_r, resp_r, chosen_r, err_r = self._invoke_stage_with_failover(
@@ -885,6 +919,11 @@ class WorkflowEngine:
 
             for attempt in range(1, max_attempts + 1):
                 prompt = f"Goal: {plan_payload['goal']}\nStage: {stage.stage_id} ({stage.role_type})"
+                for prior in playbook.stages:
+                    if prior.stage_id in completed and prior.role_type == "architect" and not prior.parallel_group:
+                        saved = run_dir / "stages" / f"{prior.stage_id}.md"
+                        if saved.is_file():
+                            prompt += f"\n\n=== Prior {prior.stage_id} ===\n{saved.read_text(encoding='utf-8')[:12000]}"
                 if has_frozen_design and (run_dir / "frozen_design.json").is_file():
                     try:
                         fd_obj = json.loads((run_dir / "frozen_design.json").read_text(encoding="utf-8"))
@@ -897,7 +936,7 @@ class WorkflowEngine:
                     prompt += (
                         "\n\n=== VERIFICATION CONTRACT ===\n"
                         "Inspect the workspace diff and verify against the goal/frozen design. "
-                        "You MUST include either `VERDICT:PASS` or `VERDICT:FAIL` in your response."
+                        "On its own line, write exactly VERDICT:PASS or VERDICT:FAIL."
                     )
                 if stage.collect_from_group and stage.collect_from_group in group_outputs:
                     collected = group_outputs[stage.collect_from_group]
@@ -943,6 +982,9 @@ class WorkflowEngine:
                 except StateStoreUnavailableError:
                     raise
 
+                if not ok and err_code == "partial_write":
+                    self.state_db.update_task(task_id, status="failed")
+                    return {"task_id": task_id, "status": "failed", "error_code": err_code}
                 if not ok and err_code == "all_routes_exhausted":
                     if self.config.routing.on_all_routes_exhausted == "wait_reset":
                         wakeup = self._earliest_cooldown_reset()
@@ -1028,10 +1070,16 @@ class WorkflowEngine:
                         self.state_db.update_task(task_id, status="failed")
                         return {"task_id": task_id, "status": "failed", "error_code": "acceptance_test_failed"}
 
-                # Verifier stage: check if reviewer explicitly returned FAIL (English or Chinese rejection)
+                # A successful process exit is not a positive review.
                 if stage.role_type == "verifier" and resp:
                     ver_upper = resp.stdout.upper()
-                    if "VERDICT:FAIL" in ver_upper or "验收未通过" in resp.stdout or "不通过" in resp.stdout[:300]:
+                    if (not re.search(r"(?m)^\s*VERDICT:\s*PASS\s*$", ver_upper)
+                            or re.search(r"VERDICT:\s*FAIL", ver_upper) or "不通过" in resp.stdout or "未通过" in resp.stdout):
+                        self._emit_event(
+                            task_id=task_id, stage_id=stage.stage_id, event_type="task_failed_closed",
+                            user_message="The reviewer did not approve the changes.",
+                            tech_detail={"code": "reviewer_rejected"},
+                        )
                         self.state_db.update_task(task_id, status="failed")
                         return {"task_id": task_id, "status": "failed", "error_code": "reviewer_rejected"}
 
@@ -1067,6 +1115,12 @@ class WorkflowEngine:
         if last_artifact is None:
             last_artifact = driver.capture_and_verify(sandbox, check_command=check_cmd)
 
+        if last_artifact.verdict != "PASS" or driver.capture_and_verify(sandbox).patch_sha256 != last_artifact.patch_sha256:
+            self.state_db.update_task(task_id, status="failed")
+            self._emit_event(task_id=task_id, event_type="task_failed_closed",
+                             user_message="Changes could not be verified. Review the workspace.",
+                             tech_detail={"code": "verification_failed"})
+            return {"task_id": task_id, "status": "failed", "error_code": "verification_failed"}
         headline = humanize_task_headline(plan_payload["goal"][:48])
         deliv_path, proof_path = write_deliverables_and_proof(
             run_dir,
@@ -1109,6 +1163,12 @@ class WorkflowEngine:
             raise KeyError(f"Task not found: {task_id!r}")
         driver = self._driver_for_task(task_row)
         sandbox = self._sandbox_from_task(task_row)
+        if task_row["status"] != "ready_to_apply":
+            raise WorkspaceViolationError("not_ready", "Only verified tasks can be applied")
+        proof = json.loads(Path(task_row["deliverables_path"]).read_text(encoding="utf-8"))
+        if (proof["verification"]["verdict"] != "PASS"
+                or driver.capture_and_verify(sandbox).patch_sha256 != proof["verification"]["patch_sha256"]):
+            raise WorkspaceViolationError("patch_changed", "The reviewed patch has changed")
         driver.apply(sandbox)
         self.state_db.update_task(task_id, status="completed")
         self.state_db.append_event(
@@ -1125,6 +1185,8 @@ class WorkflowEngine:
             raise KeyError(f"Task not found: {task_id!r}")
         driver = self._driver_for_task(task_row)
         sandbox = self._sandbox_from_task(task_row)
+        if task_row["status"] != "completed":
+            raise WorkspaceViolationError("not_applied", "Only applied tasks can be rolled back")
         driver.rollback(sandbox)
         self.state_db.update_task(task_id, status="ready_to_apply")
         self.state_db.append_event(

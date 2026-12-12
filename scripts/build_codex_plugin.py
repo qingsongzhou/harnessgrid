@@ -34,7 +34,6 @@ def build(destination: Path) -> None:
         shutil.copytree(source, plugin / "src" / "harnessgrid",
                         ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".*"))
         shutil.copytree(source / "skills", plugin / "skills")
-        shutil.copytree(ROOT / "playbooks", plugin / "playbooks")
         shutil.copy2(ROOT / "LICENSE", plugin / "LICENSE")
         write_json(plugin / ".codex-plugin" / "plugin.json", {
             "name": "harnessgrid",

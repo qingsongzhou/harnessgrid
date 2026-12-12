@@ -354,7 +354,7 @@
         subscription: "订阅",
         fallbacksCount: "+{n} 替补",
         clickToAdjust: "点击调整",
-        planTitle: "发车前排班确认",
+        planTitle: "确认本次排班",
         tweakedBadge: "已微调 {n} 项 · 仅本次",
         launching: "正在启动…",
         runNow: "确认排班并执行",
@@ -373,9 +373,9 @@
         faninGlobal2: "↓ 汇总两方独立报告",
         faninGlobal3: "↓ 汇总三方独立报告",
         serialFlow: "串行执行流程（点击任意环节微调）",
-        pinnedShort: "已锁定",
+        pinnedShort: "已选定",
         autoShort: "推荐",
-        pinnedLong: "已锁定此路线",
+        pinnedLong: "已选定，可调整",
         autoLong: "确认后锁定",
         singleTweakTitle: "单次微调 · {seat}",
         removeCBtn: "✕ 去掉该评审（改用 A+B）",
@@ -462,7 +462,7 @@
         toastSaved: "已保存{label}（已自动备份）",
         toastSaveFail: "保存失败: {err}",
         toastReset: "已恢复默认排班",
-        toastStarted: "已启动任务 {id}（后台独立进程运行中）",
+        toastStarted: "排班已确认，任务已启动",
         toastStartFail: "启动失败（请重新选择路线）: {err}",
         toastRefreshed: "已刷新最新渠道与模型配置",
         toastSummaryOk: "已发送摘要到当前对话",
@@ -510,9 +510,9 @@
         faninGlobal2: "↓ Synthesize 2 independent reports",
         faninGlobal3: "↓ Synthesize 3 independent reports",
         serialFlow: "Serial workflow (click any stage to tweak)",
-        pinnedShort: "Pinned",
+        pinnedShort: "Selected",
         autoShort: "Suggested",
-        pinnedLong: "Route pinned",
+        pinnedLong: "Selected · editable",
         autoLong: "Locked on confirmation",
         singleTweakTitle: "Single-run override · {seat}",
         removeCBtn: "✕ Skip Seat C (Use A+B)",
@@ -599,7 +599,7 @@
         toastSaved: "Saved{label} (backup created)",
         toastSaveFail: "Save failed: {err}",
         toastReset: "Restored default roster",
-        toastStarted: "Started task {id} (detached background worker)",
+        toastStarted: "Roster confirmed. Task started.",
         toastStartFail: "Start failed (please re-select route): {err}",
         toastRefreshed: "Refreshed channels and model pool",
         toastSummaryOk: "Sent summary to active chat",
@@ -711,7 +711,7 @@
       async connect() {
         try {
           const res = await this.request("ui/initialize", {
-            appInfo: { name: "HarnessGrid", version: "0.2.0" },
+            appInfo: { name: "HarnessGrid", version: "0.2.1" },
             protocolVersion: "2026-01-26",
             appCapabilities: {},
           });
@@ -1125,7 +1125,7 @@
               <div class="hdr" style="margin-bottom:12px;">
                 <div style="display:flex;align-items:center;gap:8px;font-weight:600;flex-wrap:wrap;">
                   <span class="dot dot-green"></span>
-                  <span>${esc(t("planTitle"))} · ${esc(d.playbook_id)}</span>
+                  <span>${esc(t("planTitle"))}</span>
                   ${modCount ? `<span class="pin-badge">${esc(t("tweakedBadge", { n: modCount }))}</span>` : ""}
                 </div>
                 <div style="display:flex;align-items:center;gap:6px;">
@@ -1545,7 +1545,7 @@
       return `
         <div class="shell">
           <div class="hdr" style="margin-bottom:16px;">
-            <strong style="font-size:16.5px;">HarnessGrid <span style="font-size:11.5px;color:var(--text-muted);font-weight:400;">v${esc(d.version || "0.2.0")}</span></strong>
+            <strong style="font-size:16.5px;">HarnessGrid <span style="font-size:11.5px;color:var(--text-muted);font-weight:400;">v${esc(d.version || "0.2.1")}</span></strong>
             <div class="seg">
               <button class="${state.consoleTab === "rosters" ? "active" : ""}" onclick="window._setTab('rosters')">${esc(t("tabRosters"))}</button>
               <button class="${state.consoleTab === "pool" ? "active" : ""}" onclick="window._setTab('pool')">${esc(t("tabPool"))}</button>
