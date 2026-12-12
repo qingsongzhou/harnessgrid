@@ -50,14 +50,13 @@ Use this skill whenever the user mentions **HarnessGrid** / **`hgrid`**, asks to
    hgrid rollback <task_id>
    ```
 
-## 4. Mandatory Execution Transparency & Roster Broadcast
+## 4. Chat during interactive runs
 
-Card confirmation can launch outside the chat. Before answering a status/result question, call hgrid_status with the task ID or original pln_ ID in task_id. Never infer non-execution from chat silence or relaunch on a lookup failure. Report skipped seats and invalid reports.
-
-- **Always announce the Collaboration Roster to the user when starting or reporting a HarnessGrid run**:
-  - For **`council_decision`** (or any parallel workflow): explicitly list **which models are running parallel independent analysis/decision** (`analyst_a`, `analyst_b`, `analyst_c`) and **which model is performing the final synthesis** (`decision`), based on the `execution_plan_announced` event / `roster` returned by HarnessGrid.
-  - For **`code_strict` / `app_builder` / `research_ops`**: explicitly list which model is assigned to architecture/design, implementation, and cross-family verification.
-- **Report runtime events honestly**: if a route fails over (`route_failover`), triggers quorum degradation (`council_quorum_degraded`), or fails (`stage_failed`), surface the exact affected stage, model, and reason to the user. Never present a host fallback as a completed HarnessGrid multi-model run.
+- Put only the task, seat responsibilities and constraints in goal. Keep preview and confirmation instructions outside goal.
+- In an interactive host the card shows the Collaboration Roster. Before confirmation reply only “请在卡片中选择模型并确认执行。” Do not repeat the roster, backups, task analysis or instructions. Text-only hosts still need a compact roster before confirmation.
+- Card confirmation can launch outside chat. Check hgrid_status with the task ID or original pln_ ID before reporting status. Never infer non-execution from silence or relaunch on lookup failure.
+- While running, reply once in the user's language, e.g. “你选择的 X 和 Y 正在执行任务。” Use the confirmed active analyst models from execution_plan_announced, excluding skipped seats, backups and the later synthesizer. For other workflows use the active models. No tables, IDs or technical detail.
+- Follow through completion or pause. Give the decision directly. Briefly note missing evidence, unexpected failover or blockers when relevant. Give technical details on request.
 
 ## 5. Safety & Cost Rules
 

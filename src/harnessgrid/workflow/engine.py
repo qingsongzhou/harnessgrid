@@ -74,6 +74,29 @@ _SUBSTANTIVE_KEYWORDS_RE = re.compile(
 )
 
 
+_ROSTER_SUFFIX = re.compile(
+    r"(?:^|(?<=[。！？.!?，,；;\s]))(?:请)?(?:当前|现在|本轮)?(?:仅|只|先)?(?:展示|显示|给出|预览)(?:一下)?排班(?:选择|卡|预览)?"
+    r"(?:[，,、\s]*(?:等待|等)(?:用户|我)?确认(?:后再执行)?)?"
+    r"(?:[，,、\s]*(?:不要直接执行|暂不执行))?[。.!！\s]*$"
+    r"|(?:^|(?<=[.!?\n]))\s*(?:only\s+)?(?:show|preview)\s+(?:the\s+)?roster(?:\s+first)?"
+    r"(?:[,\s]+(?:and\s+)?wait for (?:my |user )?confirmation)?[.! \n]*$", re.I,
+)
+_PENDING_ROSTER = re.compile(
+    r"^[\s#*]*排班(?:卡|选择)?预览(?:[（(｜|：:\s*]|$)|已排入预览|待(?:你|您|用户)确认后.{0,24}(?:评估|评审|分析|汇总)"
+    r"|(?:尚未|未|暂未)(?:启动评审|开评|形成决策)|请确认是否按此排班"
+    r"|(?:等待|待)(?:用户|你|您)?确认(?:排班|后再(?:执行|评审)|[。！! ]*$)"
+    r"|^[\s#*]*roster preview\b|\b(?:awaiting|waiting for) (?:your |user )?(?:roster )?confirmation\b",
+    re.I,
+)
+
+
+def council_prompt_goal(goal: str) -> str:
+    # Keep the original goal for audit. Only remove the trailing card instruction.
+    objective = _ROSTER_SUFFIX.sub("", goal).strip()
+    return ("Roster confirmed. Perform your assigned review or decision now. "
+            "Do not request roster confirmation. Respect all task constraints.\nGoal: " + objective)
+
+
 def validate_parallel_review(raw_text: str) -> tuple[bool, str | None]:
     """Validate whether a parallel council analyst produced a substantive review.
 
@@ -83,6 +106,10 @@ def validate_parallel_review(raw_text: str) -> tuple[bool, str | None]:
     cleaned = sanitize_text(raw_text or "").strip()
     if not cleaned or _PLACEHOLDER_REVIEW_RE.fullmatch(cleaned):
         return False, "empty_review"
+    if _PENDING_ROSTER.search(cleaned) or re.fullmatch(
+        r"(?:当前仅预览排班[，, ]*)?(?:等待|待)(?:你|您|用户)?确认[。！! ]*", cleaned
+    ):
+        return False, "pending_roster_review"
 
     non_empty_lines = [line.strip() for line in cleaned.splitlines() if line.strip()]
     # Progress updates can span multiple paragraphs and mention planned risk checks.
@@ -781,7 +808,7 @@ class WorkflowEngine:
                         "analyst_c": "Assess user experience, friction and adoption risks.",
                     }.get(st_req.stage_id, "Assess risks and alternatives.")
                     prompt_text = (
-                        f"Goal: {plan_payload['goal']}\n"
+                        f"{council_prompt_goal(plan_payload['goal'])}\n"
                         f"Independent Analyst Stage: {st_req.stage_id} ({st_req.role_type})\n"
                         f"Unless the goal assigns a different role, focus on this question: {focus}\n"
                         "Return only the completed independent report without progress updates. "
@@ -931,7 +958,9 @@ class WorkflowEngine:
             stage_passed = False
 
             for attempt in range(1, max_attempts + 1):
-                prompt = f"Goal: {plan_payload['goal']}\nStage: {stage.stage_id} ({stage.role_type})"
+                goal_line = (council_prompt_goal(plan_payload["goal"]) if stage.collect_from_group
+                             else f"Goal: {plan_payload['goal']}")
+                prompt = f"{goal_line}\nStage: {stage.stage_id} ({stage.role_type})"
                 for prior in playbook.stages:
                     if prior.stage_id in completed and prior.role_type == "architect" and not prior.parallel_group:
                         saved = run_dir / "stages" / f"{prior.stage_id}.md"
@@ -974,6 +1003,8 @@ class WorkflowEngine:
                         )
                     sections.append(
                         "\n=== SYNTHESIS INSTRUCTIONS ===\n"
+                        "Use only the seats supplied below by name, regardless of the original roster: "
+                        + ", ".join(sorted(collected)) + ".\n"
                         "Synthesize directly from the independent analyst reports above—do NOT spend time re-scanning the repository.\n"
                         "Compare consensus and divergences across all analysts, resolve conflicts with clear trade-offs, "
                         "and output the final unified decision plan directly in Markdown."

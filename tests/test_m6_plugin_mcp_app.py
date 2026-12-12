@@ -505,10 +505,12 @@ class TestM6PluginMCPApp(unittest.TestCase):
     def test_preamble_only_review_rejected_and_exhausted_confirmed_backups_wait_without_leaving_scope(self) -> None:
         """Preamble-only reviews are excluded from quorum; exhausted confirmed backups pause and never touch unconfirmed routes."""
         import time
-        from harnessgrid.workflow.engine import validate_parallel_review
+        from harnessgrid.workflow.engine import council_prompt_goal, validate_parallel_review
         from harnessgrid.ui_assets import load_app_html
 
         # Unit checks on validate_parallel_review
+        self.assertIn("评估是否展示排班卡", council_prompt_goal("评估是否展示排班卡。"))
+        self.assertNotIn("排班卡", council_prompt_goal("做评审。请先展示排班卡，等待我确认，不要直接执行。"))
         self.assertEqual(validate_parallel_review("   \n\t "), (False, "empty_review"))
         self.assertEqual(
             validate_parallel_review("好的，我先来查看仓库结构并评估开源发布准备情况。"),
@@ -519,6 +521,10 @@ class TestM6PluginMCPApp(unittest.TestCase):
             (False, "preamble_only_review"),
         )
         self.assertEqual(validate_parallel_review("补齐发布前历史审查。"), (True, None))
+        for pending in ("**排班预览（未开评，待确认）**", "已排入预览。待你确认后，独立评估成本。",
+                        "当前仅预览排班，等待用户确认。", "Waiting for your confirmation."):
+            self.assertEqual(validate_parallel_review(pending), (False, "pending_roster_review"))
+        self.assertEqual(validate_parallel_review("建议保留排班预览，降低误操作风险。"), (True, None))
         self.assertEqual(validate_parallel_review("我先核对版本，发现发布包缺失。"), (True, None))
         self.assertEqual(validate_parallel_review("I will assess risks.\nLet me check the build."), (False, "preamble_only_review"))
         self.assertEqual(validate_parallel_review("暂缓公开，先完成 wheel 安装验收。"), (True, None))
@@ -748,11 +754,16 @@ class TestM6PluginMCPApp(unittest.TestCase):
             def _mock_exec(req: HarnessRequest, _a: object) -> HarnessResponse:
                 invoked_stages.append(req.stage_id)
                 output = f"analysis:{req.stage_id}"
+                prompts[req.stage_id] = req.prompt
+                if req.stage_id == "decision" and invalid_d:
+                    output = "## 排班预览｜待确认\n当前尚未启动评审，未形成决策。"
                 if req.stage_id == "analyst_a" and invalid_a:
                     output = "我先按产品竞争力这一席做独立评审：核对定位。\n\n评审范围限定在产品竞争力。我先核对版本声明，再对照同类工具。"
                 return HarnessResponse(exit_code=0, stdout=output, stderr="", requested_model=req.route.model)
 
             invalid_a = False
+            invalid_d = False
+            prompts = {}
 
             engine = WorkflowEngine(cfg, db, adapters={"mock": MockHarnessAdapter(_mock_exec)})
             srv = HarnessGridMCPServer(cfg, db, config_path=cfg_path, ui_enabled=True)
@@ -764,7 +775,7 @@ class TestM6PluginMCPApp(unittest.TestCase):
                     "jsonrpc": "2.0", "id": 1, "method": "tools/call",
                     "params": {
                         "name": "hgrid_plan",
-                        "arguments": {"goal": "Two-seat council test", "workspace_path": str(work), "playbook": "council_decision"},
+                        "arguments": {"goal": "Two-seat council test。禁止联网。当前仅预览排班，等待用户确认。", "workspace_path": str(work), "playbook": "council_decision"},
                     },
                 }
             )["result"]["structuredContent"]
@@ -804,6 +815,10 @@ class TestM6PluginMCPApp(unittest.TestCase):
             self.assertIn("analyst_b", invoked_stages)
             self.assertIn("decision", invoked_stages)
             self.assertNotIn("analyst_c", invoked_stages)
+            for stage in ("analyst_a", "analyst_b", "decision"):
+                self.assertIn("禁止联网", prompts[stage])
+                self.assertNotIn("等待用户确认", prompts[stage])
+                self.assertIn("Roster confirmed", prompts[stage])
             status = srv._call_tool("hgrid_status", {"task_id": plan_sc["plan_id"]})
             self.assertEqual(status["task_id"], task_id)
             invalid_a = True
@@ -822,6 +837,22 @@ class TestM6PluginMCPApp(unittest.TestCase):
             self.assertEqual(status["status"], "failed")
             self.assertCountEqual(invoked_stages, ["analyst_a", "analyst_b"])
             self.assertIn("stage_invalid_report", [e["event_type"] for e in status["events"]])
+            invalid_a, invalid_d = False, True
+            plan = srv._call_tool("hgrid_plan", {
+                "goal": "Reject pending synthesis", "workspace_path": str(work), "playbook": "council_decision",
+            })
+            launched = srv._call_tool("hgrid_ui_execute_plan", {
+                "plan_id": plan["plan_id"], "pinned_routes": {"analyst_c": "__skip__"},
+            })
+            for _ in range(60):
+                status = srv._call_tool("hgrid_status", {"task_id": launched["task_id"]})
+                if status.get("status") == "failed":
+                    break
+                time.sleep(0.05)
+            self.assertEqual(status["status"], "failed")
+            self.assertFalse(status.get("council_decision_summary"))
+            self.assertTrue(any(e["stage_id"] == "decision" and e["event_type"] == "stage_invalid_report"
+                                for e in status["events"]))
 
     def test_bilingual_en_zh_humanizer_and_ui_i18n(self) -> None:
         """Both English and Chinese locales work cleanly in backend events and MCP App UI."""

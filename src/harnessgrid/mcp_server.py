@@ -48,7 +48,7 @@ TOOLS_MANIFEST: list[dict[str, Any]] = [
     },
     {
         "name": "hgrid_plan",
-        "description": "DEFAULT FIRST STEP for all HarnessGrid tasks in UI hosts. ALWAYS call hgrid_plan FIRST (instead of hgrid_run) to render the interactive Pre-run Plan Card showing the default collaboration roster & fallback models, so the user can tweak single-run models or click Run with zero LLM tokens.",
+        "description": "Call hgrid_plan first in UI hosts. Put only the task and constraints in goal. Omit card preview and confirmation instructions. The interactive card shows the roster. Reply with one short confirmation hint only, no roster recap or analysis. Wait for the card click.",
         "inputSchema": {
             "type": "object",
             "required": ["goal", "workspace_path"],

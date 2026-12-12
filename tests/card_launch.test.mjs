@@ -10,7 +10,7 @@ for (const mode of ["accepted", "unsupported", "rejected", "error", "launchFaile
   test("card launch notification: " + mode, async () => {
     const messages = [], polls = [], toasts = [];
     const context = vm.createContext({
-      window: { addEventListener() {} }, document: { documentElement: {} },
+      window: { addEventListener() {} }, document: { documentElement: { dataset: {} } },
       navigator: { language: "en" }, setTimeout() {}, polls, toasts,
     });
     // Hold initialization at the host handshake and inject the card's tool responses.
@@ -20,7 +20,13 @@ for (const mode of ["accepted", "unsupported", "rejected", "error", "launchFaile
       startPolling = id => polls.push(id);
       showToast = text => toasts.push(text);
       state.lang = "en";
-      state.data = { view: "plan", roster: [] };
+      state.data = { view: "plan", playbook_id: "council_decision", roster: [
+        { stage_id: "analyst_a", model: "Alpha", parallel_group: "analysts" },
+        { stage_id: "analyst_b", model: "Beta", parallel_group: "analysts" },
+        { stage_id: "analyst_c", model: "Gamma", parallel_group: "analysts" },
+        { stage_id: "decision", model: "Final" },
+      ], available_models: [{ route_id: "override", model: "Delta" }] };
+      state.planPins.analyst_a = "override";
       ({ bridge, state })
     `, context);
     bridge.hostCapabilities = { message: mode !== "unsupported" };
@@ -30,6 +36,7 @@ for (const mode of ["accepted", "unsupported", "rejected", "error", "launchFaile
       if (mode === "error") throw new Error("host unavailable");
       return { isError: mode === "rejected" };
     };
+    state.planSkipC = mode !== "accepted";
     await context.window._planExecute("pln_test");
     await new Promise(resolve => setImmediate(resolve));
     assert.deepEqual(polls, mode === "launchFailed" ? [] : ["tsk_test"]);
@@ -37,6 +44,9 @@ for (const mode of ["accepted", "unsupported", "rejected", "error", "launchFaile
     if (messages.length) {
       assert.equal(messages[0][0], "ui/message");
       assert.match(messages[0][1], /tsk_test/);
+      assert.match(messages[0][1], /Delta, Beta/);
+      assert.equal(messages[0][1].includes("Gamma"), !state.planSkipC);
+      assert.doesNotMatch(messages[0][1], /Alpha|Final/);
     }
     if (mode !== "launchFailed") {
       assert.equal(state.view, "run");
