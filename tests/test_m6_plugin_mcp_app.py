@@ -519,6 +519,8 @@ class TestM6PluginMCPApp(unittest.TestCase):
             (False, "preamble_only_review"),
         )
         self.assertEqual(validate_parallel_review("补齐发布前历史审查。"), (True, None))
+        self.assertEqual(validate_parallel_review("我先核对版本，发现发布包缺失。"), (True, None))
+        self.assertEqual(validate_parallel_review("I will assess risks.\nLet me check the build."), (False, "preamble_only_review"))
         self.assertEqual(validate_parallel_review("暂缓公开，先完成 wheel 安装验收。"), (True, None))
 
         # Scenario: analyst_a is locked to primary-only (hits 429 -> waiting_quota), analyst_b succeeds,
@@ -745,7 +747,12 @@ class TestM6PluginMCPApp(unittest.TestCase):
 
             def _mock_exec(req: HarnessRequest, _a: object) -> HarnessResponse:
                 invoked_stages.append(req.stage_id)
-                return HarnessResponse(exit_code=0, stdout=f"analysis:{req.stage_id}", stderr="", requested_model=req.route.model)
+                output = f"analysis:{req.stage_id}"
+                if req.stage_id == "analyst_a" and invalid_a:
+                    output = "我先按产品竞争力这一席做独立评审：核对定位。\n\n评审范围限定在产品竞争力。我先核对版本声明，再对照同类工具。"
+                return HarnessResponse(exit_code=0, stdout=output, stderr="", requested_model=req.route.model)
+
+            invalid_a = False
 
             engine = WorkflowEngine(cfg, db, adapters={"mock": MockHarnessAdapter(_mock_exec)})
             srv = HarnessGridMCPServer(cfg, db, config_path=cfg_path, ui_enabled=True)
@@ -797,6 +804,24 @@ class TestM6PluginMCPApp(unittest.TestCase):
             self.assertIn("analyst_b", invoked_stages)
             self.assertIn("decision", invoked_stages)
             self.assertNotIn("analyst_c", invoked_stages)
+            status = srv._call_tool("hgrid_status", {"task_id": plan_sc["plan_id"]})
+            self.assertEqual(status["task_id"], task_id)
+            invalid_a = True
+            invoked_stages.clear()
+            plan = srv._call_tool("hgrid_plan", {
+                "goal": "Reject progress only", "workspace_path": str(work), "playbook": "council_decision",
+            })
+            launched = srv._call_tool("hgrid_ui_execute_plan", {
+                "plan_id": plan["plan_id"], "pinned_routes": {"analyst_c": "__skip__"},
+            })
+            for _ in range(60):
+                status = srv._call_tool("hgrid_status", {"task_id": launched["task_id"]})
+                if status.get("status") == "failed":
+                    break
+                time.sleep(0.05)
+            self.assertEqual(status["status"], "failed")
+            self.assertCountEqual(invoked_stages, ["analyst_a", "analyst_b"])
+            self.assertIn("stage_invalid_report", [e["event_type"] for e in status["events"]])
 
     def test_bilingual_en_zh_humanizer_and_ui_i18n(self) -> None:
         """Both English and Chinese locales work cleanly in backend events and MCP App UI."""

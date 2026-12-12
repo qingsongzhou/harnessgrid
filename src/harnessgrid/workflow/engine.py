@@ -65,7 +65,7 @@ _PREAMBLE_ONLY_EN_RE = re.compile(
 _PREAMBLE_ONLY_ZH_RE = re.compile(
     r"^(?:(?:好的|收到|明白|没问题|当然|可以|嗯|行)[，,！!。.\s]*)?"
     r"(?:我(?:将|马上|现在|会|正在|先)?(?:来|去)?|让我(?:先)?(?:来|去)?|正在|开始|先(?:来|去)?)"
-    r"(?:查看|检查|读取|分析|评估|梳理|了解|看看|调研|审阅|审查|排查|处理)"
+    r"(?:查看|检查|读取|分析|评估|梳理|了解|看看|调研|审阅|审查|排查|处理|核对|对照|按.{1,60}?(?:评审|分析|检查))"
 )
 _SUBSTANTIVE_KEYWORDS_RE = re.compile(
     r"(?:建议|结论|暂缓|推荐|风险|问题|缺口|阻断|通过|不建议|不具备|具备|发布判断|下一步|"
@@ -77,14 +77,26 @@ _SUBSTANTIVE_KEYWORDS_RE = re.compile(
 def validate_parallel_review(raw_text: str) -> tuple[bool, str | None]:
     """Validate whether a parallel council analyst produced a substantive review.
 
-    Rejects empty/placeholder output and short opening preambles that contain
-    no concrete analysis or recommendation.
+    Reject placeholders and recognizable progress updates. This is a heuristic,
+    not a semantic assessment of the report's accuracy.
     """
     cleaned = sanitize_text(raw_text or "").strip()
     if not cleaned or _PLACEHOLDER_REVIEW_RE.fullmatch(cleaned):
         return False, "empty_review"
 
     non_empty_lines = [line.strip() for line in cleaned.splitlines() if line.strip()]
+    # Progress updates can span multiple paragraphs and mention planned risk checks.
+    sentences = [s.strip(" \t#*-•") for s in re.split(r"[。！？\n]|(?<=[.!?])\s+", cleaned)]
+    parts = [s for s in sentences if s]
+    progress_only = parts and all(
+        _PREAMBLE_ONLY_ZH_RE.match(s) or _PREAMBLE_ONLY_EN_RE.match(s)
+        or re.match(r"^(?:本次)?(?:评审|分析|检查)范围(?:限定在|为|包括)", s)
+        for s in parts
+    )
+    if progress_only:
+        if re.search(r"发现|结果显示|结论[：:]|建议[：:]|\b(?:found|verdict:|recommendation:)", cleaned, re.I):
+            return True, None
+        return False, "preamble_only_review"
     has_list_structure = sum(
         1 for line in non_empty_lines if re.match(r"^(?:[-*•]|\d+[.)]|#{1,6}\s)", line)
     ) >= 2
@@ -772,7 +784,8 @@ class WorkflowEngine:
                         f"Goal: {plan_payload['goal']}\n"
                         f"Independent Analyst Stage: {st_req.stage_id} ({st_req.role_type})\n"
                         f"Unless the goal assigns a different role, focus on this question: {focus}\n"
-                        "Provide your independent analysis, key trade-offs, risks, and recommended solution."
+                        "Return only the completed independent report without progress updates. "
+                        "Include concrete findings, supporting evidence, trade-offs, risks and a recommendation."
                     )
                     ok_r, resp_r, chosen_r, err_r = self._invoke_stage_with_failover(
                         task_id=task_id,

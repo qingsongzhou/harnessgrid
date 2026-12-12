@@ -52,6 +52,8 @@ Use this skill whenever the user mentions **HarnessGrid** / **`hgrid`**, asks to
 
 ## 4. Mandatory Execution Transparency & Roster Broadcast
 
+Card confirmation can launch outside the chat. Before answering a status/result question, call hgrid_status with the task ID or original pln_ ID in task_id. Never infer non-execution from chat silence or relaunch on a lookup failure. Report skipped seats and invalid reports.
+
 - **Always announce the Collaboration Roster to the user when starting or reporting a HarnessGrid run**:
   - For **`council_decision`** (or any parallel workflow): explicitly list **which models are running parallel independent analysis/decision** (`analyst_a`, `analyst_b`, `analyst_c`) and **which model is performing the final synthesis** (`decision`), based on the `execution_plan_announced` event / `roster` returned by HarnessGrid.
   - For **`code_strict` / `app_builder` / `research_ops`**: explicitly list which model is assigned to architecture/design, implementation, and cross-family verification.

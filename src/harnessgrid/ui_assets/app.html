@@ -462,7 +462,9 @@
         toastSaved: "已保存{label}（已自动备份）",
         toastSaveFail: "保存失败: {err}",
         toastReset: "已恢复默认排班",
-        toastStarted: "排班已确认，任务已启动",
+        toastStarted: "排班已确认，任务已启动 {id}",
+        launchChat: "HarnessGrid 已确认排班，任务 {id}。请用 hgrid_status 核实并回复当前进度，跟进至结束或暂停，汇报结果和缺席情况。不要重复启动或应用改动。",
+        launchLocal: "任务 {id} 已启动，无法通知对话。可在卡片查看进度，或在对话中发送任务编号查询。",
         toastStartFail: "启动失败（请重新选择路线）: {err}",
         toastRefreshed: "已刷新最新渠道与模型配置",
         toastSummaryOk: "已发送摘要到当前对话",
@@ -599,7 +601,9 @@
         toastSaved: "Saved{label} (backup created)",
         toastSaveFail: "Save failed: {err}",
         toastReset: "Restored default roster",
-        toastStarted: "Roster confirmed. Task started.",
+        toastStarted: "Roster confirmed. Task started {id}",
+        launchChat: "HarnessGrid roster confirmed for task {id}. Check hgrid_status, acknowledge progress and follow until completion or pause. Report results and missing seats. Do not relaunch or apply changes.",
+        launchLocal: "Task {id} started. Chat notification unavailable. Track the card or ask in chat with this ID.",
         toastStartFail: "Start failed (please re-select route): {err}",
         toastRefreshed: "Refreshed channels and model pool",
         toastSummaryOk: "Sent summary to active chat",
@@ -748,8 +752,8 @@
       }
       async sendMessage(text) {
         if (!this.hostCapabilities || !this.hostCapabilities.message) return false;
-        await this.request("ui/message", { role: "user", content: [{ type: "text", text }] });
-        return true;
+        const result = await this.request("ui/message", { role: "user", content: [{ type: "text", text }] });
+        return !result?.isError;
       }
     }
 
@@ -1866,6 +1870,11 @@
           render();
           startPolling(res.task_id, 0);
           showToast(t("toastStarted", { id: res.task_id }));
+          // Host messaging is optional and must never change the launch outcome.
+          const id = res.task_id;
+          bridge.sendMessage(t("launchChat", { id })).catch(() => false).then(sent => {
+            if (!sent && state.data?.task_id === id) showToast(t("launchLocal", { id }));
+          });
         } else {
           showToast(t("toastStartFail", { err: (res && res.error) || "unknown" }));
           render();

@@ -98,7 +98,7 @@ TOOLS_MANIFEST: list[dict[str, Any]] = [
     },
     {
         "name": "hgrid_status",
-        "description": "Get status, deliverables, and dual-tone events for a HarnessGrid task.",
+        "description": "Get status, deliverables and events. Pass the task ID or original pln_ ID as task_id to check a card launch before assuming it has not run.",
         "inputSchema": {
             "type": "object",
             "required": ["task_id"],
@@ -491,6 +491,8 @@ class HarnessGridMCPServer:
 
         if name == "hgrid_status":
             task_id = str(arguments["task_id"])
+            if task_id.startswith("pln_"):
+                task_id = "tsk_" + task_id.removeprefix("pln_")
             task = self.state_db.get_task(task_id)
             if not task:
                 return {"error": f"task not found: {task_id}"}

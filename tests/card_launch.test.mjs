@@ -1,0 +1,46 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+import vm from "node:vm";
+
+const html = readFileSync(new URL("../src/harnessgrid/ui_assets/app.html", import.meta.url), "utf8");
+const script = html.split("<script>")[1].split("</script>")[0];
+
+for (const mode of ["accepted", "unsupported", "rejected", "error", "launchFailed"]) {
+  test("card launch notification: " + mode, async () => {
+    const messages = [], polls = [], toasts = [];
+    const context = vm.createContext({
+      window: { addEventListener() {} }, document: { documentElement: {} },
+      navigator: { language: "en" }, setTimeout() {}, polls, toasts,
+    });
+    // Hold initialization at the host handshake and inject the card's tool responses.
+    vm.runInContext(script, context);
+    const { bridge, state } = vm.runInContext(`
+      render = () => {};
+      startPolling = id => polls.push(id);
+      showToast = text => toasts.push(text);
+      state.lang = "en";
+      state.data = { view: "plan", roster: [] };
+      ({ bridge, state })
+    `, context);
+    bridge.hostCapabilities = { message: mode !== "unsupported" };
+    bridge.callTool = async () => mode === "launchFailed" ? { error: "blocked" } : { task_id: "tsk_test" };
+    bridge.request = async (method, payload) => {
+      messages.push([method, payload.content[0].text]);
+      if (mode === "error") throw new Error("host unavailable");
+      return { isError: mode === "rejected" };
+    };
+    await context.window._planExecute("pln_test");
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(polls, mode === "launchFailed" ? [] : ["tsk_test"]);
+    assert.equal(messages.length, ["unsupported", "launchFailed"].includes(mode) ? 0 : 1);
+    if (messages.length) {
+      assert.equal(messages[0][0], "ui/message");
+      assert.match(messages[0][1], /tsk_test/);
+    }
+    if (mode !== "launchFailed") {
+      assert.equal(state.view, "run");
+      assert.equal(toasts.at(-1).includes("notification unavailable"), mode !== "accepted");
+    }
+  });
+}
