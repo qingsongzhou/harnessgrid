@@ -20,6 +20,8 @@ hgrid demo
 hgrid demo --council
 ```
 
+**Offline install** · If a proxy blocks build tools, place the release wheel next to `pyproject.toml` and replace `python -m pip install .` with `python -m pip install --no-index --no-deps ./harnessgrid-0.2.1-py3-none-any.whl`.
+
 | Try | What to watch for |
 | --- | --- |
 | A model hits a limit | Two simulated 429 responses. The next approved model receives the completed design. Look for `Failovers: 2`. |

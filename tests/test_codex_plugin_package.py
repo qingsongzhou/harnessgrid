@@ -69,4 +69,3 @@ class CodexPluginPackageTest(unittest.TestCase):
             )
             self.assertFalse(replies[4]["isError"])
             self.assertEqual(replies[4]["structuredContent"]["view"], "plan")
-

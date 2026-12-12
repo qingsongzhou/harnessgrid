@@ -20,6 +20,8 @@ hgrid demo
 hgrid demo --council
 ```
 
+**离线安装** · 如果代理阻止下载构建工具，把随附的 wheel 放在 `pyproject.toml` 同级目录，将上面的 `python -m pip install .` 换成 `python -m pip install --no-index --no-deps ./harnessgrid-0.2.1-py3-none-any.whl`。
+
 | 你能验证什么 | 观察结果 |
 | --- | --- |
 | 主模型限额后自动接力 | 连续模拟两次 429，下一位候补收到上一步的设计成果。终端显示 `Failovers: 2` |
