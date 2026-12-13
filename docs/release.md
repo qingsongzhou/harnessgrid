@@ -8,7 +8,10 @@
 | Codex CLI 0.177.1 | Local marketplace install in isolated CODEX_HOME. Bundled MCP startup, plan and HTML covered separately |
 | Antigravity | Temporary plugin home, generated MCP command, handshake, plan, UI resource and uninstall |
 | Shared card | Browser preview with mock routes. Host-specific protocol tests simulate both client identities |
-| Pending | GitHub-hosted CI, native desktop runs on the release candidate, two independent first-time users |
+| GitHub Actions · 2026-12-13 | Commit `4ee6c22`, run `49081943874` passed all eight Linux/macOS jobs on Python 3.11–3.14. Verify the final candidate commit separately. |
+| Documentation preview · 2026-12-13 | Chrome, real shared card with simulated routes. A exhausted Primary and Standby, Rescue completed, C returned an empty report, and D used two valid reports. [Plan](plan-en.png) · [Result](result-en.png) |
+| Local preflight · 2026-12-13 | macOS, Python 3.14. Fresh source install, both offline demos, wheel smoke check, 57 Python and 7 Node tests passed. Gitleaks 8.30.1 reported no matches in the 40-commit baseline or extracted packages. Repeat scans on the final release. |
+| Pending | Native desktop runs on the final candidate, two independent first-time users, final artifact checks and owner approval |
 
 ## Before promoting a candidate
 
@@ -34,5 +37,7 @@ Give two uninvolved testers separate clean environments, the same archive and RE
 | B | Pending | — | — | — |
 
 ## Changes
+
+The card now waits for completion or a pause before notifying chat. A compatible host and an active card are required. Text clients can use `hgrid_wait`. Light Mode selects two reviewers. The source archive includes bilingual screenshots and the Node card regression suite.
 
 Bundled workflow templates, ordered subscription backups, shared confirmation and progress cards, missing-review filtering, stricter reviewer verdicts, safer patch application and rollback, and an offline preview. Back up local configuration before upgrading. Finish active tasks on the previous version first. Old runs may lack the inverse patch required by this version. To revert, reinstall the previous version in a separate environment and re-register its integration.

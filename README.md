@@ -1,14 +1,36 @@
 # HarnessGrid
 
-### Turn your AI subscriptions into one coordinated team.
-
-Use Codex, Claude, Gemini and other AI assistants together. Choose your team, get independent reviews, and automatically switch when a model hits its limit.
+**Ask several AI assistants to review one project and get one recommendation.** HarnessGrid connects local tools such as Codex, Claude Code and Antigravity. Pick two or three independent reviewers and a model to combine their reports. If a reviewer hits a quota limit, HarnessGrid tries the subscription backups you approved in order.
 
 [简体中文](README.zh-CN.md) · [Desktop setup](docs/hosts.md) · [Release checks](docs/release.md) · [Contributing](CONTRIBUTING.md)
 
 **0.2.2rc1 · Alpha** · Python 3.11–3.14 · Git · macOS and Linux target · No required third-party Python runtime packages
 
-## Try it without a key
+## See the plugin in action
+
+**1. Choose the team.** For a release review, click a seat to set its model and backups. Check the cost mode before confirming. Light Mode uses two reviewers and a separate synthesis step.
+
+![Confirmation card with three reviewers, backups for A and a synthesis seat](docs/plan-en.png)
+
+**2. Check what counted.** Here A reached its second backup, Rescue. C sent an empty report. The final recommendation flags the missing UX review and draws on two valid reports.
+
+![Result card showing two valid reviews and a missing perspective](docs/result-en.png)
+
+These screenshots show the shared plugin card in a browser with simulated models. To try it **without installing**, choose **Code → Download ZIP** on GitHub. Extract the archive, open the folder containing `pyproject.toml` and run this command with Python 3.11–3.14.
+
+```bash
+PYTHONPATH=src python3 scripts/preview_card.py
+```
+
+Open the local URL it prints. Click A, add **Standby** then **Rescue**, and confirm. Stop the preview with Ctrl+C.
+
+## Let your agent install it
+
+Open the trusted source folder in your agent and paste this request. For manual setup, follow the [Codex](docs/hosts.md#codex) or [Antigravity](docs/hosts.md#antigravity) guide after installing the CLI below.
+
+> Install HarnessGrid from this checkout. Read README.md and docs/hosts.md. Check Git and Python 3.11–3.14, create a dedicated persistent virtual environment, install the CLI and run both offline demos. Ask which desktop app to connect if unclear. Check for existing integrations, show me the changes and wait for approval before configuring the plugin. Preserve existing settings. Do not read secrets, call live models or enable paid routes. Report the version, demo results, how to open the card in a new chat and how to uninstall.
+
+## Install the CLI yourself
 
 From the source archive or checkout, open a terminal at the folder containing `pyproject.toml`. Source installation may download build tools. The demos run offline with simulated models in a temporary Git repository.
 
@@ -20,7 +42,7 @@ hgrid demo
 hgrid demo --council
 ```
 
-**Offline install** · If a proxy blocks build tools, place the release wheel next to `pyproject.toml` and replace `python -m pip install .` with `python -m pip install --no-index --no-deps ./harnessgrid-0.2.2rc1-py3-none-any.whl`.
+**Offline install** · The GitHub source ZIP does not include a wheel. If you have a trusted wheel, place it next to `pyproject.toml` and replace `python -m pip install .` with `python -m pip install --no-index --no-deps ./harnessgrid-0.2.2rc1-py3-none-any.whl`.
 
 | Try | What to watch for |
 | --- | --- |
@@ -28,7 +50,7 @@ hgrid demo --council
 | Independent code review | A real unit test catches a faulty discount calculation. After repair, a separate simulated reviewer approves. Look for `Verdict: PASS` and `Rollback verified: True`. |
 | Release readiness | One reviewer sends an empty report. Only two reach the final decision. Look for `2/3 valid reviews`. |
 
-**Try the real card with simulated models** · Run `python scripts/preview_card.py` and open the local URL it prints. Click A, add Rescue and Standby, move Standby up, then confirm. Expand details to inspect the result. Stop with Ctrl+C. [Replay the terminal demo](docs/demo.cast) with `asciinema play docs/demo.cast`.
+[Replay the terminal demo](docs/demo.cast) with `asciinema play docs/demo.cast`.
 
 ## Connect a real assistant
 

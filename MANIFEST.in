@@ -1,6 +1,6 @@
 include README.zh-CN.md SECURITY.md CONTRIBUTING.md AGENTS.md
-recursive-include docs *.md *.cast
+recursive-include docs *.md *.cast *.png
 recursive-include examples *.toml
 recursive-include scripts *.py
 recursive-include schemas *.json
-recursive-include tests *.py
+recursive-include tests *.py *.mjs

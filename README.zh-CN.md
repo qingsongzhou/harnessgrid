@@ -1,14 +1,36 @@
 # HarnessGrid
 
-### 把你已有的 AI 订阅，变成一支协同工作的团队。
-
-自由组合多个 AI，独立评审、自动接力，在你熟悉的工具中完成任务。
+**让多个 AI 分别评审同一个项目，再把不同意见汇成一份建议。** HarnessGrid 可以接入本机的 Codex、Claude Code 和 Antigravity 等工具。你选两到三位评审，再指定一个模型汇总。某个模型额度用完时，系统按你确认的顺序尝试订阅替补。
 
 [English](README.md) · [桌面安装](docs/hosts.md) · [验收清单](docs/release.md) · [参与贡献](CONTRIBUTING.md)
 
 **0.2.2rc1 · Alpha** · Python 3.11–3.14 · Git · 目标平台为 macOS 和 Linux · 核心运行时仅依赖 Python 标准库
 
-## 不用账号，先跑一次
+## 插件长什么样
+
+**第一步，选谁来评。** 以评估项目能否开源为例，点击 A、B、C 席选择模型和替补，D 席负责汇总。想减少用量，可以点「轻量省流」改为两席评审。核对计费方式后再点「确认排班并执行」。
+
+![排班卡展示三席独立评审、A 席替补和 D 席汇总](docs/plan-zh.png)
+
+**第二步，看哪些意见被采纳。** 这次 A 席连续两次遇到限额，由第二替补 Rescue 完成。C 席交了空白报告，所以 D 只汇总了两份有效意见，并指出还缺用户体验评审。
+
+![结论卡显示收到两份有效评审，并标出 C 席缺失](docs/result-zh.png)
+
+以上是插件共用卡片的浏览器截图，使用模拟模型。**免安装体验**只需要 Python 3.11–3.14。在 GitHub 点击 **Code → Download ZIP**，解压后进入含 `pyproject.toml` 的目录，运行下面这条命令。
+
+```bash
+PYTHONPATH=src python3 scripts/preview_card.py
+```
+
+打开终端打印的本机网址，点击 A 席，依次添加 **Standby** 和 **Rescue**，再确认排班即可复现。按 Ctrl+C 关闭预览。
+
+## 交给你的 Agent 安装
+
+用 Agent 打开可信的源码目录，复制下面这段话。想自己安装，也可以先按下一节装好命令行工具，再接入 [Codex](docs/hosts.md#codex) 或 [Antigravity](docs/hosts.md#antigravity)。
+
+> 请从当前源码目录安装 HarnessGrid。先读 README.zh-CN.md 和 docs/hosts.md，检查 Git 和 Python 3.11–3.14，创建长期保留的独立虚拟环境，安装命令行工具并跑通两个离线演示。如果不确定我要接入哪个桌面应用，先问我。检查已有插件和 MCP 配置，列出拟改动项，等我确认后再接入插件。保留原配置，不读取密钥、不调用真实模型、不开启付费渠道。最后告诉我版本、演示结果、如何在新对话打开排班卡，以及如何卸载。
+
+## 手动安装命令行工具
 
 下载并解压源码，在包含 `pyproject.toml` 的目录打开终端。源码安装可能联网获取构建工具。两个演示都在临时 Git 仓库中运行，使用模拟模型，无需 API Key。
 
@@ -20,7 +42,7 @@ hgrid demo
 hgrid demo --council
 ```
 
-**离线安装** · 如果代理阻止下载构建工具，把随附的 wheel 放在 `pyproject.toml` 同级目录，将上面的 `python -m pip install .` 换成 `python -m pip install --no-index --no-deps ./harnessgrid-0.2.2rc1-py3-none-any.whl`。
+**离线安装** · GitHub 源码 ZIP 不含 wheel。如果已另行取得可信的 wheel，把它放在 `pyproject.toml` 同级目录，将安装命令换成 `python -m pip install --no-index --no-deps ./harnessgrid-0.2.2rc1-py3-none-any.whl`。
 
 | 你能验证什么 | 观察结果 |
 | --- | --- |
@@ -28,7 +50,7 @@ hgrid demo --council
 | 一个模型写代码，另一个验收 | 真实单测发现折扣算法错误，修复后由另一个模拟模型验收。显示 `Verdict: PASS` 和 `Rollback verified: True` |
 | 多模型评估开源准备 | 一席返回空白，只有两份报告进入综合。显示 `2/3 valid reviews` |
 
-**亲手试排班卡**　运行 `python scripts/preview_card.py`，在浏览器打开终端给出的本机地址。点 A 席，依次添加 Rescue 和 Standby，再将 Standby 上移。确认排班后查看有效评审数，展开详情核对结果。按 Ctrl+C 关闭。也可以用 `asciinema play docs/demo.cast` [回放终端演示](docs/demo.cast)。
+使用 `asciinema play docs/demo.cast` [回放终端演示](docs/demo.cast)。
 
 ## 接入自己的 AI
 
