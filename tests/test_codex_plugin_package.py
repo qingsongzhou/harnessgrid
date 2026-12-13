@@ -34,7 +34,14 @@ class CodexPluginPackageTest(unittest.TestCase):
             server = json.loads((installed / manifest["mcpServers"]).read_text())["mcpServers"]["harnessgrid"]
             uri = "ui://harnessgrid/app.html"
             messages = [
-                {"id": 1, "method": "initialize"},
+                {
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "clientInfo": {"name": "codex-desktop"},
+                        "capabilities": {"extensions": {"io.modelcontextprotocol/ui": {}}},
+                    },
+                },
                 {"id": 2, "method": "tools/list"},
                 {"id": 3, "method": "resources/read", "params": {"uri": uri}},
                 {"id": 4, "method": "tools/call", "params": {"name": "hgrid_plan", "arguments": {
@@ -73,3 +80,26 @@ class CodexPluginPackageTest(unittest.TestCase):
             )
             self.assertFalse(replies[4]["isError"])
             self.assertEqual(replies[4]["structuredContent"]["view"], "plan")
+
+            # Text-only terminal client must not deadlock on HGRID_MCP_UI=auto
+            cli_messages = [
+                {"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "codex-cli"}}},
+                {"id": 2, "method": "tools/list"},
+            ]
+            cli_res = subprocess.run(
+                [server["command"], *server["args"]],
+                cwd=installed / server["cwd"],
+                env=env,
+                input="".join(json.dumps(msg) + "\n" for msg in cli_messages),
+                text=True, capture_output=True, check=True, timeout=15,
+            )
+            cli_replies = {reply["id"]: reply["result"] for reply in map(json.loads, cli_res.stdout.splitlines())}
+            cli_tools = {tool["name"] for tool in cli_replies[2]["tools"]}
+            self.assertIn("hgrid_run", cli_tools)
+
+            # --overwrite replaces an existing marketplace directory cleanly
+            subprocess.run(
+                [sys.executable, str(ROOT / "scripts/build_codex_plugin.py"), "--overwrite", str(marketplace)],
+                cwd=root, check=True, capture_output=True,
+            )
+            self.assertTrue((marketplace / ".agents/plugins/marketplace.json").is_file())

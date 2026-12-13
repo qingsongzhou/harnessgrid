@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
+from .mcp_server import INTERACTIVE_CORE_TOOLS
 
 MANAGED_MARKER = ".harnessgrid-managed"
 
@@ -26,20 +27,17 @@ def _bundled_skill_path() -> Path:
     return Path(__file__).resolve().parent / "skills" / "harnessgrid" / "SKILL.md"
 
 
-def mcp_config_snippet(*, ui_always: bool = False) -> dict[str, Any]:
+def mcp_config_snippet(*, ui_always: bool = False, include_plugin_tools: bool = False) -> dict[str, Any]:
     server_cfg: dict[str, Any] = {
         "command": sys.executable,
         "args": ["-m", "harnessgrid.cli", "mcp"],
     }
     if ui_always:
         server_cfg["env"] = {"HGRID_MCP_UI": "always"}
-        server_cfg["tools"] = {
-            "hgrid_capabilities": {"eager": True},
-            "hgrid_plan": {"eager": True},
-            "hgrid_status": {"eager": True},
-            "hgrid_apply": {"eager": True},
-            "hgrid_rollback": {"eager": True},
-        }
+    elif include_plugin_tools:
+        server_cfg["env"] = {"HGRID_MCP_UI": "auto"}
+    if ui_always or include_plugin_tools:
+        server_cfg["tools"] = {name: {"eager": True} for name in INTERACTIVE_CORE_TOOLS}
     return {"mcpServers": {"harnessgrid": server_cfg}}
 
 
@@ -79,12 +77,29 @@ def _install_antigravity_plugin(
     skill = Path("skills/harnessgrid/SKILL.md")
     files = {
         Path("plugin.json"): json.dumps(metadata, ensure_ascii=False, indent=2) + "\n",
-        Path("mcp_config.json"): json.dumps(mcp_config_snippet(ui_always=True), ensure_ascii=False, indent=2) + "\n",
+        Path("mcp_config.json"): json.dumps(mcp_config_snippet(include_plugin_tools=True), ensure_ascii=False, indent=2) + "\n",
         Path("assets/logo.svg"): LOGO_SVG,
     }
     universal = home / ".agents" / "skills" / "harnessgrid" / "SKILL.md"
+    universal_marker = universal.parent / MANAGED_MARKER
+    universal_sync: str | None = None
+    warning: str | None = None
     if not universal.is_file():
         files[skill] = skill_text
+    elif not uninstall:
+        existing_universal = universal.read_text(encoding="utf-8")
+        if existing_universal != skill_text:
+            if universal_marker.is_file() and universal_marker.read_text(encoding="utf-8").startswith("managed_by=harnessgrid\n"):
+                if dry_run:
+                    universal_sync = "dry_run_update"
+                else:
+                    _write_atomic(universal, skill_text)
+                    universal_sync = "updated"
+            else:
+                warning = (
+                    f"Existing unmanaged universal skill at {universal} differs from bundled SKILL.md. "
+                    "Review or sync it to avoid stale instructions."
+                )
     # Older markers predate the file list. Preserve their original files before migration.
     previous = marker.read_text(encoding="utf-8").splitlines() if managed else []
     if not uninstall and skill in files and "bundled_skill=no" in previous and (plugin_dir / skill).exists():
@@ -100,7 +115,16 @@ def _install_antigravity_plugin(
             raise FileExistsError(f"Unsafe plugin file: {relative}")
 
     action = "remove_managed" if uninstall else ("dry_run_install" if dry_run else "installed")
-    result = {"target": "antigravity_plugin", "path": str(plugin_dir), "action": action, "backup": None}
+    result: dict[str, Any] = {
+        "target": "antigravity_plugin",
+        "path": str(plugin_dir),
+        "action": action,
+        "backup": None,
+    }
+    if universal_sync:
+        result["universal_skill_sync"] = universal_sync
+    if warning:
+        result["warning"] = warning
     if dry_run:
         return result
 

@@ -26,10 +26,13 @@ def check_card(path: Path) -> None:
             roster: seats.map(item => ({...item, model:"Primary"})),
             events: Array.from({length:8}, (_, seq) => ({seq, user_message:"event " + seq}))};
           render();
-          let tick;
-          window.setInterval = fn => {tick = fn; return 42;};
+          let tick = null;
+          let delays = [];
+          let nextId = 1;
+          window.setTimeout = (fn, ms) => { tick = fn; delays.push(ms); return ++nextId; };
+          window.clearTimeout = () => { tick = null; };
           bridge.callTool = async () => ({ok:true, status, council_progress:structuredClone(progress)});
-          check(!state.pollTimer, "unexpected automatic polling");
+          check(!state.pollTimer, "unexpected automatic polling on history render");
           await window._refreshProgress();
           check(!state.pollTimer, "manual refresh started timer");
           const original = document.querySelector("[data-council]");
@@ -37,6 +40,7 @@ def check_card(path: Path) -> None:
           bridge.onToolResult({structuredContent:{view:"plan", plan_id:"pln_replay"}});
           check(original.isConnected && state.data.task_id === "test", "host remounted old plan");
           window._toggleLive();
+          check(delays[0] === 1500, "expected 1.5s initial fast poll");
           const card = document.querySelector("[data-council]");
           const first = card.querySelector(".council-pill");
           const events = card.querySelector(".council-events");
@@ -59,6 +63,7 @@ def check_card(path: Path) -> None:
           }
           mutations.disconnect();
           check(changes === 0, "idle redraw");
+          check(delays.includes(15000), "expected backoff to 15s");
           progress.switched = ["analyst_a"];
           progress.models.analyst_a = "Long-backup-model-name-".repeat(5);
           await tick();
@@ -69,6 +74,8 @@ def check_card(path: Path) -> None:
           seats[1].state = "waiting";
           await tick();
           check(card.querySelector(".council-notice"), "missing wait notice");
+          check(!state.pollTimer, "waiting_quota must stop polling");
+          window._toggleLive();
           status = "running";
           seats[0].state = seats[1].state = "complete";
           seats[2].state = "running";

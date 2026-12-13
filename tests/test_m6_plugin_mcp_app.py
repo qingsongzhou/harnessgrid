@@ -345,6 +345,65 @@ class TestM6PluginMCPApp(unittest.TestCase):
                 server.server_close()
                 thread.join(timeout=2)
 
+    def test_dual_host_tool_contracts_versions_and_universal_skill_sync(self) -> None:
+        import re
+        import tomllib
+        from harnessgrid import __version__
+        from harnessgrid.connect import MANAGED_MARKER, mcp_config_snippet
+        from harnessgrid.mcp_server import INTERACTIVE_LAZY_UI_TOOLS, HarnessGridMCPServer
+        from harnessgrid.ui_assets import load_app_html
+
+        root = Path(__file__).resolve().parents[1]
+        pyproject_ver = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+        self.assertEqual(pyproject_ver, __version__)
+        html = load_app_html()
+        self.assertIn(__version__, html)
+        self.assertFalse(re.search(r"0\.2\.[0-9]+(?:a|b|rc)[0-9]+", html.replace(__version__, "")))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            cfg = GridConfig(routing=RoutingConfig(auto_discover_harnesses=False))
+            db = StateDB(home / "state")
+
+            # 1. Layered tool contract: eager subset of model-visible UI tools; diff == explicit lazy UI tools
+            ui_srv = HarnessGridMCPServer(cfg, db, config_path=home / "config.toml", ui_enabled=True)
+            ui_tools = ui_srv._tools_for_client()
+            model_visible = {
+                t["name"] for t in ui_tools
+                if (t.get("_meta") or {}).get("ui", {}).get("visibility") != ["app"]
+            }
+            eager_tools = set(mcp_config_snippet(include_plugin_tools=True)["mcpServers"]["harnessgrid"]["tools"].keys())
+            self.assertTrue(eager_tools.issubset(model_visible))
+            self.assertEqual(model_visible - eager_tools, set(INTERACTIVE_LAZY_UI_TOOLS))
+            self.assertNotIn("hgrid_run", model_visible)
+            self.assertNotIn("hgrid_start_council", model_visible)
+
+            # 2. Pure terminal client (antigravity-cli) must stay in text mode and expose hgrid_run
+            with patch.dict("os.environ", {"HGRID_MCP_UI": "auto"}):
+                cli_srv = HarnessGridMCPServer(cfg, db, config_path=home / "config.toml")
+                cli_srv.handle_message({
+                    "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                    "params": {"clientInfo": {"name": "antigravity-cli"}},
+                })
+                self.assertFalse(cli_srv.ui_enabled)
+                cli_names = {t["name"] for t in cli_srv._tools_for_client()}
+                self.assertIn("hgrid_run", cli_names)
+
+            # 3. Stale managed universal skill is auto-synced; stale unmanaged universal skill warns
+            univ_dir = home / ".agents/skills/harnessgrid"
+            univ_dir.mkdir(parents=True)
+            univ_skill = univ_dir / "SKILL.md"
+            univ_skill.write_text("stale unmanaged content", encoding="utf-8")
+            res_warn = connect_local_hosts(home_dir=home, target="antigravity-plugin")["actions"][0]
+            self.assertIn("warning", res_warn)
+            self.assertEqual(univ_skill.read_text(encoding="utf-8"), "stale unmanaged content")
+
+            (univ_dir / MANAGED_MARKER).write_text("managed_by=harnessgrid\ninstalled_at=20260101\n", encoding="utf-8")
+            res_sync = connect_local_hosts(home_dir=home, target="antigravity-plugin")["actions"][0]
+            self.assertEqual(res_sync.get("universal_skill_sync"), "updated")
+            self.assertNotIn("warning", res_sync)
+            self.assertIn("hgrid_plan", univ_skill.read_text(encoding="utf-8"))
+
     def test_cross_family_verifier_security_regressions(self) -> None:
         """Regression tests for array-of-tables boundary, strict UI ext matching, wire-size cap & error redaction."""
         from harnessgrid.control import MAX_MCP_PAYLOAD_BYTES, _patch_section_key

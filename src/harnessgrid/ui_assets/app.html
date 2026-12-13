@@ -926,6 +926,8 @@
     }
 
     // --- Polling, Artifacts, Config Patch ---
+    const POLL_BACKOFF_MS = [1500, 5000, 5000, 5000, 5000, 5000, 5000, 10000, 10000, 10000, 10000, 15000];
+    const TERMINAL_OR_PAUSED_STATUSES = ["ready_to_apply", "completed", "applied", "failed", "rolled_back", "waiting_quota"];
     let pollGeneration = 0;
     window._refreshProgress = () => startPolling(state.data.task_id, state.data.last_seq, true);
     window._toggleLive = () => {
@@ -939,13 +941,29 @@
       const generation = pollGeneration;
       let seq = afterSeq || 0;
       let pending = false;
+      let step = 0;
+      let failures = 0;
+
+      const scheduleNext = () => {
+        if (once || generation !== pollGeneration || state.data?.task_id !== taskId) return;
+        const delay = POLL_BACKOFF_MS[Math.min(step, POLL_BACKOFF_MS.length - 1)];
+        step += 1;
+        state.pollTimer = setTimeout(poll, delay);
+      };
+
       const poll = async () => {
-        if (document.hidden || pending) return;
+        if (generation !== pollGeneration || state.data?.task_id !== taskId) return;
+        if (!once && (document.hidden || pending)) {
+          scheduleNext();
+          return;
+        }
         pending = true;
+        let shouldStop = false;
         try {
           const res = await bridge.callTool("hgrid_ui_poll_events", { task_id: taskId, after_seq: seq, limit: 50 });
-          if (generation !== pollGeneration || state.pollTimer !== timer || state.data?.task_id !== taskId) return;
+          if (generation !== pollGeneration || state.data?.task_id !== taskId) return;
           if (res && res.ok) {
+            failures = 0;
             seq = res.next_seq || seq;
             const inline = state.data?.playbook_id === "council_decision" &&
               ["run", "decision"].includes(state.view);
@@ -957,28 +975,42 @@
               state.data.artifacts_manifest = res.artifacts_manifest || state.data.artifacts_manifest;
               state.data.council_progress = res.council_progress || state.data.council_progress;
             }
-            if (!res.has_more && ["ready_to_apply", "completed", "applied", "failed", "rolled_back"].includes(res.status)) {
+            if (!res.has_more && TERMINAL_OR_PAUSED_STATUSES.includes(res.status)) {
+              shouldStop = true;
               stopPolling();
             }
             if (!inline) render();
-            else if (before !== councilSnapshot(state.data)) updateCouncilCard(state.data);
-          } else if (once) {
-            showToast(state.lang === "zh" ? "刷新失败，请重试" : "Refresh failed. Try again.");
+            else if (before !== councilSnapshot(state.data) || shouldStop) updateCouncilCard(state.data);
+          } else {
+            failures += 1;
+            if (once || failures >= 3) {
+              shouldStop = true;
+              stopPolling();
+              showToast(state.lang === "zh" ? "刷新失败，请重试" : "Refresh failed. Try again.");
+              if (state.data?.playbook_id === "council_decision") updateCouncilCard(state.data);
+            }
           }
         } catch (_) {
-          if (once) showToast(state.lang === "zh" ? "刷新失败，请重试" : "Refresh failed. Try again.");
+          failures += 1;
+          if (once || failures >= 3) {
+            shouldStop = true;
+            stopPolling();
+            showToast(state.lang === "zh" ? "刷新失败，请重试" : "Refresh failed. Try again.");
+            if (state.data?.playbook_id === "council_decision") updateCouncilCard(state.data);
+          }
         } finally {
           pending = false;
+          if (!shouldStop && !once && generation === pollGeneration) scheduleNext();
         }
       };
-      const timer = once ? null : setInterval(poll, 5000);
-      state.pollTimer = timer;
+
       if (once) return poll();
+      scheduleNext();
     }
 
     function stopPolling() {
       ++pollGeneration;
-      if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; }
+      if (state.pollTimer) { clearTimeout(state.pollTimer); state.pollTimer = null; }
     }
 
     async function loadArtifact(taskId, artifact) {
@@ -1466,16 +1498,18 @@
                     </div>`).join("")}
                 </div>` : ""}
               <div class="utabs">
-                ${["decision", "analyst_a", "analyst_b", "analyst_c"].map(a => `
-                  <button class="utab ${state.activeArtifact === a ? "active" : ""}" onclick="window._loadArt('${esc(taskId)}','${a}')">${esc(a)}</button>
+                ${((d.artifacts_manifest || []).map(item => item.artifact).filter(Boolean).length
+                  ? (d.artifacts_manifest || []).map(item => item.artifact).filter(Boolean)
+                  : ["proof", "deliverables"]).map(a => `
+                  <button class="utab ${state.activeArtifact === a ? "active" : ""}" onclick="window._loadArt('${esc(taskId)}','${esc(a)}')">${esc(a)}</button>
                 `).join("")}
               </div>
               <pre class="code">${esc(artBody)}</pre>
             </div>
             <div class="ftr">
-              <button class="btn-primary" onclick="window._taskAct('apply','${esc(taskId)}')">${esc(t("applyBtn"))}</button>
+              <button class="btn-primary" ${status === "ready_to_apply" ? "" : "disabled"} onclick="window._taskAct('apply','${esc(taskId)}')">${esc(t("applyBtn"))}</button>
               <div style="display:flex;gap:6px;">
-                <button class="btn-tertiary" onclick="window._taskAct('rollback','${esc(taskId)}')">${esc(t("rollbackBtn"))}</button>
+                <button class="btn-tertiary" ${status === "applied" ? "" : "disabled"} onclick="window._taskAct('rollback','${esc(taskId)}')">${esc(t("rollbackBtn"))}</button>
                 ${canMsg ? `<button class="btn-tertiary" onclick="window._sendSummary('${esc(taskId)}')">${esc(t("sendSummaryBtn"))}</button>` : ""}
               </div>
             </div>
@@ -1977,15 +2011,16 @@
             return r;
           });
           state.detailsOpen = false;
-          state.activeArtifact = "decision";
+          state.activeArtifact = state.data.playbook_id === "council_decision" ? "decision" : "proof";
           state.data = Object.assign({ playbook_id: state.data.playbook_id }, res, { roster: effectiveRoster });
           state.view = "run";
           render();
-          if (state.data.playbook_id !== "council_decision") startPolling(res.task_id, 0);
           if (res.replayed) {
             await window._refreshProgress();
             return;
           }
+          startPolling(res.task_id, 0);
+          if (state.data.playbook_id === "council_decision") updateCouncilCard(state.data);
           showToast(t("toastStarted", { id: res.task_id }));
           // Host messaging is optional and must never change the launch outcome.
           const id = res.task_id;
@@ -2229,7 +2264,7 @@
       state.data = sc;
       state.view = sc.view || (sc.task_id ? "run" : "console");
       render();
-      if (sc.task_id && ["running", "waiting_quota"].includes(sc.status) &&
+      if (sc.task_id && sc.status === "running" &&
           (sc.playbook_id !== "council_decision" || sc.view === "monitor")) startPolling(sc.task_id, sc.last_seq || 0);
     };
 

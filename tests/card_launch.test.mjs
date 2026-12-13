@@ -17,7 +17,8 @@ for (const mode of ["accepted", "unsupported", "rejected", "error", "launchFaile
     vm.runInContext(script, context);
     const { bridge, state } = vm.runInContext(`
       render = () => {};
-      startPolling = id => polls.push(id);
+      updateCouncilCard = () => {};
+      startPolling = (id, _seq, once = false) => polls.push(id + ":" + (once ? "once" : "live"));
       showToast = text => toasts.push(text);
       state.lang = "en";
       state.data = { view: "plan", playbook_id: "council_decision", roster: [
@@ -44,7 +45,11 @@ for (const mode of ["accepted", "unsupported", "rejected", "error", "launchFaile
     await Promise.all([context.window._planExecute("pln_test"), context.window._planExecute("pln_test")]);
     assert.equal(launches, 1);
     await new Promise(resolve => setImmediate(resolve));
-    assert.deepEqual(polls, mode === "replayed" ? ["tsk_test"] : [], "only a replay needs one refresh");
+    assert.deepEqual(
+      polls,
+      mode === "launchFailed" ? [] : [mode === "replayed" ? "tsk_test:once" : "tsk_test:live"],
+      "active launch starts backoff polling; replay performs one-shot refresh",
+    );
     assert.equal(messages.length, ["unsupported", "launchFailed", "replayed"].includes(mode) ? 0 : 1);
     if (mode === "replayed") return;
     if (messages.length) {

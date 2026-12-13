@@ -268,6 +268,18 @@ RESOURCES_MANIFEST: list[dict[str, Any]] = [
 ]
 
 
+INTERACTIVE_CORE_TOOLS: tuple[str, ...] = (
+    "hgrid_capabilities",
+    "hgrid_plan",
+    "hgrid_status",
+    "hgrid_apply",
+    "hgrid_rollback",
+)
+INTERACTIVE_LAZY_UI_TOOLS: tuple[str, ...] = (
+    "hgrid_ui_open_console",
+    "hgrid_ui_open_monitor",
+)
+
 UI_EXTENSION_KEYS = frozenset(
     {
         "io.modelcontextprotocol/ui",
@@ -296,7 +308,7 @@ def _client_supports_ui(init_params: Mapping[str, Any]) -> bool:
     client_info = init_params.get("clientInfo") or {}
     if isinstance(client_info, Mapping):
         cname = str(client_info.get("name", "")).lower()
-        if "antigravity" in cname:
+        if "antigravity" in cname and not any(tok in cname for tok in ("cli", "headless", "terminal")):
             return True
     return False
 

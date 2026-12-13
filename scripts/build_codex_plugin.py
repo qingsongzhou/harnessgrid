@@ -20,8 +20,10 @@ def write_json(path: Path, data: dict) -> None:
     path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
 
-def build(destination: Path) -> None:
-    if destination.exists() or destination.is_symlink():
+def build(destination: Path, *, overwrite: bool = False) -> None:
+    if destination.is_symlink():
+        raise FileExistsError(destination)
+    if destination.exists() and not overwrite:
         raise FileExistsError(destination)
     python = str(Path(sys.executable).absolute())
     project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
@@ -49,7 +51,7 @@ def build(destination: Path) -> None:
                 "command": python,
                 "args": ["-m", "harnessgrid.cli", "mcp"],
                 "cwd": "src",
-                "env": {"HGRID_MCP_UI": "always"},
+                "env": {"HGRID_MCP_UI": "auto"},
             }},
         })
         write_json(marketplace / ".agents" / "plugins" / "marketplace.json", {
@@ -62,18 +64,28 @@ def build(destination: Path) -> None:
                 "category": "Productivity",
             }],
         })
-        marketplace.rename(destination)
+        if destination.exists():
+            previous = Path(staging) / "previous"
+            destination.rename(previous)
+            try:
+                marketplace.rename(destination)
+            except Exception:
+                previous.rename(destination)
+                raise
+        else:
+            marketplace.rename(destination)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("destination", type=Path, help="New directory for the local marketplace")
+    parser.add_argument("--overwrite", action="store_true", help="Replace an existing marketplace directory")
     args = parser.parse_args()
     destination = args.destination.expanduser().absolute()
     try:
-        build(destination)
+        build(destination, overwrite=args.overwrite)
     except FileExistsError:
-        parser.error(f"Use a new output directory: {destination}")
+        parser.error(f"Use a new output directory or pass --overwrite: {destination}")
     print(destination)
 
 
