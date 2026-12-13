@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import patch
 
 from harnessgrid.config import GridConfig, RoutingConfig, load_config
 from harnessgrid.connect import connect_local_hosts
@@ -244,6 +245,34 @@ class TestM6PluginMCPApp(unittest.TestCase):
             uninst = connect_local_hosts(home_dir=fake_home, target="antigravity-plugin", uninstall=True)
             self.assertTrue(uninst["ok"])
             self.assertFalse(pdir.exists())
+
+    def test_plugin_preserves_files_and_recovers_after_failures(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+
+            def connect(**options):
+                return connect_local_hosts(home_dir=home, target="antigravity-plugin", **options)["actions"][0]
+
+            plugin = Path(connect()["path"])
+            extra = plugin / "skills/notes.txt"
+            extra.write_text("keep")
+            (plugin / "plugin.json").write_text("custom")
+            universal = home / ".agents/skills/harnessgrid/SKILL.md"
+            universal.parent.mkdir(parents=True)
+            universal.write_text("external")
+            with patch("harnessgrid.connect._write_atomic", side_effect=OSError("interrupted")):
+                with self.assertRaises(OSError):
+                    connect()
+            backup = Path(connect()["backup"])
+            self.assertEqual((backup / "plugin.json").read_text(), "custom")
+            self.assertFalse((plugin / "skills/harnessgrid/SKILL.md").exists())
+            self.assertEqual(extra.read_text(), "keep")
+            with patch.object(Path, "unlink", side_effect=PermissionError):
+                with self.assertRaises(PermissionError):
+                    connect(uninstall=True)
+            connect(uninstall=True)
+            self.assertEqual(extra.read_text(), "keep")
+            self.assertEqual(connect(uninstall=True)["action"], "skip_unmanaged")
 
     def test_cross_family_verifier_security_regressions(self) -> None:
         """Regression tests for array-of-tables boundary, strict UI ext matching, wire-size cap & error redaction."""

@@ -32,6 +32,10 @@ hgrid connect --target antigravity-plugin
 
 Reload the host and open a new chat. The plugin installs in `~/.gemini/config/plugins/harnessgrid`. Check its MCP server and skill. If a universal skill already exists, the plugin reuses it. Remove with `hgrid connect --target antigravity-plugin --uninstall`.
 
+Updates and removal save the previous plugin files under `~/.harnessgrid/plugin-backups/`. The action reports the backup directory. After an interruption, close the host and retry, or restore the saved files (including the hidden marker) to the plugin directory. Additional files stay in place. Move them to a safe location before reinstalling into a leftover unmanaged directory.
+
+更新与卸载前会把原插件文件保存到 `~/.harnessgrid/plugin-backups/`，操作结果会列出备份路径。中断后关闭宿主并重试，或将备份内容连同隐藏标记恢复到插件目录。额外文件会保留在原位置。若卸载后仍有未纳管目录，重新安装前先将其移到安全位置。
+
 重启宿主后新建对话。插件优先复用已有通用技能。如目标目录由其他工具管理，请先备份核对，避免覆盖。卸载前保存自己修改的文件。单独安装的通用技能需另行用 `hgrid connect --target skills --uninstall` 卸载。
 
 ## First run · 首次运行

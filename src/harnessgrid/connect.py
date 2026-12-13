@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import shutil
 import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -43,6 +44,13 @@ def mcp_config_snippet(*, ui_always: bool = False) -> dict[str, Any]:
     return {"mcpServers": {"harnessgrid": server_cfg}}
 
 
+def _write_atomic(path: Path, text: str) -> None:
+    with tempfile.TemporaryDirectory(dir=path.parent) as staging:
+        staged = Path(staging) / path.name
+        staged.write_text(text, encoding="utf-8")
+        staged.replace(path)
+
+
 def _install_antigravity_plugin(
     *,
     home: Path,
@@ -54,52 +62,92 @@ def _install_antigravity_plugin(
     plugin_dir = home / ".gemini" / "config" / "plugins" / "harnessgrid"
     marker = plugin_dir / MANAGED_MARKER
 
-    if uninstall:
-        if marker.is_file():
-            if not dry_run:
-                shutil.rmtree(plugin_dir, ignore_errors=True)
-            return {"target": "antigravity_plugin", "path": str(plugin_dir), "action": "remove_managed"}
+    if plugin_dir.is_symlink() or marker.is_symlink():
+        raise FileExistsError("Refusing linked plugin directory or marker.")
+    managed = marker.is_file() and marker.read_text().startswith("managed_by=harnessgrid\n")
+    if uninstall and not managed:
         return {"target": "antigravity_plugin", "path": str(plugin_dir), "action": "skip_unmanaged"}
-
-    if plugin_dir.exists() and not marker.is_file():
+    if plugin_dir.exists() and not managed:
         raise FileExistsError("Unmanaged Antigravity plugin directory. Back it up before installing.")
-    if not dry_run:
-        plugin_dir.mkdir(parents=True, exist_ok=True)
-        (plugin_dir / "assets").mkdir(parents=True, exist_ok=True)
 
-        plugin_json = {
-            "name": "harnessgrid",
-            "displayName": "HarnessGrid",
-            "version": __version__,
-            "description": "Quota-aware multi-AI orchestration grid, fallback chain router, and MCP App console.",
-            "icon": "assets/logo.svg",
-        }
-        (plugin_dir / "plugin.json").write_text(
-            json.dumps(plugin_json, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
-        (plugin_dir / "mcp_config.json").write_text(
-            json.dumps(mcp_config_snippet(ui_always=True), ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
-        # Avoid duplicate `/harnessgrid` skill when universal ~/.agents/skills/harnessgrid already exists
-        universal_skill = home / ".agents" / "skills" / "harnessgrid" / "SKILL.md"
-        plugin_skills_dir = plugin_dir / "skills"
-        if universal_skill.is_file():
-            if plugin_skills_dir.exists():
-                shutil.rmtree(plugin_skills_dir, ignore_errors=True)
-        else:
-            (plugin_skills_dir / "harnessgrid").mkdir(parents=True, exist_ok=True)
-            (plugin_skills_dir / "harnessgrid" / "SKILL.md").write_text(skill_text, encoding="utf-8")
-        (plugin_dir / "assets" / "logo.svg").write_text(LOGO_SVG, encoding="utf-8")
-        marker.write_text(f"managed_by=harnessgrid\ninstalled_at={timestamp}\n", encoding="utf-8")
-
-    return {
-        "target": "antigravity_plugin",
-        "path": str(plugin_dir),
-        "action": "dry_run_install" if dry_run else "installed",
-        "backup": None,
+    metadata = {
+        "name": "harnessgrid",
+        "displayName": "HarnessGrid",
+        "version": __version__,
+        "description": "Quota-aware multi-AI orchestration grid, fallback chain router, and MCP App console.",
+        "icon": "assets/logo.svg",
     }
+    skill = Path("skills/harnessgrid/SKILL.md")
+    files = {
+        Path("plugin.json"): json.dumps(metadata, ensure_ascii=False, indent=2) + "\n",
+        Path("mcp_config.json"): json.dumps(mcp_config_snippet(ui_always=True), ensure_ascii=False, indent=2) + "\n",
+        Path("assets/logo.svg"): LOGO_SVG,
+    }
+    universal = home / ".agents" / "skills" / "harnessgrid" / "SKILL.md"
+    if not universal.is_file():
+        files[skill] = skill_text
+    # Older markers predate the file list. Preserve their original files before migration.
+    previous = marker.read_text().splitlines() if managed else []
+    if not uninstall and skill in files and "bundled_skill=no" in previous and (plugin_dir / skill).exists():
+        raise FileExistsError("Unmanaged plugin skill already exists.")
+    targets = list(files)
+    if skill not in files and managed and "bundled_skill=no" not in previous:
+        targets.append(skill)
+    if uninstall and "bundled_skill=no" in previous and skill in targets:
+        targets.remove(skill)
+    for relative in targets:
+        path = plugin_dir / relative
+        if path.resolve() != path or path.is_symlink() or (path.exists() and not path.is_file()):
+            raise FileExistsError(f"Unsafe plugin file: {relative}")
+
+    action = "remove_managed" if uninstall else ("dry_run_install" if dry_run else "installed")
+    result = {"target": "antigravity_plugin", "path": str(plugin_dir), "action": action, "backup": None}
+    if dry_run:
+        return result
+
+    bundled = "yes" if skill in files else "no"
+    marker_text = f"managed_by=harnessgrid\ninstalled_at={timestamp}\nbundled_skill={bundled}\n"
+    if not managed:
+        plugin_dir.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=plugin_dir.parent) as staging:
+            staged = Path(staging) / "plugin"
+            for relative, content in files.items():
+                destination = staged / relative
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_text(content, encoding="utf-8")
+            (staged / MANAGED_MARKER).write_text(marker_text, encoding="utf-8")
+            staged.rename(plugin_dir)
+        return result
+
+    backups = home / ".harnessgrid" / "plugin-backups"
+    backups.mkdir(parents=True, exist_ok=True)
+    backup = Path(tempfile.mkdtemp(prefix=timestamp + "-", dir=backups))
+    result["backup"] = str(backup)
+    for relative in [*targets, Path(MANAGED_MARKER)]:
+        source = plugin_dir / relative
+        if source.is_file():
+            (backup / relative).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, backup / relative)
+
+    if not uninstall and skill in files and "bundled_skill=no" in previous:
+        _write_atomic(marker, "managed_by=harnessgrid\nbundled_skill=yes\n")
+    for relative in targets:
+        path = plugin_dir / relative
+        if uninstall or relative not in files:
+            path.unlink(missing_ok=True)
+        else:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            _write_atomic(path, files[relative])
+    if uninstall:
+        for directory in [plugin_dir / skill.parent, plugin_dir / "skills", plugin_dir / "assets"]:
+            if directory.resolve() == directory and directory.is_dir() and not any(directory.iterdir()):
+                directory.rmdir()
+        marker.unlink()
+        if not any(plugin_dir.iterdir()):
+            plugin_dir.rmdir()
+    else:
+        _write_atomic(marker, marker_text)
+    return result
 
 
 def connect_local_hosts(
