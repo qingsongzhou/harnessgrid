@@ -18,6 +18,10 @@ For explicit HarnessGrid workflow requests, never substitute host subagents or a
 
 ## 2. Built-in Playbooks
 
+For parallel decisions give every analyst the same complete question, materials and criteria.
+Do not invent seat-specific perspectives. Only divide research if the user explicitly asks.
+Ask D to weigh conflicting evidence, unique findings and common omissions before deciding.
+
 | Playbook ID | Pattern | When to use |
 | :--- | :--- | :--- |
 | `code_strict` | Design -> Sandbox Impl <-> Auto-Repair -> Cross-Family Verify | Existing Git repos, bug fixes, feature iterations |

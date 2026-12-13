@@ -211,14 +211,17 @@
     .council-bar-fill.warn { background: var(--dot-amber); }
     .council-bar-fill.err { background: var(--dot-red); }
     .council-pills {
-      display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 10px;
+      display: grid; gap: 4px; margin: 8px 0 10px;
     }
     .council-pill {
-      display: inline-flex; align-items: center; gap: 5px;
-      padding: 4px 9px; border-radius: 999px; font-size: 11.5px;
+      display: grid; grid-template-columns: 8px 1.2em minmax(0,1fr) auto;
+      align-items: center; gap: 6px; white-space: nowrap;
+      padding: 4px 9px; border-radius: 6px; font-size: 11.5px; line-height: 16px;
       background: var(--bg-subtle); color: var(--text-secondary);
       border: 1px solid var(--border-hairline);
     }
+    .council-model { overflow: hidden; text-overflow: ellipsis; }
+    .council-events { height: 110px; overflow: auto; margin-bottom: 10px; }
     .council-notice {
       padding: 8px 11px; border-radius: 8px; font-size: 12px; margin: 8px 0;
       background: rgba(217, 119, 6, 0.08); border: 1px solid rgba(217, 119, 6, 0.25);
@@ -920,13 +923,17 @@
           if (state.pollTimer !== timer || state.data?.task_id !== taskId) return;
           if (res && res.ok) {
             seq = res.next_seq || seq;
+            const inline = state.data?.playbook_id === "council_decision" &&
+              ["run", "decision"].includes(state.view);
+            const before = inline && councilSnapshot(state.data);
             if (state.data) {
               state.data.status = res.status;
               state.data.events = (state.data.events || []).concat(res.events || []).slice(-8);
               state.data.artifacts_manifest = res.artifacts_manifest || state.data.artifacts_manifest;
               state.data.council_progress = res.council_progress || state.data.council_progress;
             }
-            render();
+            if (!inline) render();
+            else if (before !== councilSnapshot(state.data)) updateCouncilCard(state.data);
             if (!res.has_more && ["ready_to_apply", "completed", "failed", "rolled_back"].includes(res.status)) {
               stopPolling();
             }
@@ -1212,9 +1219,59 @@
     }
 
     // --- View 2: Inline Running / Decision Card ---
+    function councilSnapshot(d) {
+      return JSON.stringify([d.status, d.council_progress, d.council_decision_summary,
+        state.detailsOpen && d.events, state.detailsOpen && d.artifacts_manifest]);
+    }
+
+    // Keep the host frame, focus and scroll containers mounted across polls.
+    function updateCouncilCard(d) {
+      const card = document.querySelector("[data-council]");
+      if (!card) return render();
+      const fragment = document.createElement("template");
+      fragment.innerHTML = renderCouncilCard(d);
+      const next = fragment.content.querySelector("[data-council]");
+      for (const id of ["heading", "progress", "notices", "events", "task", "reports"]) {
+        const current = card.querySelector("[data-part=" + id + "]");
+        const fresh = next.querySelector("[data-part=" + id + "]");
+        if (!current || !fresh || current.innerHTML === fresh.innerHTML) continue;
+        if (id === "progress" && current.querySelector(".council-pills") &&
+            current.querySelectorAll(".council-pill").length === fresh.querySelectorAll(".council-pill").length) {
+          const parts = ".council-bar-fill, .council-count, .council-pill";
+          const targets = current.querySelectorAll(parts);
+          fresh.querySelectorAll(parts).forEach((node, index) => {
+            const target = targets[index];
+            if (node.classList.contains("council-bar-fill")) {
+              target.className = node.className;
+              target.style.width = node.style.width;
+            } else if (target.innerHTML !== node.innerHTML) target.replaceChildren(...node.childNodes);
+          });
+        } else {
+          const top = current.scrollTop;
+          const focused = current.contains(document.activeElement) && document.activeElement.textContent;
+          current.replaceChildren(...fresh.childNodes);
+          current.scrollTop = top;
+          if (focused) Array.from(current.querySelectorAll("button"))
+            .find(button => button.textContent === focused)?.focus({ preventScroll: true });
+        }
+      }
+    }
+
     function renderCouncilCard(d) {
       const progress = d.council_progress || {};
-      const seats = progress.seats || [];
+      const planned = (d.roster || []).filter(item => !item.skipped);
+      const seats = progress.seats?.length ? progress.seats :
+        planned.map(item => ({ stage_id: item.stage_id, state: "pending" }));
+      const seatRow = seat => {
+        const id = seat.stage_id;
+        const model = progress.models?.[id] || planned.find(item => item.stage_id === id)?.model || "—";
+        const backup = progress.switched?.includes(id) ? (state.lang === "zh" ? "替补 · " : "Backup · ") : "";
+        const letter = id === "decision" ? "D" : id.slice(-1).toUpperCase();
+        return `<span class="council-pill" aria-label="${esc(seatLabel(id))}">
+          <span class="dot ${seatDotCls(seat.state)}"></span><b>${esc(letter)}</b>
+          <span class="council-model" title="${esc(model)}">${esc(backup + model)}</span>
+          <span>${esc(seatStateText(seat))}</span></span>`;
+      };
       const total = progress.total_reviews || (d.roster || []).filter(item =>
         !item.skipped && item.stage_id.startsWith("analyst_")).length;
       const completed = progress.completed_reviews || 0;
@@ -1226,7 +1283,7 @@
         ? "councilWaiting" : summarizing ? "councilSynthesis" : "councilWorking";
       const dotCls = finished ? "dot-green" : failed ? "dot-red" : waiting ? "dot-amber" : "dot-blue";
       const barCls = finished ? "done" : failed ? "err" : waiting ? "warn" : "";
-      const pct = finished ? 100 : (total ? Math.min(95, Math.round((completed / total) * 80) + (summarizing ? 15 : 8)) : 12);
+      const pct = finished ? 100 : Math.round(100 * completed / (total + 1));
       const retryTime = progress.next_wakeup_at && new Date(progress.next_wakeup_at);
       const waitingSeats = seats.filter(item => item.state === "waiting").map(item => seatLabel(item.stage_id));
       const invalidSeats = seats.filter(seat => seat.state === "invalid");
@@ -1262,29 +1319,28 @@
         failed: "dot-red",
       }[st] || "dot-muted");
       return `
-        <div class="shell-card">
+        <div class="shell-card" data-council>
           <div class="card">
             <div class="pad">
               <div class="hdr">
-                <div class="section-title">
+                <div class="section-title" data-part="heading">
                   <span class="dot ${dotCls}"></span>
                   <span>${esc(t(heading))}</span>
                 </div>
                 ${renderLangButton()}
               </div>
               <div aria-live="polite">
+                <div data-part="progress">
                 ${total ? `
                   <div class="council-bar"><div class="council-bar-fill ${barCls}" style="width:${pct}%"></div></div>
-                  <div style="font-size:12.5px;color:var(--text-secondary);">${esc(t("councilProgress", { done: completed, total }))}</div>
+                  <div class="council-count" style="font-size:12.5px;color:var(--text-secondary);">${esc(t("councilProgress", { done: completed, total }))}</div>
                 ` : ""}
                 ${seats.length ? `
                   <div class="council-pills">
-                    ${seats.map(seat => `
-                      <span class="council-pill">
-                        <span class="dot ${seatDotCls(seat.state)}"></span>
-                        <span>${esc(seatLabel(seat.stage_id))} · ${esc(seatStateText(seat))}</span>
-                      </span>`).join("")}
+                    ${seats.map(seatRow).join("")}
                   </div>` : ""}
+                </div>
+                <div data-part="notices">
                 ${waiting ? `
                   <div class="council-notice">
                     ${waitingSeats.length ? `<div>${esc(t("waitingSeats", { seats: waitingSeats.join(" · ") }))}</div>` : ""}
@@ -1295,6 +1351,7 @@
                   <div class="council-notice">${esc(t("invalidReview", { seat: seatLabel(seat.stage_id) }))}</div>
                 `).join("")}
                 ${finished ? `<div class="council-summary">${esc(summary || t("summaryPending"))}</div>` : ""}
+                </div>
               </div>
               <div style="margin-top:8px;">
                 <button class="btn-tertiary" aria-expanded="${state.detailsOpen}" onclick="window._toggleRunDetails()">
@@ -1303,16 +1360,17 @@
               </div>
               ${state.detailsOpen ? `
                 <div class="details-panel">
-                  <div class="mono" style="font-size:11.5px;color:var(--text-muted);margin-bottom:8px;">${esc(taskId)} · ${esc(d.status)}</div>
-                  ${(d.events || []).length ? `
-                    <div style="margin-bottom:10px;">
+                  <div data-part="task" class="mono" style="font-size:11.5px;color:var(--text-muted);margin-bottom:8px;">${esc(taskId)} · ${esc(d.status)}</div>
+                    <div data-part="events" class="council-events">
                       ${(d.events || []).map(ev => `<div class="details-event"><span class="mono" style="color:var(--text-muted);">#${esc(ev.seq)}</span> ${esc(ev.user_message)}</div>`).join("")}
-                    </div>` : ""}
+                    </div>
+                  <div data-part="reports">
                   ${tabs.length ? `
                     <div class="utabs">${tabs.map(id => `
                       <button class="utab ${activeArt === id ? "active" : ""}" onclick="window._loadArt('${esc(taskId)}','${id}')">${esc(seatLabel(id))}</button>
                     `).join("")}</div>
                     <pre class="code">${esc(body || t("clickTabLoad"))}</pre>` : ""}
+                  </div>
                 </div>` : ""}
             </div>
           </div>
@@ -1865,7 +1923,7 @@
           });
           state.detailsOpen = false;
           state.activeArtifact = "decision";
-          state.data = Object.assign({}, res, { roster: effectiveRoster });
+          state.data = Object.assign({ playbook_id: state.data.playbook_id }, res, { roster: effectiveRoster });
           state.view = "run";
           render();
           startPolling(res.task_id, 0);

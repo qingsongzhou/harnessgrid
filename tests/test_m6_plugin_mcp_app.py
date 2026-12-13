@@ -423,13 +423,12 @@ class TestM6PluginMCPApp(unittest.TestCase):
                 def invoke(req: HarnessRequest, _account: object) -> HarnessResponse:
                     model = req.route.model
                     calls.append((req.stage_id, model))
+                    if req.stage_id.startswith("analyst_"):
+                        self.assertIn("A 看安装，B 看运行，C 看交付", req.prompt)
+                        self.assertIn("follow your assigned scope", req.prompt)
+                        self.assertIn(f"Your seat is {req.stage_id}", req.prompt)
                     if model in ("primary", "backup-two"):
-                        self.assertIn("user value", req.prompt)
                         return HarnessResponse(exit_code=1, stdout="", stderr="429 rate limit", requested_model=model)
-                    if model == "review-b":
-                        self.assertIn("technical feasibility", req.prompt)
-                    if model == "review-c":
-                        self.assertIn("user experience", req.prompt)
                     if model == "decision":
                         self.assertIn("wheel 安装验收", req.prompt)
                         self.assertIn("发布前历史审查", req.prompt)
@@ -456,7 +455,7 @@ class TestM6PluginMCPApp(unittest.TestCase):
                     }},
                 })
                 args = {
-                    "goal": "评估 HarnessGrid 开源发布准备",
+                    "goal": "评估 HarnessGrid 开源发布准备，A 看安装，B 看运行，C 看交付",
                     "workspace_path": str(workspace),
                     "playbook": "council_decision",
                     "pinned_routes": {
@@ -491,6 +490,8 @@ class TestM6PluginMCPApp(unittest.TestCase):
                 )
                 self.assertEqual(calls.count(("decision", "decision")), 1)
                 self.assertEqual((progress["completed_reviews"], progress["total_reviews"]), (2, 3))
+                self.assertEqual(progress["models"]["analyst_a"], "backup-one")
+                self.assertEqual(progress["switched"], ["analyst_a"])
                 self.assertIn({"stage_id": "analyst_c", "state": "invalid"}, progress["seats"])
                 self.assertIn("暂缓公开", progress["summary"])
                 self.assertIn("主要原因", progress["summary"])

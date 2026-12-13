@@ -418,7 +418,7 @@ class WorkflowEngine:
                 stage_id=stage.stage_id,
                 event_type="stage_started",
                 user_message=humanize_stage_start(stage.stage_id, stage.role_type, route.model, route.family),
-                tech_detail={"route_id": route.route_id, "score": candidate.score},
+                tech_detail={"route_id": route.route_id, "model": route.model, "score": candidate.score},
             )
 
             try:
@@ -802,15 +802,13 @@ class WorkflowEngine:
                 def _run_analyst(st_req: StageRequirement) -> tuple[StageRequirement, bool, Any, RankedRoute | None, str | None, list[dict[str, Any]], list[dict[str, Any]]]:
                     local_routes: list[dict[str, Any]] = []
                     local_failovers: list[dict[str, Any]] = []
-                    focus = {
-                        "analyst_a": "Assess user value, alternatives and trade-offs.",
-                        "analyst_b": "Assess technical feasibility, evidence and reproducible checks.",
-                        "analyst_c": "Assess user experience, friction and adoption risks.",
-                    }.get(st_req.stage_id, "Assess risks and alternatives.")
                     prompt_text = (
                         f"{council_prompt_goal(plan_payload['goal'])}\n"
-                        f"Independent Analyst Stage: {st_req.stage_id} ({st_req.role_type})\n"
-                        f"Unless the goal assigns a different role, focus on this question: {focus}\n"
+                        f"Your seat is {st_req.stage_id} ({st_req.stage_id.removeprefix('analyst_').upper()}). "
+                        "Independently answer the entire question using the same scope, materials and criteria "
+                        "as every other analyst. Do not divide the work unless the user explicitly assigns "
+                        "different subquestions to seats; in that case follow your assigned scope. "
+                        "Form your own conclusion and consider counterevidence. "
                         "Return only the completed independent report without progress updates. "
                         "Include concrete findings, supporting evidence, trade-offs, risks and a recommendation."
                     )
@@ -1006,8 +1004,13 @@ class WorkflowEngine:
                         "Use only the seats supplied below by name, regardless of the original roster: "
                         + ", ".join(sorted(collected)) + ".\n"
                         "Synthesize directly from the independent analyst reports above—do NOT spend time re-scanning the repository.\n"
-                        "Compare consensus and divergences across all analysts, resolve conflicts with clear trade-offs, "
-                        "and output the final unified decision plan directly in Markdown."
+                        "Compare consensus and divergences across all analysts. Do not count yourself as a vote. "
+                        "Shared sources are not independent corroboration. For explicitly divided work, combine "
+                        "complementary findings without claiming consensus. Silence is not disagreement. "
+                        "Check unique evidence and shared blind spots. Resolve conflicts by evidence quality, "
+                        "impact, risk and cost, not report order or vote count. Explain rejected alternatives, "
+                        "remaining dissent and what evidence would change the decision. Do not invent conflict. "
+                        "Respect the requested length and format; otherwise output the decision in Markdown."
                     )
                     prompt += "\n".join(sections)
                 if repair_feedback:

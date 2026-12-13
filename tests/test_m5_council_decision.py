@@ -119,8 +119,17 @@ class TestCouncilDecision(unittest.TestCase):
             # Blind isolation: analysts NEVER saw each other's opinions
             for a_id in ("analyst_a", "analyst_b", "analyst_c"):
                 self.assertNotIn("OPINION_FROM_", seen_prompts[a_id])
+                self.assertIn("Choose database architecture for v2", seen_prompts[a_id])
+                self.assertIn("Independently answer the entire question", seen_prompts[a_id])
+                identity = f"{a_id} ({a_id[-1].upper()})"
+                self.assertIn(identity, seen_prompts[a_id])
+                self.assertEqual(seen_prompts[a_id].replace(identity, "seat"),
+                                 seen_prompts["analyst_a"].replace("analyst_a (A)", "seat"))
             # Fan-in synthesizer D received ALL 3 independent analyst opinions
             d_prompt = seen_prompts["decision"]
+            self.assertIn("unique evidence and shared blind spots", d_prompt)
+            self.assertIn("Resolve conflicts by evidence quality", d_prompt)
+            self.assertIn("without claiming consensus", d_prompt)
             self.assertIn("OPINION_FROM_ANALYST_A", d_prompt)
             self.assertIn("OPINION_FROM_ANALYST_B", d_prompt)
             self.assertIn("OPINION_FROM_ANALYST_C", d_prompt)

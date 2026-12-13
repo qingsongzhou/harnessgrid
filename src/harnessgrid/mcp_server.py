@@ -53,7 +53,11 @@ TOOLS_MANIFEST: list[dict[str, Any]] = [
             "type": "object",
             "required": ["goal", "workspace_path"],
             "properties": {
-                "goal": {"type": "string"},
+                "goal": {
+                    "type": "string",
+                    "description": "For council_decision give all analysts the same complete question. "
+                                   "Assign different subquestions only if the user explicitly requests division of work.",
+                },
                 "workspace_path": {"type": "string"},
                 "playbook": {
                     "type": "string",

@@ -584,7 +584,17 @@ class ControlService:
             [],
         )
         states = {}
+        models = {}
+        planned = {item["stage_id"]: item.get("route_id") for item in roster if not item["skipped"]}
+        routes = {}
         for ev in events:
+            seat = ev.get("stage_id")
+            detail = ev.get("tech_detail") or {}
+            if seat and ev["event_type"] == "stage_started" and detail.get("model"):
+                models[seat] = detail["model"]
+                routes[seat] = detail.get("route_id")
+            if seat and ev["event_type"] == "stage_completed" and detail.get("observed_model"):
+                models[seat] = detail["observed_model"]
             state = {
                 "stage_started": "running",
                 "stage_completed": "complete",
@@ -595,7 +605,7 @@ class ControlService:
             }.get(ev["event_type"])
             if state and ev.get("stage_id"):
                 states[ev["stage_id"]] = state
-        active = [item["stage_id"] for item in roster if not item["skipped"]]
+        active = list(planned)
         reviews = [seat for seat in active if seat.startswith("analyst_")]
         summary = None
         if task["status"] in ("ready_to_apply", "completed", "applied", "rolled_back"):
@@ -608,6 +618,9 @@ class ControlService:
             "completed_reviews": sum(states.get(seat) == "complete" for seat in reviews),
             "total_reviews": len(reviews),
             "seats": [{"stage_id": seat, "state": states.get(seat, "pending")} for seat in active],
+            "models": models,
+            "switched": [seat for seat in active if planned[seat] and routes.get(seat)
+                         and routes[seat] != planned[seat]],
             "next_wakeup_at": task.get("next_wakeup_at"),
             "summary": summary,
         }
