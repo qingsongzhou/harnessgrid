@@ -6,6 +6,20 @@
 
 **0.2.2rc1 · Alpha** · Python 3.11–3.14 · Git · macOS and Linux target · No required third-party Python runtime packages
 
+[▶ What happens when quota runs out mid-review? · 32s, Chinese captions](docs/harnessgrid.mp4) · [Let your agent install it](#let-your-agent-install-it)
+
+## One-command setup
+
+Extract a trusted source ZIP and open a terminal in the folder containing `install.py`. With Python 3.11+ and Git installed, **pick one line**.
+
+```bash
+python3 install.py               # Offline CLI only
+python3 install.py codex         # CLI + Codex plugin, requires Codex CLI
+python3 install.py antigravity   # CLI + Antigravity plugin
+```
+
+Run `~/.local/bin/hgrid demo --council` for a simulated review without keys. For plugins, restart the app and [open the card in a new chat](docs/hosts.md). Reruns reuse the CLI without upgrading it. Skip the pip instructions below.
+
 ## See the plugin in action
 
 **1. Choose the team.** For a release review, click a seat to set its model and backups. Check the cost mode before confirming. Light Mode uses two reviewers and a separate synthesis step.
@@ -28,7 +42,7 @@ Open the local URL it prints. Click A, add **Standby** then **Rescue**, and conf
 
 Open the trusted source folder in your agent and paste this request. For manual setup, follow the [Codex](docs/hosts.md#codex) or [Antigravity](docs/hosts.md#antigravity) guide after installing the CLI below.
 
-> Install HarnessGrid from this checkout. Read README.md and docs/hosts.md. Check Git and Python 3.11–3.14, create a dedicated persistent virtual environment, install the CLI and run both offline demos. Ask which desktop app to connect if unclear. Check for existing integrations, show me the changes and wait for approval before configuring the plugin. Preserve existing settings. Do not read secrets, call live models or enable paid routes. Report the version, demo results, how to open the card in a new chat and how to uninstall.
+> Install HarnessGrid from this checkout. Read README.md and docs/hosts.md. Check Git and Python 3.11–3.14, run `python3 install.py` and run both offline demos. Ask which desktop app to connect if unclear. Check for existing integrations, show me the changes and wait for approval before configuring the plugin. Preserve existing settings. Do not read secrets, call live models or enable paid routes. Report the version, demo results, how to open the card in a new chat and how to uninstall.
 
 ## Install the CLI yourself
 
@@ -91,4 +105,4 @@ Use Sync Models on the Codex account and save your selection for future plans. D
 
 Providers may receive prompts, earlier stage outputs and project files. Check your plan and provider terms. A metered primary can cost money. Reservations are estimates. Worktrees isolate edits, but child tools retain the operating system permissions of your account. Use synthetic data for trials. [Security and disclosure](SECURITY.md).
 
-[Remove integrations first](docs/hosts.md), then run `python -m pip uninstall harnessgrid`. Configuration, task records, worktrees and backups remain local for your review. [Apache-2.0](LICENSE).
+[Remove integrations first](docs/hosts.md), follow the same guide for one-command removal. Only pip users should run `python -m pip uninstall harnessgrid`. Configuration, task records, worktrees and backups remain local for your review. [Apache-2.0](LICENSE).

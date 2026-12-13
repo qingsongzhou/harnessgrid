@@ -38,6 +38,8 @@ Give two uninvolved testers separate clean environments, the same archive and RE
 
 ## Changes
 
+- Added an offline source installer with optional desktop integration and a 32-second simulated review walkthrough. Test first install, rerun and command preservation in an isolated home.
+
 The card now waits for completion or a pause before notifying chat. A compatible host and an active card are required. Text clients can use `hgrid_wait`. Light Mode selects two reviewers. The source archive includes bilingual screenshots and the Node card regression suite.
 
 Bundled workflow templates, ordered subscription backups, shared confirmation and progress cards, missing-review filtering, stricter reviewer verdicts, safer patch application and rollback, and an offline preview. Back up local configuration before upgrading. Finish active tasks on the previous version first. Old runs may lack the inverse patch required by this version. To revert, reinstall the previous version in a separate environment and re-register its integration.

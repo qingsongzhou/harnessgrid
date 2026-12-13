@@ -6,6 +6,20 @@
 
 **0.2.2rc1 · Alpha** · Python 3.11–3.14 · Git · 目标平台为 macOS 和 Linux · 核心运行时仅依赖 Python 标准库
 
+[▶ 32 秒看懂插件 · 评审到一半，额度用完怎么办？](docs/harnessgrid.mp4) · [让 Agent 帮你装](#交给你的-agent-安装)
+
+## 一条命令安装
+
+下载可信的源码 ZIP，解压后在含 `install.py` 的目录打开终端。确认已安装 Python 3.11+ 和 Git，**只选一行运行**。
+
+```bash
+python3 install.py               # 只装命令行工具，离线可用
+python3 install.py codex         # 同时接入 Codex，需要 Codex CLI
+python3 install.py antigravity   # 同时接入 Antigravity
+```
+
+运行 `~/.local/bin/hgrid demo --council` 看一次模拟评审，无需密钥。装了插件请重启应用并新建对话，按[首次运行指南](docs/hosts.md)打开排班卡。重复安装复用已有 CLI，不自动升级。已安装可跳过下方 pip 步骤。
+
 ## 插件长什么样
 
 **第一步，选谁来评。** 以评估项目能否开源为例，点击 A、B、C 席选择模型和替补，D 席负责汇总。想减少用量，可以点「轻量省流」改为两席评审。核对计费方式后再点「确认排班并执行」。
@@ -28,7 +42,7 @@ PYTHONPATH=src python3 scripts/preview_card.py
 
 用 Agent 打开可信的源码目录，复制下面这段话。想自己安装，也可以先按下一节装好命令行工具，再接入 [Codex](docs/hosts.md#codex) 或 [Antigravity](docs/hosts.md#antigravity)。
 
-> 请从当前源码目录安装 HarnessGrid。先读 README.zh-CN.md 和 docs/hosts.md，检查 Git 和 Python 3.11–3.14，创建长期保留的独立虚拟环境，安装命令行工具并跑通两个离线演示。如果不确定我要接入哪个桌面应用，先问我。检查已有插件和 MCP 配置，列出拟改动项，等我确认后再接入插件。保留原配置，不读取密钥、不调用真实模型、不开启付费渠道。最后告诉我版本、演示结果、如何在新对话打开排班卡，以及如何卸载。
+> 请从当前源码目录安装 HarnessGrid。先读 README.zh-CN.md 和 docs/hosts.md，检查 Git 和 Python 3.11–3.14，运行 `python3 install.py`并跑通两个离线演示。如果不确定我要接入哪个桌面应用，先问我。检查已有插件和 MCP 配置，列出拟改动项，等我确认后再接入插件。保留原配置，不读取密钥、不调用真实模型、不开启付费渠道。最后告诉我版本、演示结果、如何在新对话打开排班卡，以及如何卸载。
 
 ## 手动安装命令行工具
 
@@ -91,4 +105,4 @@ hgrid routes --role verifier
 
 提供商可能收到提示词、上一步结果及项目文件。先确认订阅条款和授权范围。按量计费的主模型可能产生费用，预留额度是估算值。工作区隔离文件修改，子进程仍拥有本机账号权限。参阅[安全说明](SECURITY.md)。
 
-先按[指南](docs/hosts.md)卸载插件，再执行 `python -m pip uninstall harnessgrid`。本地配置、任务记录、工作区和备份保留，供你检查处理。采用 [Apache-2.0](LICENSE) 许可证。
+先按[指南](docs/hosts.md)卸载插件，按同页说明移除一键安装的 CLI。仅 pip 安装用户执行 `python -m pip uninstall harnessgrid`。本地配置、任务记录、工作区和备份保留，供你检查处理。采用 [Apache-2.0](LICENSE) 许可证。

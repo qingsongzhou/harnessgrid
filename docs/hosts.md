@@ -1,5 +1,11 @@
 # Desktop integrations · 桌面接入
 
+Already ran `python3 install.py codex` or `python3 install.py antigravity`? Skip manual setup and go to **First run** below. Keep `~/.local/share/harnessgrid/offline` in place. No activation is needed.
+
+已用一条命令安装插件的用户，可跳过手动配置，直接看下方「首次运行」。请保留安装目录，无需激活虚拟环境。
+
+### Manual setup only · 仅限手动安装
+
 Start from a source checkout with the README environment activated. Keep its Python interpreter in place while the plugin is installed. Use a fresh profile to test. Avoid registering the same server twice.
 
 先按中文首页安装，保持虚拟环境已激活。插件引用当前 Python 路径，卸载前请保留该环境。优先使用干净配置，避免全局 MCP 和本地插件重复注册。
@@ -37,6 +43,12 @@ Updates and removal save the previous plugin files under `~/.harnessgrid/plugin-
 更新与卸载前会把原插件文件保存到 `~/.harnessgrid/plugin-backups/`，操作结果会列出备份路径。中断后关闭宿主并重试，或将备份内容连同隐藏标记恢复到插件目录。额外文件会保留在原位置。若卸载后仍有未纳管目录，重新安装前先将其移到安全位置。
 
 重启宿主后新建对话。插件优先复用已有通用技能。如目标目录由其他工具管理，请先备份核对，避免覆盖。卸载前保存自己修改的文件。单独安装的通用技能需另行用 `hgrid connect --target skills --uninstall` 卸载。
+
+## Removing a source install · 卸载一键安装
+
+After removing plugins, check `ls -l ~/.local/bin/hgrid`. Only remove this link if it points to `~/.local/share/harnessgrid/offline/bin/hgrid`. Then remove the installer-created `offline` and, if present, `offline-market` directories under `~/.local/share/harnessgrid/`. Keep other data.
+
+先移除插件，再用 `ls -l ~/.local/bin/hgrid` 核对链接。仅当它指向上述路径时删除该链接，再移除安装器创建的 `offline` 和可能存在的 `offline-market` 目录，保留其他数据。
 
 ## First run · 首次运行
 
