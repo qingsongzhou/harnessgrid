@@ -1,4 +1,4 @@
-# 0.2.1 · Public Alpha candidate
+# 0.2.2rc1 · Internal release candidate
 
 **Release decision: hold pending external validation.** CLI, adapter and host coverage are separate. A local test result does not attest to a vendor's desktop release.
 

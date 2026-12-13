@@ -11,17 +11,31 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from harnessgrid.config import AccountConfig, GridConfig, RoutingConfig
 from harnessgrid.contracts import CostMode, FailureBucket, HarnessRequest, ModelTier, RouteSpec, StageRequirement
 from harnessgrid.harnesses import GenericCLIAdapter, MockHarnessAdapter, build_clean_subprocess_env
 from harnessgrid.router.classifier import classify_failure, extract_reset_at
-from harnessgrid.router.discovery import build_routes_from_config, profile_model
+from harnessgrid.router.discovery import build_routes_from_config, discover_live_models, profile_model
 from harnessgrid.router.selector import SmartSelector
 from harnessgrid.router.state_db import StateDB
 
 
 class TestM2RouterAndAdapters(unittest.TestCase):
+    def test_codex_cache_filters_hidden_and_recovers_from_invalid_json(self):
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {"CODEX_HOME": home}):
+            cache = Path(home) / "models_cache.json"
+            fallback = discover_live_models("codex")
+            cache.write_text(json.dumps({"models": [
+                {"slug": "gpt-future", "visibility": "list"},
+                {"slug": "gpt-private", "visibility": "hide"},
+                {"slug": "gpt-future"}, None, {"slug": "  "},
+            ]}))
+            self.assertEqual(discover_live_models("codex")["models"], ["gpt-future"])
+            cache.write_text("{")
+            self.assertEqual(discover_live_models("codex"), fallback)
+
     def test_unknown_future_model_auto_profiles_without_code_changes(self) -> None:
         """AC-01: Unseen future model `gemini-9-ultra` enters pool with inferred family & balanced fallback."""
         fam, tier, caps = profile_model("gemini-9-ultra")
@@ -114,6 +128,15 @@ class TestM2RouterAndAdapters(unittest.TestCase):
             self.assertEqual(len(ranked_only), 1)
             self.assertEqual(ranked_only[0].route.family, "openai")
             self.assertTrue(ranked_only[0].single_family_fallback)
+
+    def test_model_usage_limit_allows_failover_without_blocking_sibling_models(self) -> None:
+        message = "Error: You've hit your usage limit: Switch to a different model or set a Spend Limit."
+        failure = classify_failure(exit_code=1, stderr=message)
+        self.assertEqual(failure.bucket, FailureBucket.FAILOVER_ROUTE)
+        self.assertEqual(failure.code, "rate_limit_429")
+        self.assertEqual(failure.scope, "route")
+        self.assertEqual(classify_failure(exit_code=1, stderr=message, check_failed=True).bucket,
+                         FailureBucket.REPAIR_STAGE)
 
     def test_classifier_strictly_separates_failover_repair_and_fail_closed(self) -> None:
         """AC-03 & AC-04: 429 fails over; pytest failure triggers REPAIR_STAGE (never failover); security halts."""

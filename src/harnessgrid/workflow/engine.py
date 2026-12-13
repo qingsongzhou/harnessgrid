@@ -413,29 +413,27 @@ class WorkflowEngine:
                     )
                     continue
 
-            self._emit_event(
-                task_id=task_id,
-                stage_id=stage.stage_id,
-                event_type="stage_started",
-                user_message=humanize_stage_start(stage.stage_id, stage.role_type, route.model, route.family),
-                tech_detail={"route_id": route.route_id, "model": route.model, "score": candidate.score},
-            )
-
             try:
+                self._emit_event(
+                    task_id=task_id,
+                    stage_id=stage.stage_id,
+                    event_type="stage_started",
+                    user_message=humanize_stage_start(stage.stage_id, stage.role_type, route.model, route.family),
+                    tech_detail={"route_id": route.route_id, "model": route.model, "score": candidate.score,
+                                 "channel": (acc.display_name if acc else None) or route.harness,
+                                 "cost_mode": route.cost_mode.value,
+                                 "priority": (stage.confirmed_route_ids.index(route.route_id)
+                                              if stage.confirmed_route_ids is not None else idx)},
+                )
                 extra_env = self._build_env_for_account(route.account_id)
+                req = HarnessRequest(
+                    task_id=task_id, stage_id=stage.stage_id, route=route, prompt=prompt,
+                    cwd=sandbox.sandbox_path, write_mode=stage.write_mode, extra_env=extra_env,
+                )
             except Exception:
                 if reservation is not None:
                     self.state_db.release_budget(reservation.reservation_id)
                 raise
-            req = HarnessRequest(
-                task_id=task_id,
-                stage_id=stage.stage_id,
-                route=route,
-                prompt=prompt,
-                cwd=sandbox.sandbox_path,
-                write_mode=stage.write_mode,
-                extra_env=extra_env,
-            )
             try:
                 resp = adapter.invoke(req)
             except Exception:
@@ -444,10 +442,11 @@ class WorkflowEngine:
                     self.state_db.settle_budget(reservation.reservation_id, reservation.reserved_amount)
                 raise
 
+            # Settle before classification or diagnostics, even on timeout or failover.
+            if reservation is not None:
+                actual = resp.actual_cost if resp.actual_cost is not None else reservation.reserved_amount
+                self.state_db.settle_budget(reservation.reservation_id, actual)
             if resp.exit_code == 0:
-                if reservation is not None:
-                    actual = resp.actual_cost if resp.actual_cost is not None else reservation.reserved_amount
-                    self.state_db.settle_budget(reservation.reservation_id, actual)
                 if stage.parallel_group or stage.collect_from_group:
                     valid_review, invalid_code = validate_parallel_review(resp.stdout or "")
                     if not valid_review:
@@ -507,11 +506,6 @@ class WorkflowEngine:
             )
 
             if classified.bucket == FailureBucket.FAILOVER_ROUTE:
-                if reservation is not None:
-                    if resp.actual_cost is not None:
-                        self.state_db.settle_budget(reservation.reservation_id, resp.actual_cost)
-                    else:
-                        self.state_db.release_budget(reservation.reservation_id)
                 if writer and writer.capture_and_verify(sandbox).patch_sha256 != before:
                     self._emit_event(
                         task_id=task_id, stage_id=stage.stage_id, event_type="task_failed_closed",
@@ -546,9 +540,6 @@ class WorkflowEngine:
                 continue
 
             # Non-failover failure (REPAIR_STAGE or FAIL_CLOSED): settle budget, log diagnostics, and stop!
-            if reservation is not None:
-                actual = resp.actual_cost if resp.actual_cost is not None else reservation.reserved_amount
-                self.state_db.settle_budget(reservation.reservation_id, actual)
             self.state_db.record_route_outcome(route.route_id, outcome="repair_needed", duration_ms=resp.duration_ms)
             stderr_excerpt = sanitize_text((resp.stderr or resp.stdout or "").strip())[:400]
             self._emit_event(
@@ -704,6 +695,12 @@ class WorkflowEngine:
         failovers: list[dict[str, Any]] = list(checkpoint["failovers"])
 
         check_cmd = tuple(plan_payload["check_command"]) if plan_payload.get("check_command") else None
+        if playbook.playbook_id == "code_strict" and (not check_cmd or not check_cmd[0].strip()):
+            self.state_db.update_task(task_id, status="failed")
+            self._emit_event(task_id=task_id, event_type="task_failed_closed",
+                             user_message="Provide a verification command (--check or check_command) before running.",
+                             tech_detail={"code": "check_command_required"})
+            return {"task_id": task_id, "status": "failed", "error_code": "check_command_required"}
         pinned_routes: Mapping[str, str] = plan_payload.get("pinned_routes") or {}
         confirmed_routes: Mapping[str, Sequence[str]] = plan_payload.get("confirmed_routes") or {}
         strategy_override: str | None = plan_payload.get("strategy_override")
@@ -857,7 +854,7 @@ class WorkflowEngine:
                         "family": chosen_r.route.family if chosen_r else "unknown",
                         "model": chosen_r.route.model if chosen_r else "unknown",
                         "sha256": report_sha,
-                        "content": text_out[:4000],
+                        "content": text_out,
                     }
                     stage_outputs[st_req.stage_id] = text_out[:500]
                     completed.append(st_req.stage_id)
@@ -984,9 +981,20 @@ class WorkflowEngine:
                         "\n\n=== INDEPENDENT ANALYST REPORTS (FAN-IN SYNTHESIS INPUT) ==="
                     ]
                     for a_id, info in collected.items():
+                        # Older checkpoints contained only the first 4000 characters.
+                        report = info["content"]
+                        if sha256_bytes(report.encode("utf-8")) != info["sha256"]:
+                            path = run_dir / "council" / f"{a_id}.md"
+                            report = path.read_text(encoding="utf-8").removesuffix("\n") if path.is_file() else ""
+                            if sha256_bytes(report.encode("utf-8")) != info["sha256"]:
+                                self.state_db.update_task(task_id, status="failed")
+                                self._emit_event(task_id=task_id, event_type="task_failed_closed",
+                                                 user_message="An independent report is incomplete. Restore it before synthesis.",
+                                                 tech_detail={"code": "incomplete_report", "seat": a_id})
+                                return {"task_id": task_id, "status": "failed", "error_code": "incomplete_report"}
                         sections.append(
                             f"\n--- {a_id} | family={info['family']} | model={info['model']} | sha256={info['sha256'][:12]} ---\n"
-                            f"{info['content']}"
+                            + report
                         )
                     absent_list = group_absent.get(stage.collect_from_group) or []
                     if absent_list:
@@ -1213,6 +1221,8 @@ class WorkflowEngine:
         if task_row["status"] != "ready_to_apply":
             raise WorkspaceViolationError("not_ready", "Only verified tasks can be applied")
         proof = json.loads(Path(task_row["deliverables_path"]).read_text(encoding="utf-8"))
+        if task_row["playbook_id"] == "code_strict" and not proof["verification"].get("checks_run"):
+            raise WorkspaceViolationError("check_command_required", "No deterministic check was recorded")
         if (proof["verification"]["verdict"] != "PASS"
                 or driver.capture_and_verify(sandbox).patch_sha256 != proof["verification"]["patch_sha256"]):
             raise WorkspaceViolationError("patch_changed", "The reviewed patch has changed")

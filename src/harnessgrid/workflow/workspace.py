@@ -43,15 +43,13 @@ def _git(cwd: Path, *args: str, check: bool = True) -> subprocess.CompletedProce
 def _run_check(cwd: Path, check_command: Sequence[str], timeout_seconds: int = 180) -> tuple[bool, str]:
     env = dict(os.environ)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
-    proc = subprocess.run(
-        list(check_command),
-        cwd=str(cwd),
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=timeout_seconds,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            list(check_command), cwd=str(cwd), env=env, capture_output=True,
+            text=True, timeout=timeout_seconds, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, f"Verification command failed: {type(exc).__name__}"
     output = (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
     return proc.returncode == 0, output.strip()
 

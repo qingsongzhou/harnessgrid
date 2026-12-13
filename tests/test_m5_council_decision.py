@@ -88,7 +88,8 @@ class TestCouncilDecision(unittest.TestCase):
                         active_analysts["curr"] -= 1
                     return HarnessResponse(
                         exit_code=0,
-                        stdout=f"OPINION_FROM_{req.stage_id.upper()}_BY_{req.route.family.upper()}: recommend option X",
+                        stdout=(f"OPINION_FROM_{req.stage_id.upper()}_BY_{req.route.family.upper()}: recommend option X"
+                                + "证据" * 2600 + f"CRITICAL_END_{req.stage_id}"),
                         stderr="",
                         requested_model=req.route.model,
                         observed_model=req.route.model,
@@ -127,6 +128,8 @@ class TestCouncilDecision(unittest.TestCase):
                                  seen_prompts["analyst_a"].replace("analyst_a (A)", "seat"))
             # Fan-in synthesizer D received ALL 3 independent analyst opinions
             d_prompt = seen_prompts["decision"]
+            for seat in ("analyst_a", "analyst_b", "analyst_c"):
+                self.assertEqual(d_prompt.count(f"CRITICAL_END_{seat}"), 1)
             self.assertIn("unique evidence and shared blind spots", d_prompt)
             self.assertIn("Resolve conflicts by evidence quality", d_prompt)
             self.assertIn("without claiming consensus", d_prompt)
@@ -140,6 +143,21 @@ class TestCouncilDecision(unittest.TestCase):
             self.assertTrue((run_dir / "council" / "analyst_b.md").is_file())
             self.assertTrue((run_dir / "council" / "analyst_c.md").is_file())
             self.assertTrue((run_dir / "council" / "decision.md").is_file())
+
+            # Replay a legacy shortened checkpoint. A matching full file restores all evidence.
+            cp = engine._load_checkpoint(run_dir)
+            cp["completed_stages"].remove("decision")
+            group = next(iter(cp["group_outputs"].values()))
+            group["analyst_a"]["content"] = group["analyst_a"]["content"][:4000]
+            engine._save_checkpoint(run_dir, cp)
+            seen_prompts.pop("decision")
+            self.assertEqual(engine.resume_task(res["task_id"])["status"], "ready_to_apply")
+            self.assertIn("CRITICAL_END_analyst_a", seen_prompts["decision"])
+            engine._save_checkpoint(run_dir, cp)
+            (run_dir / "council" / "analyst_a.md").write_text("incomplete", encoding="utf-8")
+            seen_prompts.pop("decision")
+            self.assertEqual(engine.resume_task(res["task_id"])["error_code"], "incomplete_report")
+            self.assertNotIn("decision", seen_prompts)
 
     def test_mcp_council_with_explicit_pinned_abcd_and_status_markdown(self) -> None:
         """Dialogue/MCP can explicitly pin A, B, C, D and immediately read council_decision_markdown."""

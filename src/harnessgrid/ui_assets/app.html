@@ -650,6 +650,7 @@
     }
 
     // --- Minimal SEP-1865 JSON-RPC postMessage Bridge (Zero external runtime deps) ---
+    const standalone = document.documentElement.dataset.standalone === "true";
     class HostBridge {
       constructor() {
         this._nextId = 1;
@@ -708,7 +709,9 @@
         if (ctx && ctx.locale) {
           try {
             if (!localStorage.getItem("hgrid_lang")) {
-              state.lang = detectInitialLang(ctx.locale);
+              const lang = detectInitialLang(ctx.locale);
+              if (lang === state.lang) return;
+              state.lang = lang;
               document.documentElement.lang = state.lang === "zh" ? "zh-CN" : "en";
               if (state.data) render();
             }
@@ -718,7 +721,7 @@
       async connect() {
         try {
           const res = await this.request("ui/initialize", {
-            appInfo: { name: "HarnessGrid", version: "0.2.1" },
+            appInfo: { name: "HarnessGrid", version: "0.2.2rc1" },
             protocolVersion: "2026-01-26",
             appCapabilities: {},
           });
@@ -748,6 +751,15 @@
         });
       }
       async callTool(name, args = {}) {
+        if (standalone) {
+          const response = await fetch("/" + name, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(args),
+          });
+          if (!response.ok) throw new Error("HTTP " + response.status);
+          return response.json();
+        }
         const result = await this.request("tools/call", { name, arguments: args });
         const data = readToolResult(result);
         if (result?.isError) throw new Error(data.error || data.text || name);
@@ -911,43 +923,58 @@
     }
 
     // --- Polling, Artifacts, Config Patch ---
-    function startPolling(taskId, afterSeq) {
+    let pollGeneration = 0;
+    window._refreshProgress = () => startPolling(state.data.task_id, state.data.last_seq, true);
+    window._toggleLive = () => {
+      if (state.pollTimer) stopPolling();
+      else startPolling(state.data.task_id, state.data.last_seq);
+      updateCouncilCard(state.data);
+    };
+
+    function startPolling(taskId, afterSeq, once = false) {
       stopPolling();
+      const generation = pollGeneration;
       let seq = afterSeq || 0;
       let pending = false;
-      const timer = setInterval(async () => {
+      const poll = async () => {
         if (document.hidden || pending) return;
         pending = true;
         try {
           const res = await bridge.callTool("hgrid_ui_poll_events", { task_id: taskId, after_seq: seq, limit: 50 });
-          if (state.pollTimer !== timer || state.data?.task_id !== taskId) return;
+          if (generation !== pollGeneration || state.pollTimer !== timer || state.data?.task_id !== taskId) return;
           if (res && res.ok) {
             seq = res.next_seq || seq;
             const inline = state.data?.playbook_id === "council_decision" &&
               ["run", "decision"].includes(state.view);
             const before = inline && councilSnapshot(state.data);
             if (state.data) {
+              state.data.last_seq = seq;
               state.data.status = res.status;
               state.data.events = (state.data.events || []).concat(res.events || []).slice(-8);
               state.data.artifacts_manifest = res.artifacts_manifest || state.data.artifacts_manifest;
               state.data.council_progress = res.council_progress || state.data.council_progress;
             }
-            if (!inline) render();
-            else if (before !== councilSnapshot(state.data)) updateCouncilCard(state.data);
-            if (!res.has_more && ["ready_to_apply", "completed", "failed", "rolled_back"].includes(res.status)) {
+            if (!res.has_more && ["ready_to_apply", "completed", "applied", "failed", "rolled_back"].includes(res.status)) {
               stopPolling();
             }
+            if (!inline) render();
+            else if (before !== councilSnapshot(state.data)) updateCouncilCard(state.data);
+          } else if (once) {
+            showToast(state.lang === "zh" ? "刷新失败，请重试" : "Refresh failed. Try again.");
           }
         } catch (_) {
-          // A transient host or worker error is retried on the next poll.
+          if (once) showToast(state.lang === "zh" ? "刷新失败，请重试" : "Refresh failed. Try again.");
         } finally {
           pending = false;
         }
-      }, 2500);
+      };
+      const timer = once ? null : setInterval(poll, 5000);
       state.pollTimer = timer;
+      if (once) return poll();
     }
 
     function stopPolling() {
+      ++pollGeneration;
       if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; }
     }
 
@@ -1231,7 +1258,7 @@
       const fragment = document.createElement("template");
       fragment.innerHTML = renderCouncilCard(d);
       const next = fragment.content.querySelector("[data-council]");
-      for (const id of ["heading", "progress", "notices", "events", "task", "reports"]) {
+      for (const id of ["heading", "progress", "notices", "events", "task", "reports", "controls"]) {
         const current = card.querySelector("[data-part=" + id + "]");
         const fresh = next.querySelector("[data-part=" + id + "]");
         if (!current || !fresh || current.innerHTML === fresh.innerHTML) continue;
@@ -1278,6 +1305,16 @@
       const waiting = d.status === "waiting_quota";
       const failed = d.status === "failed";
       const finished = ["ready_to_apply", "completed", "applied", "rolled_back"].includes(d.status);
+      const zh = state.lang === "zh";
+      const attribution = seats.map(seat => {
+        const a = progress.assignments?.[seat.stage_id];
+        if (!a || seat.state !== "complete") return "";
+        const order = a.priority == null ? "—" : a.priority === 0 ? (zh ? "主选" : "Primary")
+          : (zh ? "第 " + a.priority + " 替补" : "Backup " + a.priority);
+        const evidence = a.observed ? (zh ? "已观测" : "observed") : (zh ? "请求值" : "requested");
+        return `<div>${esc(seatLabel(seat.stage_id))} · ${esc(order)} · ${esc(a.model)}
+          (${evidence}) · ${esc(a.channel || "—")}${a.cost_mode === "metered_api" ? " · " + esc(t("metered")) : ""}</div>`;
+      }).join("");
       const summarizing = seats.some(seat => seat.stage_id === "decision" && seat.state === "running");
       const heading = finished ? "councilComplete" : failed ? "councilFailed" : waiting
         ? "councilWaiting" : summarizing ? "councilSynthesis" : "councilWorking";
@@ -1351,9 +1388,14 @@
                   <div class="council-notice">${esc(t("invalidReview", { seat: seatLabel(seat.stage_id) }))}</div>
                 `).join("")}
                 ${finished ? `<div class="council-summary">${esc(summary || t("summaryPending"))}</div>` : ""}
+                ${finished || failed ? `<div style="overflow-wrap:anywhere;font-size:12px">${attribution}</div>` : ""}
                 </div>
               </div>
               <div style="margin-top:8px;">
+                <span data-part="controls">${finished || failed ? "" : state.pollTimer
+                  ? `<button class="btn-tertiary" onclick="window._toggleLive()">${zh ? "暂停刷新" : "Pause updates"}</button>`
+                  : `<button class="btn-tertiary" onclick="window._refreshProgress()">${zh ? "刷新进度" : "Refresh"}</button>
+                     <button class="btn-tertiary" onclick="window._toggleLive()">${zh ? "开启实时更新" : "Live updates"}</button>`}</span>
                 <button class="btn-tertiary" aria-expanded="${state.detailsOpen}" onclick="window._toggleRunDetails()">
                   ${esc(t("detailsLabel"))} ${state.detailsOpen ? "▴" : "▾"}
                 </button>
@@ -1607,7 +1649,7 @@
       return `
         <div class="shell">
           <div class="hdr" style="margin-bottom:16px;">
-            <strong style="font-size:16.5px;">HarnessGrid <span style="font-size:11.5px;color:var(--text-muted);font-weight:400;">v${esc(d.version || "0.2.1")}</span></strong>
+            <strong style="font-size:16.5px;">HarnessGrid <span style="font-size:11.5px;color:var(--text-muted);font-weight:400;">v${esc(d.version || "0.2.2rc1")}</span></strong>
             <div class="seg">
               <button class="${state.consoleTab === "rosters" ? "active" : ""}" onclick="window._setTab('rosters')">${esc(t("tabRosters"))}</button>
               <button class="${state.consoleTab === "pool" ? "active" : ""}" onclick="window._setTab('pool')">${esc(t("tabPool"))}</button>
@@ -1811,6 +1853,16 @@
       else if (state.view === "monitor") root.innerHTML = renderMonitor(state.data);
       else if (state.view === "run" || state.view === "decision") root.innerHTML = renderInlineCard(state.data);
       else root.innerHTML = renderConsole(state.data);
+      if (state.view !== "console" || previousCard) {
+        const button = document.createElement("button");
+        button.className = "btn-secondary";
+        button.style.cssText = "display:block;margin:0 0 6px auto";
+        button.textContent = previousCard
+          ? (state.lang === "zh" ? "← 返回" : "← Back")
+          : (state.lang === "zh" ? "⚙ 全局设置" : "⚙ Settings");
+        button.onclick = toggleSettings;
+        root.prepend(button);
+      }
       bridge.scheduleSizeReport();
     }
 
@@ -1889,7 +1941,7 @@
       showToast(t("toastReset"));
     };
     window._planExecute = async (planId) => {
-      if (state.planExecuting) return;
+      if (state.planExecuting || state.data?.task_id) return;
       state.planExecuting = true;
       state.editingPlanSeat = null;
       render();
@@ -1926,7 +1978,11 @@
           state.data = Object.assign({ playbook_id: state.data.playbook_id }, res, { roster: effectiveRoster });
           state.view = "run";
           render();
-          startPolling(res.task_id, 0);
+          if (state.data.playbook_id !== "council_decision") startPolling(res.task_id, 0);
+          if (res.replayed) {
+            await window._refreshProgress();
+            return;
+          }
           showToast(t("toastStarted", { id: res.task_id }));
           // Host messaging is optional and must never change the launch outcome.
           const id = res.task_id;
@@ -2039,10 +2095,29 @@
       state.editingGlobal = null;
       render();
     };
+    let previousCard = null;
+    async function toggleSettings() {
+      if (!previousCard) {
+        await window._refreshConsole();
+        return;
+      }
+      const { view, data, polling } = previousCard;
+      previousCard = null;
+      state.view = view;
+      state.data = data;
+      render();
+      if (polling) startPolling(data.task_id, data.last_seq || 0);
+    }
+
     window._refreshConsole = async () => {
       try {
         const snap = await bridge.callTool("hgrid_ui_open_console", { tab: state.consoleTab });
         if (snap && snap.ok) {
+          if (state.view !== "console") {
+            previousCard = { view: state.view, data: state.data, polling: Boolean(state.pollTimer) };
+            stopPolling();
+            state.view = "console";
+          }
           state.data = snap;
           state.draftChains = {};
           state.consoleChannelOverride = {};
@@ -2130,6 +2205,8 @@
 
     bridge.onToolResult = (res) => {
       const sc = readToolResult(res);
+      if (sc.view === "plan" && sc.plan_id && sc.plan_id === state.lastPlanId) return;
+      previousCard = null;
       stopPolling();
       if (sc.view === "plan" && sc.plan_id && sc.plan_id !== state.lastPlanId) {
         const cItem = (sc.roster || []).find(r => r.stage_id === "analyst_c");
@@ -2149,7 +2226,8 @@
       state.data = sc;
       state.view = sc.view || (sc.task_id ? "run" : "console");
       render();
-      if (sc.task_id && ["running", "waiting_quota"].includes(sc.status)) startPolling(sc.task_id, sc.last_seq || 0);
+      if (sc.task_id && ["running", "waiting_quota"].includes(sc.status) &&
+          (sc.playbook_id !== "council_decision" || sc.view === "monitor")) startPolling(sc.task_id, sc.last_seq || 0);
     };
 
     if (typeof ResizeObserver !== "undefined") {
@@ -2158,6 +2236,11 @@
     }
 
     (async () => {
+      if (standalone) {
+        state.view = "console";
+        await window._refreshConsole();
+        return;
+      }
       await bridge.connect();
       if (!state.data) {
         try {

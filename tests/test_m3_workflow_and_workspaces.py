@@ -67,6 +67,21 @@ def _seed_dual_family_routes(db: StateDB) -> tuple[RouteSpec, RouteSpec]:
 
 
 class TestM3WorkflowAndWorkspaces(unittest.TestCase):
+    def test_strict_without_check_rejects_before_spending(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            _init_sample_git_repo(repo)
+            db = StateDB(root / "state")
+            _seed_dual_family_routes(db)
+            adapter = MockHarnessAdapter()
+            engine = WorkflowEngine(GridConfig(), db, adapters={"mock": adapter})
+            result = engine.run_task(goal="test", workspace_path=repo, playbook_id="code_strict")
+            self.assertEqual(result["error_code"], "check_command_required")
+            self.assertFalse(adapter.calls)
+            with self.assertRaises(WorkspaceViolationError):
+                engine.apply_task(result["task_id"])
+
     def test_failover_repair_cross_family_and_git_timemachine_apply_rollback(self) -> None:
         """AC-03 + AC-04 + AC-07: 429 failover -> buggy impl -> auto-repair -> cross-family verify -> apply & rollback."""
         with tempfile.TemporaryDirectory() as tmp:
@@ -191,7 +206,8 @@ class TestM3WorkflowAndWorkspaces(unittest.TestCase):
                                            stderr="", requested_model=req.route.model)
 
                 engine = WorkflowEngine(GridConfig(), db, adapters={"mock": MockHarnessAdapter(handler)})
-                result = engine.run_task(goal="test", workspace_path=repo, playbook_id="code_strict")
+                result = engine.run_task(goal="test", workspace_path=repo, playbook_id="code_strict",
+                                         check_command=[sys.executable, "-B", "-c", "import calc; assert callable(calc.add)"])
                 self.assertEqual(result["error_code"], reason)
                 self.assertEqual(len(writes), 1)
                 with self.assertRaises(WorkspaceViolationError):
@@ -217,6 +233,7 @@ class TestM3WorkflowAndWorkspaces(unittest.TestCase):
             engine = WorkflowEngine(cfg, db, adapters={"mock": MockHarnessAdapter(rogue_handler)})
             res = engine.run_task(
                 goal="Rogue commit test",
+                check_command=[sys.executable, "-m", "unittest"],
                 workspace_path=repo,
                 playbook_id="code_strict",
                 design_context="Frozen",

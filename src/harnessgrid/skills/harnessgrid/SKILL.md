@@ -7,7 +7,7 @@ description: Invoke HarnessGrid (`hgrid`) to run quota-aware multi-harness workf
 
 Use this skill whenever the user mentions **HarnessGrid** / **`hgrid`**, asks to check available local harnesses/models, requests multi-model coding or quota-failover execution, or asks for **multi-expert independent analysis followed by a final synthesizer decision (A/B/C -> D)**.
 
-For explicit HarnessGrid workflow requests, never substitute host subagents or a simulated council. In interactive hosts call hgrid_plan first, even for a short question. Pass review constraints in goal. If a required guarantee cannot be provided, explain the limitation and stop without executing. Do not treat prompt instructions as enforced isolation.
+For explicit HarnessGrid workflow requests, never substitute host subagents or a simulated council. Keep constraints in goal. If a required guarantee cannot be provided, explain the limitation and stop without executing. Do not treat prompt instructions as enforced isolation.
 
 ## 1. Conversational Discovery & Routing Preview
 
@@ -35,14 +35,15 @@ Ask D to weigh conflicting evidence, unique findings and common omissions before
 
 1. **MCP Tools (`hgrid mcp` / `harnessgrid_harnessgrid`)**:
    - **Interactive confirmation**:
-     - In an MCP App host, call `hgrid_plan` and wait for the user to click **Confirm roster and run**. This applies to reruns and requests to start immediately. A fresh plan is needed when the task inputs or approved routes change.
-     - The card shows the main model and ordered subscription backups for each seat. The user can adjust them for this run. Confirmation locks those routes and starts the monitor on the same card.
+     - For an explicit request to execute a council with all active reviewers and synthesizer unambiguously specified, use `hgrid_start_council` when available. Pin only the requested subscription routes, omit C for two reviewers, use no backups and reuse one request_id per authorization on retry. Never infer a particular version from an ambiguous name.
+     - Otherwise call `hgrid_plan` and wait for card confirmation, including previews, changed assignments, fallback choices, ambiguity or potential fees.
+     - The card shows the main model and ordered subscription backups for each seat. The user can adjust them for this run. Confirmation locks those routes. Use Refresh for a snapshot or Live updates to opt into polling.
    - **Text-only execution (`hgrid_run`)**:
      - Preview the assignment and get the user's confirmation, or use `hgrid_run` when they explicitly request immediate execution. Direct launch is available from text-only MCP or the CLI.
    - For **A/B/C -> D Council Mode**:
-     - Use `hgrid_plan(playbook="council_decision", goal=..., workspace_path=...)`. Prefer different model families. Check actual assignments before claiming diversity. A and B, plus optional C, review independently. Only valid reports reach D, with at least two required. Mention missing perspectives and disagreements.
+     - For previews use `hgrid_plan(playbook="council_decision", goal=..., workspace_path=...)`. Prefer different model families. Check actual assignments before claiming diversity. A and B, plus optional C, review independently. Only valid reports reach D, with at least two required. Mention missing perspectives and disagreements.
      - User-specified models/harnesses: inspect `route_id`s via `hgrid_capabilities` / `hgrid doctor --json`, then pass `pinned_routes={"analyst_a": "...", "analyst_b": "...", "analyst_c": "...", "decision": "..."}`.
-   - The card refreshes its own progress. Use `hgrid_status(task_id=...)` for a requested update or to recover a card, and summarize progress and the conclusion. Keep route IDs, raw logs, and intermediate reports in on-demand details.
+   - Inline council cards default to manual refresh. Live progress is optional. Follow the run with data-only `hgrid_status(task_id=...)`. Do not reopen the card.
    - To chain a council decision into implementation: pass the approved `decision.md` content as `design_context` into a subsequent `code_strict` or `app_builder` plan/run!
 2. **CLI Fallback (for CLI-only harnesses without MCP)**:
    ```bash
@@ -62,7 +63,7 @@ Ask D to weigh conflicting evidence, unique findings and common omissions before
 - In an interactive host the card shows the Collaboration Roster. Before confirmation reply only “请在卡片中选择模型并确认执行。” Do not repeat the roster, backups, task analysis or instructions. Text-only hosts still need a compact roster before confirmation.
 - Card confirmation can launch outside chat. Check hgrid_status with the task ID or original pln_ ID before reporting status. Never infer non-execution from silence or relaunch on lookup failure.
 - While running, reply once in the user's language, e.g. “你选择的 X 和 Y 正在执行任务。” Use the confirmed active analyst models from execution_plan_announced, excluding skipped seats, backups and the later synthesizer. For other workflows use the active models. No tables, IDs or technical detail.
-- Follow through completion or pause. Give the decision directly. Briefly note missing evidence, unexpected failover or blockers when relevant. Give technical details on request.
+- Follow through completion or pause. Do not add a separate checking preamble if a launch acknowledgement was already sent. Give the decision directly. For every switched seat include final model, backup number and subscription label from council_progress.assignments. Distinguish requested from observed models. Never infer missing evidence.
 
 ## 5. Safety & Cost Rules
 

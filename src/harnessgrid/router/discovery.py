@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import fnmatch
+import json
+import os
+import re
 import shutil
 import subprocess
 import tomllib
@@ -146,9 +149,32 @@ def parse_grok_models_output(text: str) -> list[str]:
     return models
 
 
+def _codex_models() -> list[str]:
+    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser()
+    try:
+        cache = json.loads((home / "models_cache.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    entries = cache.get("models") if isinstance(cache, dict) else None
+    if not isinstance(entries, list):
+        return []
+    models = []
+    for entry in entries:
+        if not isinstance(entry, dict) or entry.get("visibility", "list") != "list":
+            continue
+        slug = entry.get("slug")
+        if isinstance(slug, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", slug):
+            models.append(slug)
+    return list(dict.fromkeys(models))
+
+
 def discover_live_models(harness: str, *, timeout: int = 8) -> dict[str, Any]:
     """Query a local CLI harness for its live available model list (zero LLM tokens)."""
     harness_key = harness.strip().lower()
+    if harness_key == "codex":
+        models = _codex_models()
+        if models:
+            return {"supported": True, "ok": True, "source": "codex_cache", "models": models, "error": None}
     if harness_key == "grok":
         binary = _probe_binary(HARNESS_BINARIES.get("grok", ("grok",))).get("binary")
         if not binary:
@@ -194,6 +220,8 @@ def probe_local_harnesses(
             info = _probe_binary(binaries)
             info["harness"] = harness_name
             info["models"] = list(DEFAULT_HARNESS_MODELS.get(harness_name, ())) if info["installed"] else []
+            if harness_name == "codex" and info["installed"]:
+                info["models"] = discover_live_models(harness_name)["models"]
             report[harness_name] = info
     return report
 

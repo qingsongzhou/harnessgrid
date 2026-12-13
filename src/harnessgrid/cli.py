@@ -88,6 +88,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_demo.add_argument("--json", action="store_true")
     p_demo.add_argument("--council", action="store_true", help="Simulate a release decision with one empty review")
 
+    console = sub.add_parser("console", help="Serve the local settings dashboard")
+    console.add_argument("--port", type=int, default=8766)
     p_serve = sub.add_parser("serve", help="Start local authenticated HTTP + SSE daemon API")
     p_serve.add_argument("--host", default=None)
     p_serve.add_argument("--port", type=int, default=None)
@@ -282,6 +284,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     engine = WorkflowEngine(cfg, db)
 
+    if args.command == "console":
+        from .server.console import serve_console
+
+        serve_console(HarnessGridMCPServer(cfg, db, engine=engine).control, args.port)
+        return 0
+
     if args.command == "mcp":
         server = HarnessGridMCPServer(cfg, db, engine=engine)
         server.serve_stdio()
@@ -328,6 +336,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             pinned_routes=pinned or None,
         )
         print(json.dumps(res, ensure_ascii=False, indent=2) if args.json else f"Task {res['task_id']} -> {res['status']}")
+        if not args.json and res.get("error_code") == "check_command_required":
+            print("code_strict requires --check followed by a verification command.", file=sys.stderr)
         return 0 if res["status"] in {"ready_to_apply", "completed", "waiting_quota"} else 1
 
     if args.command == "status":
@@ -337,10 +347,25 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 1
         events = db.list_events(args.task_id)
         payload = {"ok": True, "task": task, "events": events}
+        progress = None
+        if task["playbook_id"] == "council_decision":
+            progress = HarnessGridMCPServer(cfg, db, engine=engine).control.council_progress(task, events)
+            payload["council_progress"] = progress
         if args.json:
             print(json.dumps(payload, ensure_ascii=False, indent=2))
         else:
             print(f"{task['task_id']} | playbook={task['playbook_id']} | status={task['status']} | events={len(events)}")
+            if progress:
+                for seat in progress["seats"]:
+                    info = progress["assignments"].get(seat["stage_id"])
+                    if info and seat["state"] == "complete":
+                        n = info["priority"]
+                        order = "unknown" if n is None else (f"backup {n}" if n else "primary")
+                        evidence = "observed" if info["observed"] else "requested"
+                        print(f"  {seat['stage_id']} | {info['model']} ({evidence}) | {order} | {info['channel']}")
+                if progress["summary"]:
+                    print(progress["summary"])
+                    print(engine.runs_dir / args.task_id / "council" / "decision.md")
             for ev in events:
                 print(f"  [{ev['seq']}] ({ev['event_type']}) {ev['user_message']}")
         return 0

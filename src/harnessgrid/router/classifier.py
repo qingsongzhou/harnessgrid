@@ -93,8 +93,12 @@ def classify_failure(
         )
 
     # Rate limits / temporary quota windows
-    if any(k in lower for k in ("429", "rate_limit", "rate limit", "resource_exhausted", "too many requests", "usage limit reached", "quota_exhausted")):
-        scope = "account" if "usage limit" in lower or "quota_exhausted" in lower else "route"
+    usage_limit = "usage limit reached" in lower or "hit your usage limit" in lower
+    if usage_limit or any(k in lower for k in ("429", "rate_limit", "rate limit", "resource_exhausted", "too many requests", "quota_exhausted")):
+        # A provider suggesting a model switch still allows sibling routes on this account.
+        model_limit = usage_limit and "switch to a different model" in lower
+        account_limit = "usage limit" in lower or "quota_exhausted" in lower
+        scope = "account" if account_limit and not model_limit else "route"
         return ClassifiedFailure(
             bucket=FailureBucket.FAILOVER_ROUTE,
             code="rate_limit_429",

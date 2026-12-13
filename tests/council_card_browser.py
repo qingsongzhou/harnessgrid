@@ -10,8 +10,9 @@ def check_card(path: Path) -> None:
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(channel="chrome")
         page = browser.new_page(viewport={"width": 360, "height": 420})
-        page.route("**/*", lambda route: route.abort())
-        page.set_content(path.read_text(encoding="utf-8"))
+        page.route("**/*", lambda route: route.fulfill(content_type="text/html", body=path.read_text(encoding="utf-8"))
+                   if route.request.url == "https://card.invalid/" else route.abort())
+        page.goto("https://card.invalid/")
         page.evaluate("""async () => {
           const check = (ok, msg) => { if (!ok) throw Error(msg); };
           const seats = ["analyst_a", "analyst_b", "decision"].map(stage_id =>
@@ -28,7 +29,14 @@ def check_card(path: Path) -> None:
           let tick;
           window.setInterval = fn => {tick = fn; return 42;};
           bridge.callTool = async () => ({ok:true, status, council_progress:structuredClone(progress)});
-          startPolling("test", 0);
+          check(!state.pollTimer, "unexpected automatic polling");
+          await window._refreshProgress();
+          check(!state.pollTimer, "manual refresh started timer");
+          const original = document.querySelector("[data-council]");
+          state.lastPlanId = "pln_replay";
+          bridge.onToolResult({structuredContent:{view:"plan", plan_id:"pln_replay"}});
+          check(original.isConnected && state.data.task_id === "test", "host remounted old plan");
+          window._toggleLive();
           const card = document.querySelector("[data-council]");
           const first = card.querySelector(".council-pill");
           const events = card.querySelector(".council-events");
@@ -45,7 +53,10 @@ def check_card(path: Path) -> None:
           let changes = 0;
           const mutations = new MutationObserver(list => changes += list.length);
           mutations.observe(card.parentNode, {subtree:true, childList:true, attributes:true});
-          for (let i=0; i<60; ++i) await tick();
+          for (let i=0; i<60; ++i) {
+            bridge.applyHostContext({locale:"zh-CN"});
+            await tick();
+          }
           mutations.disconnect();
           check(changes === 0, "idle redraw");
           progress.switched = ["analyst_a"];
@@ -67,7 +78,9 @@ def check_card(path: Path) -> None:
           status = "ready_to_apply";
           seats[2].state = "complete";
           progress.summary = "Final report";
+          progress.assignments = {analyst_a:{model:"Backup", observed:true, priority:2, channel:"Team Plus"}};
           await tick();
+          check(card.textContent.includes("第 2 替补") && card.textContent.includes("Team Plus"), "attribution");
           check(card.textContent.includes("Final report") && !state.pollTimer, "terminal state");
           check(events.isConnected && document.activeElement === toggle, "remounted details");
         }""")

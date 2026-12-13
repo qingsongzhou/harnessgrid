@@ -123,8 +123,10 @@ class TestM6PluginMCPApp(unittest.TestCase):
             )
             self.assertIn("resources", init_resp["result"]["capabilities"])
             ui_tools = ui_mcp.handle_message({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})["result"]["tools"]
-            self.assertEqual(len(ui_tools), 14)
+            self.assertEqual(len(ui_tools), 15)
             by_name = {t["name"]: t for t in ui_tools}
+            self.assertNotIn("_meta", by_name["hgrid_status"])
+            self.assertNotIn("_meta", by_name["hgrid_start_council"])
             self.assertEqual(by_name["hgrid_plan"]["_meta"]["ui"]["resourceUri"], APP_HTML_URI)
             self.assertNotIn("hgrid_run", by_name)
             self.assertEqual(by_name["hgrid_ui_execute_plan"]["_meta"]["ui"]["visibility"], ["app"])
@@ -428,7 +430,9 @@ class TestM6PluginMCPApp(unittest.TestCase):
                         self.assertIn("follow your assigned scope", req.prompt)
                         self.assertIn(f"Your seat is {req.stage_id}", req.prompt)
                     if model in ("primary", "backup-two"):
-                        return HarnessResponse(exit_code=1, stdout="", stderr="429 rate limit", requested_model=model)
+                        error = ("You've hit your usage limit: Switch to a different model."
+                                 if model == "primary" else "429 rate limit")
+                        return HarnessResponse(exit_code=1, stdout="", stderr=error, requested_model=model)
                     if model == "decision":
                         self.assertIn("wheel 安装验收", req.prompt)
                         self.assertIn("发布前历史审查", req.prompt)
@@ -492,6 +496,8 @@ class TestM6PluginMCPApp(unittest.TestCase):
                 self.assertEqual((progress["completed_reviews"], progress["total_reviews"]), (2, 3))
                 self.assertEqual(progress["models"]["analyst_a"], "backup-one")
                 self.assertEqual(progress["switched"], ["analyst_a"])
+                self.assertEqual(progress["assignments"]["analyst_a"]["priority"], 2)
+                self.assertEqual(progress["assignments"]["analyst_a"]["channel"], "mock")
                 self.assertIn({"stage_id": "analyst_c", "state": "invalid"}, progress["seats"])
                 self.assertIn("暂缓公开", progress["summary"])
                 self.assertIn("主要原因", progress["summary"])

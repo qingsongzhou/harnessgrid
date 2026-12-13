@@ -6,7 +6,7 @@ import vm from "node:vm";
 const html = readFileSync(new URL("../src/harnessgrid/ui_assets/app.html", import.meta.url), "utf8");
 const script = html.split("<script>")[1].split("</script>")[0];
 
-for (const mode of ["accepted", "unsupported", "rejected", "error", "launchFailed"]) {
+for (const mode of ["accepted", "unsupported", "rejected", "error", "launchFailed", "replayed"]) {
   test("card launch notification: " + mode, async () => {
     const messages = [], polls = [], toasts = [];
     const context = vm.createContext({
@@ -30,17 +30,23 @@ for (const mode of ["accepted", "unsupported", "rejected", "error", "launchFaile
       ({ bridge, state })
     `, context);
     bridge.hostCapabilities = { message: mode !== "unsupported" };
-    bridge.callTool = async () => mode === "launchFailed" ? { error: "blocked" } : { task_id: "tsk_test" };
+    let launches = 0;
+    bridge.callTool = async () => {
+      launches++;
+      return mode === "launchFailed" ? { error: "blocked" } : { task_id: "tsk_test", replayed: mode === "replayed" };
+    };
     bridge.request = async (method, payload) => {
       messages.push([method, payload.content[0].text]);
       if (mode === "error") throw new Error("host unavailable");
       return { isError: mode === "rejected" };
     };
     state.planSkipC = mode !== "accepted";
-    await context.window._planExecute("pln_test");
+    await Promise.all([context.window._planExecute("pln_test"), context.window._planExecute("pln_test")]);
+    assert.equal(launches, 1);
     await new Promise(resolve => setImmediate(resolve));
-    assert.deepEqual(polls, mode === "launchFailed" ? [] : ["tsk_test"]);
-    assert.equal(messages.length, ["unsupported", "launchFailed"].includes(mode) ? 0 : 1);
+    assert.deepEqual(polls, mode === "replayed" ? ["tsk_test"] : [], "only a replay needs one refresh");
+    assert.equal(messages.length, ["unsupported", "launchFailed", "replayed"].includes(mode) ? 0 : 1);
+    if (mode === "replayed") return;
     if (messages.length) {
       assert.equal(messages[0][0], "ui/message");
       assert.match(messages[0][1], /tsk_test/);

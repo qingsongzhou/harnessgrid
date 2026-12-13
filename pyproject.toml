@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "harnessgrid"
-version = "0.2.1"
+version = "0.2.2rc1"
 description = "Turn your AI subscriptions into one coordinated team."
 readme = "README.md"
 license = { text = "Apache-2.0" }

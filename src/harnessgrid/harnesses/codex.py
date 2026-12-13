@@ -6,6 +6,7 @@ import json
 import shutil
 from typing import Any
 
+from ..router.discovery import discover_live_models
 from .base import HarnessAdapter, HarnessRequest, HarnessResponse, build_clean_subprocess_env, run_subprocess_isolated
 
 
@@ -21,7 +22,7 @@ class CodexAdapter(HarnessAdapter):
             "harness": self.harness_name,
             "installed": bool(located),
             "binary": located,
-            "models": ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-5.6-luna"] if located else [],
+            "models": discover_live_models(self.harness_name)["models"] if located else [],
         }
 
     def invoke(self, request: HarnessRequest) -> HarnessResponse:
@@ -35,7 +36,7 @@ class CodexAdapter(HarnessAdapter):
             "--sandbox",
             sandbox_flag,
             "--json",
-            request.prompt,
+            "-",  # Full council reports can exceed the operating system's argv limit.
         ]
         env = build_clean_subprocess_env(request.extra_env)
         rc, stdout, stderr, duration_ms, _ = run_subprocess_isolated(
@@ -43,6 +44,7 @@ class CodexAdapter(HarnessAdapter):
             cwd=request.cwd,
             env=env,
             timeout_seconds=request.timeout_seconds,
+            stdin_text=request.prompt,
         )
 
         observed_model: str | None = None

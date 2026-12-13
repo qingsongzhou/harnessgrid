@@ -6,7 +6,7 @@
 
 [English](README.md) · [桌面安装](docs/hosts.md) · [验收清单](docs/release.md) · [参与贡献](CONTRIBUTING.md)
 
-**0.2.1 · Alpha** · Python 3.11–3.14 · Git · 目标平台为 macOS 和 Linux · 核心运行时仅依赖 Python 标准库
+**0.2.2rc1 · Alpha** · Python 3.11–3.14 · Git · 目标平台为 macOS 和 Linux · 核心运行时仅依赖 Python 标准库
 
 ## 不用账号，先跑一次
 
@@ -20,7 +20,7 @@ hgrid demo
 hgrid demo --council
 ```
 
-**离线安装** · 如果代理阻止下载构建工具，把随附的 wheel 放在 `pyproject.toml` 同级目录，将上面的 `python -m pip install .` 换成 `python -m pip install --no-index --no-deps ./harnessgrid-0.2.1-py3-none-any.whl`。
+**离线安装** · 如果代理阻止下载构建工具，把随附的 wheel 放在 `pyproject.toml` 同级目录，将上面的 `python -m pip install .` 换成 `python -m pip install --no-index --no-deps ./harnessgrid-0.2.2rc1-py3-none-any.whl`。
 
 | 你能验证什么 | 观察结果 |
 | --- | --- |
@@ -53,10 +53,17 @@ hgrid routes --role verifier
 ## 工作流和结果管理
 
 - `council_decision` 支持两席或三席独立评审，至少两份有效报告才综合。过滤空白和常见开场白，事实仍需核实。
-- `code_strict` 要求干净的 Git 仓库，`app_builder` 可能在指定目录初始化 Git，`research_ops` 复制目录后起草和核查。
+- 明确要求执行且每个席位都能唯一匹配订阅时，可用 `hgrid_start_council` 直接启动，不自动启用替补。预览、指定替补、模型有歧义或可能付费时使用确认卡。聊天卡默认按需刷新，可手动开启实时进度。
+- `code_strict` 要求干净的 Git 仓库和明确的检查命令（CLI 用 `--check`，MCP 用 `check_command`）。`app_builder` 可能在指定目录初始化 Git，`research_ops` 复制目录后起草和核查。
 - 真实调用示例为 `hgrid run "评估发布清单" --playbook council_decision --workspace .`，会消耗额度。
 - 用 `hgrid status TASK_ID` 查看状态。检查差异后用 `hgrid apply TASK_ID` 采纳。已采纳的任务可用 `hgrid rollback TASK_ID` 回滚，发生冲突先核对文件。等待中的任务用 `hgrid resume TASK_ID` 恢复。
 - 参考[配置样例](examples/harnessgrid.example.toml)。用 `hgrid run --help` 查看指定路线和自动检查选项。`hgrid doctor --smoke` 会发送真实提示词。
+
+### 全局设置
+
+在支持 MCP Apps 的排班卡或任务卡点击「⚙ 全局设置」，可返回原卡片。也可运行 `hgrid console` 并收藏 [本机控制台](http://127.0.0.1:8766/)。保持终端运行，按 Ctrl+C 停止，用 `--port` 更换端口。仅在可信的本机环境运行，控制台允许本机用户修改设置。
+
+在「算力与额度」选择 Codex 渠道的「同步模型」，勾选后保存。模型来自 `$CODEX_HOME/models_cache.json`（默认 `~/.codex/models_cache.json`），缓存不可用时使用内置候选。已配置的模型列表优先，新排班使用保存后的选择。
 
 ## 费用、数据和卸载
 

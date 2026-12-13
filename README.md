@@ -6,7 +6,7 @@ Use Codex, Claude, Gemini and other AI assistants together. Choose your team, ge
 
 [简体中文](README.zh-CN.md) · [Desktop setup](docs/hosts.md) · [Release checks](docs/release.md) · [Contributing](CONTRIBUTING.md)
 
-**0.2.1 · Alpha** · Python 3.11–3.14 · Git · macOS and Linux target · No required third-party Python runtime packages
+**0.2.2rc1 · Alpha** · Python 3.11–3.14 · Git · macOS and Linux target · No required third-party Python runtime packages
 
 ## Try it without a key
 
@@ -20,7 +20,7 @@ hgrid demo
 hgrid demo --council
 ```
 
-**Offline install** · If a proxy blocks build tools, place the release wheel next to `pyproject.toml` and replace `python -m pip install .` with `python -m pip install --no-index --no-deps ./harnessgrid-0.2.1-py3-none-any.whl`.
+**Offline install** · If a proxy blocks build tools, place the release wheel next to `pyproject.toml` and replace `python -m pip install .` with `python -m pip install --no-index --no-deps ./harnessgrid-0.2.2rc1-py3-none-any.whl`.
 
 | Try | What to watch for |
 | --- | --- |
@@ -53,10 +53,17 @@ Host support, subscription entitlements and model reporting vary. An installed C
 ## Workflows and controls
 
 - `council_decision` runs two or three independent reviews, then a synthesis with at least two valid reports. The filter catches empty replies and common preambles. It cannot verify factual accuracy.
-- `code_strict` uses a clean Git repository. `app_builder` may initialize Git in the selected folder. `research_ops` copies a folder for drafting and verification.
+- Explicit subscription-only councils with unambiguous seats can use `hgrid_start_council` without backups. Use the card for previews, backups, ambiguity or charges. Inline progress refreshes on demand with optional live updates.
+- `code_strict` requires a clean Git repository and a check command (`--check` or `check_command`). `app_builder` may initialize Git in the selected folder. `research_ops` copies a folder for drafting and verification.
 - Example live command, which may consume quota: `hgrid run "Review the release checklist" --playbook council_decision --workspace .`
 - Inspect `hgrid status TASK_ID` and the diff before `hgrid apply TASK_ID`. Use `hgrid rollback TASK_ID` only after applying. Conflicts require review. `hgrid resume TASK_ID` retries a waiting task.
 - See [configuration](examples/harnessgrid.example.toml). Run `hgrid run --help` for route pins and deterministic checks. Use `hgrid doctor --smoke` only when you intend to send real prompts.
+
+### Global settings
+
+Open ⚙ Settings from a plan or task card in an MCP Apps host. Alternatively run `hgrid console` and bookmark the [local console](http://127.0.0.1:8766/). Keep the terminal open, press Ctrl+C to stop, or choose a different port with `--port`. Use a trusted machine because local users can change settings.
+
+Use Sync Models on the Codex account and save your selection for future plans. Discovery reads `$CODEX_HOME/models_cache.json` (default `~/.codex/models_cache.json`) with a built-in fallback. Explicit account selections take precedence.
 
 ## Costs, data and removal
 

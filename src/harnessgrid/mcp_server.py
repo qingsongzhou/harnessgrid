@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import os
 import subprocess
@@ -48,7 +49,7 @@ TOOLS_MANIFEST: list[dict[str, Any]] = [
     },
     {
         "name": "hgrid_plan",
-        "description": "Call hgrid_plan first for HarnessGrid workflows, including short council decisions. This previews the roster without running reviewers. Put task constraints such as no browsing or file access in goal, not preview instructions. Constraints are prompt instructions, not sandbox guarantees. Never substitute chat answers or host subagents. In UI hosts reply with one short hint and wait for card confirmation.",
+        "description": "Preview and confirm a HarnessGrid workflow. Use hgrid_start_council instead for explicitly authorized, fully specified subscription-only councils. Keep constraints in goal. Never substitute chat answers or host subagents. Wait for card confirmation after preview.",
         "inputSchema": {
             "type": "object",
             "required": ["goal", "workspace_path"],
@@ -102,7 +103,9 @@ TOOLS_MANIFEST: list[dict[str, Any]] = [
     },
     {
         "name": "hgrid_status",
-        "description": "Get status, deliverables and events. Pass the task ID or original pln_ ID as task_id to check a card launch before assuming it has not run.",
+        "description": "Read status without rendering a card. Use the task ID or original pln_ ID. "
+                       "Acknowledge each launch once. For switched seats report the final model, subscription "
+                       "and backup priority from council_progress.assignments (0 = primary).",
         "inputSchema": {
             "type": "object",
             "required": ["task_id"],
@@ -329,11 +332,67 @@ class HarnessGridMCPServer:
             # Direct run is rejected in interactive sessions. Advertise only the card entry.
             if item["name"] == "hgrid_run":
                 continue
-            if item["name"] in {"hgrid_plan", "hgrid_status"}:
+            if item["name"] == "hgrid_plan":
                 item["_meta"] = INLINE_UI_META
             enriched.append(item)
+        enriched.append({
+            "name": "hgrid_start_council",
+            "description": "Run once without a card only when the user requests execution and specifies every "
+                           "reviewer and synthesizer unambiguously. Subscription only, no fallback. Pin A, B, "
+                           "optional C and decision by route ID. Reuse request_id on retries. For preview, "
+                           "ambiguity or extra costs use hgrid_plan. Give analysts the same complete question.",
+            "inputSchema": {"type": "object", "additionalProperties": False,
+                "required": ["goal", "workspace_path", "pinned_routes", "request_id"],
+                "properties": {"goal": {"type": "string"}, "workspace_path": {"type": "string"},
+                               "request_id": {"type": "string", "minLength": 1},
+                               "pinned_routes": {"type": "object", "additionalProperties": {"type": "string"}}}},
+        })
         enriched.extend(UI_TOOLS_MANIFEST)
         return enriched
+
+    def _start_council(self, args: Mapping[str, Any]) -> dict[str, Any]:
+        from .contracts import CostMode
+        blocked = {"ok": False, "error": "plan_confirmation_required"}
+        if set(args) != {"goal", "workspace_path", "pinned_routes", "request_id"}:
+            return blocked
+        if any(not isinstance(args[k], str) or not args[k].strip()
+               for k in ("goal", "workspace_path", "request_id")):
+            return blocked
+        if not isinstance(args["pinned_routes"], Mapping):
+            return blocked
+        pins = {"analyst_c": "__skip__", **args["pinned_routes"]}
+        if set(pins) != {"analyst_a", "analyst_b", "analyst_c", "decision"}:
+            return blocked
+        if not all(isinstance(value, str) and value for value in pins.values()):
+            return blocked
+        key = hashlib.sha256(args["request_id"].encode()).hexdigest()
+        digest = hashlib.sha256(json.dumps(args, sort_keys=True).encode()).hexdigest()
+        folder = self.engine.runs_dir / "_plans"
+        folder.mkdir(exist_ok=True)
+        path = folder / f"direct_{key}.json"
+        with path.with_suffix(".lock").open("a") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            if path.exists():
+                receipt = json.loads(path.read_text(encoding="utf-8"))
+                if receipt["digest"] != digest:
+                    return {"ok": False, "error": "request_id_conflict"}
+                if "result" in receipt:
+                    return receipt["result"]
+                return self._call_tool("hgrid_status", {"task_id": receipt["plan_id"]})
+            plan = self.control.plan_task(goal=args["goal"], workspace_path=args["workspace_path"],
+                                          playbook_id="council_decision", pinned_routes=pins)
+            eligible = {r.route_id for r in self.state_db.list_routes()
+                        if r.cost_mode == CostMode.SUBSCRIPTION_QUOTA and self.engine.selector._is_eligible(r)[0]}
+            if not plan.get("ok") or any(rid not in eligible for seat, rid in pins.items()
+                                        if not (seat == "analyst_c" and rid == "__skip__")):
+                return blocked
+            receipt = {"digest": digest, "plan_id": plan["plan_id"]}
+            atomic_write_json(path, receipt)
+            result = self._call_tool("hgrid_ui_execute_plan", {
+                "plan_id": plan["plan_id"], "fallback_routes": {seat: [] for seat in pins},
+            })
+            atomic_write_json(path, {**receipt, "result": result})
+            return result
 
     def _call_tool(
         self, name: str, arguments: Mapping[str, Any], *,
@@ -354,6 +413,8 @@ class HarnessGridMCPServer:
                 }
             )
 
+        if name == "hgrid_start_council" and self.ui_enabled:
+            return self._start_council(arguments)
         if name == "hgrid_plan":
             return self.control.plan_task(
                 goal=str(arguments["goal"]),
@@ -391,7 +452,7 @@ class HarnessGridMCPServer:
                     if any(previous.get(key) != value for key, value in receipt.items()):
                         return {"ok": False, "error": "plan_already_confirmed"}
                     if "result" in previous:
-                        return previous["result"]
+                        return {**previous["result"], "replayed": True}
                     if self.state_db.get_task(task_id):
                         return self._call_tool("hgrid_status", {"task_id": task_id})
                 elif arguments.get("save_as_global_default") and arguments.get("chains_patch"):
@@ -510,7 +571,8 @@ class HarnessGridMCPServer:
                 deliverables = json.loads(deliv_path.read_text(encoding="utf-8"))
                 decision_file = deliv_path.parent / "council" / "decision.md"
                 if decision_file.is_file():
-                    council_decision_md = decision_file.read_text(encoding="utf-8")[:65536]
+                    with decision_file.open(encoding="utf-8") as stream:
+                        council_decision_md = stream.read(65537)
             all_events = self.state_db.list_events(task_id)
             events = all_events[-20:] if self.ui_enabled else all_events[-100:]
             payload: dict[str, Any] = {
@@ -534,9 +596,10 @@ class HarnessGridMCPServer:
             }
             if self.ui_enabled and task["playbook_id"] == "council_decision":
                 payload["artifacts_manifest"] = self.control._artifacts_manifest(task_id)
-            # Pure-text hosts receive full markdown; UI hosts lazy-load full docs via hgrid_ui_read_artifact
-            if not self.ui_enabled:
-                payload["council_decision_markdown"] = council_decision_md
+            # Status is data-only, including in interactive hosts.
+            payload["council_decision_markdown"] = council_decision_md[:65536] if council_decision_md else None
+            if council_decision_md:
+                payload["decision_truncated"] = len(council_decision_md) > 65536
             return enforce_response_size_guard(payload)
 
         if name == "hgrid_apply":
