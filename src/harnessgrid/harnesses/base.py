@@ -25,6 +25,7 @@ def build_clean_subprocess_env(extra_env: Mapping[str, str] | None = None) -> di
     env = {k: v for k, v in os.environ.items() if k not in _STRIPPED_ENV_KEYS}
     if extra_env:
         env.update(extra_env)
+    env["HGRID_CHILD_WORKER"] = "1"
     return env
 
 

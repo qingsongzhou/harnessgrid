@@ -30,6 +30,8 @@ class CodexAdapter(HarnessAdapter):
         argv = [
             self.binary,
             "exec",
+            "-c",
+            "mcp_servers={}",
             "--skip-git-repo-check",
             "--model",
             request.route.model,

@@ -54,6 +54,13 @@ from .workspace import FolderSandboxDriver, GitWorktreeDriver, ReadOnlyWorkspace
 
 SKIP_ROUTE_SENTINEL = "__skip__"
 OPTIONAL_SKIPPABLE_ANALYSTS = frozenset({"analyst_c"})
+MAX_REPAIR_FEEDBACK_CHARS = 12000
+
+
+def _cap_tail(text: str, limit: int = MAX_REPAIR_FEEDBACK_CHARS) -> str:
+    if len(text) <= limit:
+        return text
+    return f"...[truncated {len(text) - limit} leading chars]...\n" + text[-limit:]
 
 _PLACEHOLDER_REVIEW_RE = re.compile(r"^(?:\.+|n/?a|none|null|todo|tbd|无|略|-+|—+)$", re.IGNORECASE)
 _PREAMBLE_ONLY_EN_RE = re.compile(
@@ -215,6 +222,7 @@ class WorkflowEngine:
         roster: list[dict[str, Any]] = []
         group_families: dict[str, list[str]] = {}
         planned_impl_families: list[str] = []
+        used_accounts: list[str] = []
 
         for st in playbook.stages:
             pin = pinned_routes.get(st.stage_id)
@@ -248,13 +256,19 @@ class WorkflowEngine:
                 ex_fams.extend(planned_impl_families)
 
             route_ids = (confirmed_routes or {}).get(st.stage_id)
+            avoid_accs = tuple(used_accounts) if not pin else ()
             req = replace(
-                st, exclude_families=tuple(ex_fams), pinned_route_id=pin,
+                st,
+                exclude_families=tuple(ex_fams),
+                avoid_accounts=avoid_accs,
+                pinned_route_id=pin,
                 confirmed_route_ids=tuple(route_ids) if route_ids is not None else None,
             )
             ranked = self.selector.rank_routes(req, strategy_override=strategy_override)
             if ranked:
                 top = ranked[0].route
+                if top.account_id and top.account_id not in used_accounts:
+                    used_accounts.append(top.account_id)
                 if st.parallel_group and top.family not in group_families.setdefault(st.parallel_group, []):
                     group_families[st.parallel_group].append(top.family)
                 if st.write_mode == "sandbox_write" and top.family not in planned_impl_families:
@@ -426,9 +440,21 @@ class WorkflowEngine:
                                               if stage.confirmed_route_ids is not None else idx)},
                 )
                 extra_env = self._build_env_for_account(route.account_id)
+                is_pure_synthesis = bool(stage.collect_from_group) and stage.write_mode == "read_only"
+                exec_cwd = (
+                    ensure_secure_dir(self.runs_dir / task_id / "_synthesis_cwd")
+                    if is_pure_synthesis
+                    else sandbox.sandbox_path
+                )
                 req = HarnessRequest(
-                    task_id=task_id, stage_id=stage.stage_id, route=route, prompt=prompt,
-                    cwd=sandbox.sandbox_path, write_mode=stage.write_mode, extra_env=extra_env,
+                    task_id=task_id,
+                    stage_id=stage.stage_id,
+                    route=route,
+                    prompt=prompt,
+                    cwd=exec_cwd,
+                    write_mode=stage.write_mode,
+                    extra_env=extra_env,
+                    pure_reasoning=is_pure_synthesis,
                 )
             except Exception:
                 if reservation is not None:
@@ -693,6 +719,12 @@ class WorkflowEngine:
         impl_families: list[str] = list(checkpoint["implementer_families"])
         routes_used: list[dict[str, Any]] = list(checkpoint["routes_used"])
         failovers: list[dict[str, Any]] = list(checkpoint["failovers"])
+        used_accounts: list[str] = []
+        for ru in routes_used:
+            r_id = str(ru.get("route") or "")
+            parts = r_id.split(":")
+            if len(parts) >= 4 and parts[2] and parts[2] not in used_accounts:
+                used_accounts.append(parts[2])
 
         check_cmd = tuple(plan_payload["check_command"]) if plan_payload.get("check_command") else None
         if playbook.playbook_id == "code_strict" and (not check_cmd or not check_cmd[0].strip()):
@@ -769,8 +801,12 @@ class WorkflowEngine:
                 for s in pending_batch:
                     pin = pinned_routes.get(s.stage_id)
                     ex_fams = tuple(assigned_families) if (s.diversify_within_group and not pin) else ()
+                    avoid_accs = tuple(used_accounts) if not pin else ()
                     st_cfg = replace(
-                        s, exclude_families=ex_fams, pinned_route_id=pin,
+                        s,
+                        exclude_families=ex_fams,
+                        avoid_accounts=avoid_accs,
+                        pinned_route_id=pin,
                         confirmed_route_ids=tuple(confirmed_routes[s.stage_id]) if s.stage_id in confirmed_routes else None,
                     )
                     preview = self.selector.rank_routes(st_cfg, strategy_override=strategy_override)
@@ -778,6 +814,9 @@ class WorkflowEngine:
                         fam = preview[0].route.family
                         if fam not in assigned_families:
                             assigned_families.append(fam)
+                        acc_id = preview[0].route.account_id
+                        if acc_id and acc_id not in used_accounts:
+                            used_accounts.append(acc_id)
                         assigned_labels.append(
                             f"{s.stage_id}={preview[0].route.model} ({preview[0].route.harness})"
                         )
@@ -807,7 +846,8 @@ class WorkflowEngine:
                         "different subquestions to seats; in that case follow your assigned scope. "
                         "Form your own conclusion and consider counterevidence. "
                         "Return only the completed independent report without progress updates. "
-                        "Include concrete findings, supporting evidence, trade-offs, risks and a recommendation."
+                        "Include concrete findings, supporting evidence, trade-offs, risks and a recommendation. "
+                        "Keep the report concise and high-signal (target <= 1,800 words unless exhaustive length was requested)."
                     )
                     ok_r, resp_r, chosen_r, err_r = self._invoke_stage_with_failover(
                         task_id=task_id,
@@ -857,6 +897,8 @@ class WorkflowEngine:
                         "content": text_out,
                     }
                     stage_outputs[st_req.stage_id] = text_out[:500]
+                    if chosen_r and chosen_r.route.account_id and chosen_r.route.account_id not in used_accounts:
+                        used_accounts.append(chosen_r.route.account_id)
                     completed.append(st_req.stage_id)
 
                 if failed_analysts:
@@ -941,10 +983,13 @@ class WorkflowEngine:
                 continue
 
             exclude_fams = tuple(impl_families) if base_stage.role_type == "verifier" else ()
+            stage_pin = pinned_routes.get(base_stage.stage_id)
+            avoid_accs = tuple(used_accounts) if not stage_pin else ()
             stage = replace(
                 base_stage,
                 exclude_families=exclude_fams,
-                pinned_route_id=pinned_routes.get(base_stage.stage_id),
+                avoid_accounts=avoid_accs,
+                pinned_route_id=stage_pin,
                 confirmed_route_ids=tuple(confirmed_routes[base_stage.stage_id]) if base_stage.stage_id in confirmed_routes else None,
             )
 
@@ -1067,7 +1112,7 @@ class WorkflowEngine:
                     return {"task_id": task_id, "status": "failed", "error_code": "all_routes_exhausted"}
 
                 if not ok:
-                    repair_feedback = sanitize_text((resp.stderr or resp.stdout) if resp else str(err_code))
+                    repair_feedback = _cap_tail(sanitize_text((resp.stderr or resp.stdout) if resp else str(err_code)))
                     if attempt < max_attempts:
                         self.state_db.append_event(
                             task_id=task_id,
@@ -1110,7 +1155,7 @@ class WorkflowEngine:
                         return {"task_id": task_id, "status": "failed", "error_code": exc.code}
 
                     if last_artifact.verdict != "PASS":
-                        repair_feedback = sanitize_text(last_artifact.check_output or "Deterministic check failed")
+                        repair_feedback = _cap_tail(sanitize_text(last_artifact.check_output or "Deterministic check failed"))
                         if attempt < max_attempts:
                             self.state_db.append_event(
                                 task_id=task_id,
@@ -1144,6 +1189,8 @@ class WorkflowEngine:
                     atomic_write_text(stages_dir / f"{stage.stage_id}.md", sanitize_text(resp.stdout.strip()) + "\n")
 
                 stage_outputs[stage.stage_id] = sanitize_text(resp.stdout[:500] if resp else "OK")
+                if chosen and chosen.route.account_id and chosen.route.account_id not in used_accounts:
+                    used_accounts.append(chosen.route.account_id)
                 completed.append(stage.stage_id)
                 stage_passed = True
                 self._save_checkpoint(

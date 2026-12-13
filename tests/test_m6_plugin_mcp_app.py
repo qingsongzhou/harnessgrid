@@ -22,6 +22,102 @@ from harnessgrid.workflow.engine import WorkflowEngine
 
 
 class TestM6PluginMCPApp(unittest.TestCase):
+    def test_token_efficiency_p0_p1_p2_overhaul(self) -> None:
+        from dataclasses import replace
+        from threading import Event
+
+        from harnessgrid.contracts import StageRequirement
+        from harnessgrid.harnesses import build_clean_subprocess_env, default_adapter_registry
+        from harnessgrid.mcp_server import INTERACTIVE_CORE_TOOLS
+        from harnessgrid.ui_assets import load_app_html
+        from harnessgrid.workflow.engine import _cap_tail
+
+        html = load_app_html()
+        self.assertNotIn('sendMessage(t("launchChat"', html)
+        self.assertIn('sendMessage(t("completeChat"', html)
+        self.assertIn("state.notifyChatTaskId === taskId", html)
+        self.assertIn("window._planApplyLightPreset =", html)
+        self.assertEqual(INTERACTIVE_CORE_TOOLS, ("hgrid_plan", "hgrid_status"))
+        self.assertTrue(_cap_tail("x" * 15000 + "error").endswith("x" * 11995 + "error"))
+        self.assertLess(len(_cap_tail("x" * 15000)), 12100)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work = root / "ws"
+            work.mkdir()
+            path = root / "config.toml"
+            path.write_text("version = 1\n[routing]\nauto_discover_harnesses = false\n")
+            cfg = load_config(path)
+            db = StateDB(root / "state")
+            a = RouteSpec("local", "mock", "a", "alpha", "one", capabilities=("reasoning", "architecture"))
+            b = replace(a, account_id="b", family="beta", model="two")
+            api = replace(b, account_id="api", cost_mode=CostMode.METERED_API)
+            db.upsert_route(a)
+            db.upsert_route(b)
+            srv = HarnessGridMCPServer(cfg, db, config_path=path, ui_enabled=True)
+            stage = StageRequirement("decision", "architect", avoid_accounts=("a",))
+            rank = srv.engine.selector.rank_routes
+            ranked = rank(stage, [a, b, api])
+            self.assertEqual([x.route for x in ranked], [b, a, api])
+            self.assertEqual(ranked[1].breakdown["account_spread"], -6.0)
+            self.assertEqual(rank(stage, [a, api])[0].breakdown["account_spread"], 0.0)
+
+            adapters = default_adapter_registry()
+            self.assertEqual(adapters["grok"].command_template[-3:], ("--no-subagents", "-p", "{prompt}"))
+            with patch("harnessgrid.harnesses.codex.run_subprocess_isolated", return_value=(0, "", "", 1, False)) as run:
+                adapters["codex"].invoke(HarnessRequest("task", "stage", a, "prompt", work))
+                self.assertEqual(run.call_args.args[0][2:4], ["-c", "mcp_servers={}"])
+            self.assertEqual(build_clean_subprocess_env()["HGRID_CHILD_WORKER"], "1")
+            with patch.dict("os.environ", HGRID_CHILD_WORKER="1"):
+                self.assertEqual(srv._tools_for_client(), [])
+
+            entered = Event()
+            release = Event()
+            requests = {}
+
+            def invoke(req, _adapter):
+                requests[req.stage_id] = req
+                entered.set()
+                release.wait(5)
+                return HarnessResponse(exit_code=0, stdout=f"analysis:{req.stage_id}", stderr="", requested_model=req.route.model)
+
+            srv.engine = WorkflowEngine(cfg, db, adapters={"mock": MockHarnessAdapter(invoke)})
+            srv.control.engine = srv.engine
+
+            def call(name, **args):
+                return srv.handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                           "params": {"name": name, "arguments": args}})["result"]
+
+            plan = call("hgrid_plan", goal="Review the design", workspace_path=str(work), playbook="council_decision")
+            full = plan["structuredContent"]
+            self.assertTrue(full["available_models"])
+            summary = plan["content"][0]["text"]
+            self.assertLess(len(summary.encode()), 600)
+            self.assertNotIn("available_models", summary)
+            pid = full["plan_id"]
+            started = call("hgrid_ui_execute_plan", plan_id=pid, pinned_routes={"analyst_c": "__skip__"})
+            tid = started["structuredContent"]["task_id"]
+            try:
+                self.assertTrue(entered.wait(3))
+                running = call("hgrid_status", task_id=tid)
+                summary = running["content"][0]["text"]
+                self.assertEqual(json.loads(summary)["status"], "running")
+                self.assertLess(len(summary.encode()), 500)
+                self.assertNotIn("events", summary)
+                self.assertIn("events", running["structuredContent"])
+                self.assertTrue(call("hgrid_wait", task_id=pid, timeout_seconds=0.05)["structuredContent"]["timed_out"])
+            finally:
+                release.set()
+            done = call("hgrid_wait", task_id=pid, timeout_seconds=5, poll_interval_ms=20)
+            result = done["structuredContent"]
+            self.assertFalse(result["timed_out"])
+            self.assertEqual(result["status"], "ready_to_apply", result)
+            self.assertNotIn("events", json.loads(done["content"][0]["text"]))
+            self.assertTrue(requests["decision"].pure_reasoning)
+            self.assertEqual(requests["decision"].cwd.name, "_synthesis_cwd")
+            self.assertFalse(requests["analyst_a"].pure_reasoning)
+            self.assertIn("1,800 words", requests["analyst_a"].prompt)
+
     def test_surgical_toml_patcher_preserves_comments_enforces_whitelist_etag_and_backups(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cfg_path = Path(tmp) / "config.toml"
@@ -100,16 +196,16 @@ class TestM6PluginMCPApp(unittest.TestCase):
             cfg_path.write_text("version = 1\n\n[routing]\nmode = \"auto\"\n", encoding="utf-8")
             cfg = load_config(cfg_path)
 
-            # 1. Pure-text host (no UI capability): sees ONLY 6 classic tools (incl. hgrid_plan)
+            # Pure-text hosts also support blocking waits.
             plain_mcp = HarnessGridMCPServer(cfg, db, config_path=cfg_path, ui_enabled=False)
             plain_mcp.handle_message(
                 {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"clientInfo": {"name": "codex-cli"}}}
             )
             plain_tools = plain_mcp.handle_message({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})["result"]["tools"]
-            self.assertEqual(len(plain_tools), 6)
+            self.assertEqual(len(plain_tools), 7)
             self.assertTrue(all(not t["name"].startswith("hgrid_ui_") for t in plain_tools))
 
-            # 2. UI-capable host (Antigravity): sees 14 tools + UI metadata + resources/read app.html
+            # UI-capable hosts also see app tools and resources.
             ui_mcp = HarnessGridMCPServer(cfg, db, config_path=cfg_path)
             init_resp = ui_mcp.handle_message(
                 {
@@ -124,7 +220,7 @@ class TestM6PluginMCPApp(unittest.TestCase):
             )
             self.assertIn("resources", init_resp["result"]["capabilities"])
             ui_tools = ui_mcp.handle_message({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})["result"]["tools"]
-            self.assertEqual(len(ui_tools), 14)
+            self.assertEqual(len(ui_tools), 15)
             by_name = {t["name"]: t for t in ui_tools}
             self.assertNotIn("_meta", by_name["hgrid_status"])
             self.assertNotIn("hgrid_start_council", by_name)

@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Any, Mapping, TextIO
@@ -110,6 +111,19 @@ TOOLS_MANIFEST: list[dict[str, Any]] = [
             "type": "object",
             "required": ["task_id"],
             "properties": {"task_id": {"type": "string"}},
+        },
+    },
+    {
+        "name": "hgrid_wait",
+        "description": "Block locally until a running HarnessGrid task reaches a terminal or paused status (or timeout_seconds elapses) and return its status in a single call—use instead of timer polling loops.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["task_id"],
+            "properties": {
+                "task_id": {"type": "string"},
+                "timeout_seconds": {"type": "integer", "default": 180, "minimum": 1, "maximum": 600},
+                "poll_interval_ms": {"type": "integer", "default": 1000, "minimum": 20, "maximum": 5000},
+            },
         },
     },
     {
@@ -269,13 +283,14 @@ RESOURCES_MANIFEST: list[dict[str, Any]] = [
 
 
 INTERACTIVE_CORE_TOOLS: tuple[str, ...] = (
-    "hgrid_capabilities",
     "hgrid_plan",
     "hgrid_status",
-    "hgrid_apply",
-    "hgrid_rollback",
 )
 INTERACTIVE_LAZY_UI_TOOLS: tuple[str, ...] = (
+    "hgrid_capabilities",
+    "hgrid_wait",
+    "hgrid_apply",
+    "hgrid_rollback",
     "hgrid_ui_open_console",
     "hgrid_ui_open_monitor",
 )
@@ -325,6 +340,7 @@ class HarnessGridMCPServer:
     ) -> None:
         self.config = config
         self.state_db = state_db
+        self._starting: dict[str, tuple[float, str]] = {}
         self.engine = engine or WorkflowEngine(config, state_db)
         self.control = ControlService(config, state_db, engine=self.engine, config_path=config_path)
         env_mode = os.environ.get("HGRID_MCP_UI", "auto").strip().lower()
@@ -340,6 +356,8 @@ class HarnessGridMCPServer:
         return os.environ.get("HGRID_ALLOW_DIRECT_COUNCIL", "").strip().lower() in {"1", "true", "yes"}
 
     def _tools_for_client(self) -> list[dict[str, Any]]:
+        if os.environ.get("HGRID_CHILD_WORKER", "").strip() == "1":
+            return []
         if not self.ui_enabled:
             return TOOLS_MANIFEST
         enriched: list[dict[str, Any]] = []
@@ -519,6 +537,10 @@ class HarnessGridMCPServer:
                 task_id = confirmed_task_id or f"tsk_{uuid.uuid4().hex[:10]}"
                 run_dir = self.engine.runs_dir / task_id
                 run_dir.mkdir(parents=True, exist_ok=True)
+                # A detached worker creates its task row after the launch response.
+                now = time.monotonic()
+                self._starting = {k: v for k, v in self._starting.items() if v[0] > now}
+                self._starting[task_id] = (now + 5, run_kwargs["playbook_id"])
                 # Use a detached OS subprocess in production so MCP restarts never orphan running tasks
                 has_only_mock = set(self.engine.adapters.keys()) == {"mock"}
                 if not has_only_mock:
@@ -582,6 +604,10 @@ class HarnessGridMCPServer:
                 task_id = "tsk_" + task_id.removeprefix("pln_")
             task = self.state_db.get_task(task_id)
             if not task:
+                pending = self._starting.get(task_id)
+                if pending and time.monotonic() < pending[0]:
+                    return {"view": "run", "task_id": task_id, "playbook_id": pending[1],
+                            "status": "running", "last_seq": 0, "events": []}
                 return {"error": f"task not found: {task_id}"}
             deliverables = None
             council_decision_md = None
@@ -620,6 +646,25 @@ class HarnessGridMCPServer:
             if council_decision_md:
                 payload["decision_truncated"] = len(council_decision_md) > 65536
             return enforce_response_size_guard(payload)
+
+        if name == "hgrid_wait":
+            task_id = str(arguments["task_id"])
+            if task_id.startswith("pln_"):
+                task_id = "tsk_" + task_id.removeprefix("pln_")
+            timeout_seconds = max(0.05, min(float(arguments.get("timeout_seconds", 180)), 600.0))
+            poll_interval_ms = max(20, min(int(arguments.get("poll_interval_ms", 1000)), 5000))
+            deadline = time.monotonic() + timeout_seconds
+            terminal = {"ready_to_apply", "completed", "applied", "failed", "rolled_back", "waiting_quota"}
+            while True:
+                task = self.state_db.get_task(task_id)
+                if task is None and time.monotonic() >= self._starting.get(task_id, (0, ""))[0]:
+                    return {"error": f"task not found: {task_id}"}
+                if task and task["status"] in terminal:
+                    return {**self._call_tool("hgrid_status", {"task_id": task_id}), "timed_out": False}
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return {**self._call_tool("hgrid_status", {"task_id": task_id}), "timed_out": True}
+                time.sleep(min(poll_interval_ms / 1000.0, remaining))
 
         if name == "hgrid_apply":
             return enforce_response_size_guard(self.engine.apply_task(str(arguments["task_id"])))
@@ -675,6 +720,60 @@ class HarnessGridMCPServer:
 
         raise ValueError(f"Unknown MCP tool: {name}")
 
+    def _project_llm_text_payload(self, tool_name: str, data: Mapping[str, Any]) -> Mapping[str, Any]:
+        if not self.ui_enabled or not data.get("ok", True) or "error" in data:
+            return data
+        if tool_name == "hgrid_plan":
+            return {
+                "ok": True,
+                "view": "plan",
+                "plan_id": data.get("plan_id"),
+                "playbook_id": data.get("playbook_id"),
+                "roster": [
+                    {
+                        "stage_id": r.get("stage_id"),
+                        "model": r.get("model"),
+                        "harness": r.get("harness"),
+                        "skipped": bool(r.get("skipped")),
+                    }
+                    for r in (data.get("roster") or [])
+                ],
+            }
+        if tool_name in {"hgrid_status", "hgrid_wait"}:
+            if data.get("status") == "running":
+                cp = data.get("council_progress") or {}
+                assignments = cp.get("assignments")
+                active_models: list[str] = []
+                if isinstance(assignments, Mapping):
+                    for a in assignments.values():
+                        if isinstance(a, Mapping) and not a.get("skipped"):
+                            m = a.get("final_model") or a.get("model") or a.get("primary_model")
+                            if m:
+                                active_models.append(str(m))
+                elif isinstance(assignments, list):
+                    for a in assignments:
+                        if isinstance(a, Mapping) and not a.get("skipped"):
+                            m = a.get("final_model") or a.get("model") or a.get("primary_model")
+                            if m:
+                                active_models.append(str(m))
+                if not active_models and isinstance(cp.get("models"), Mapping):
+                    active_models = [str(m) for m in cp["models"].values() if m]
+                return {
+                    "task_id": data.get("task_id"),
+                    "playbook_id": data.get("playbook_id"),
+                    "status": "running",
+                    "last_seq": data.get("last_seq", 0),
+                    "timed_out": data.get("timed_out", False),
+                    "active_models": active_models,
+                }
+            slim = dict(data)
+            slim.pop("events", None)
+            slim.pop("artifacts_manifest", None)
+            if slim.get("council_decision_markdown"):
+                slim.pop("council_decision_summary", None)
+            return slim
+        return data
+
     def handle_message(self, msg: Mapping[str, Any]) -> dict[str, Any] | None:
         req_id = msg.get("id")
         method = str(msg.get("method", ""))
@@ -726,13 +825,17 @@ class HarnessGridMCPServer:
             return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": self._tools_for_client()}}
 
         if method == "tools/call":
+            if os.environ.get("HGRID_CHILD_WORKER", "").strip() == "1":
+                return {"jsonrpc": "2.0", "id": req_id,
+                        "error": {"code": -32601, "message": "Tools disabled for child workers"}}
             params = msg.get("params") or {}
             tool_name = str(params.get("name", ""))
             args = params.get("arguments") or {}
             try:
                 data = enforce_response_size_guard(self._call_tool(tool_name, args))
                 # Keep wire envelope strictly <= MAX_MCP_PAYLOAD_BYTES (512 KiB)
-                compact_text = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+                llm_view = self._project_llm_text_payload(tool_name, data)
+                compact_text = json.dumps(llm_view, ensure_ascii=False, separators=(",", ":"))
                 envelope: dict[str, Any] = {
                     "jsonrpc": "2.0",
                     "id": req_id,

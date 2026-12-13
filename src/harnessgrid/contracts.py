@@ -69,6 +69,7 @@ class StageRequirement:
     collect_from_group: str | None = None
     diversify_within_group: bool = False
     confirmed_route_ids: tuple[str, ...] | None = None
+    avoid_accounts: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -109,6 +110,7 @@ class HarnessRequest:
     write_mode: str = "read_only"
     timeout_seconds: int = 600
     extra_env: Mapping[str, str] = field(default_factory=dict)
+    pure_reasoning: bool = False
 
 
 @dataclass(frozen=True)

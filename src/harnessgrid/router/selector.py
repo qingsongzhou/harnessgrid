@@ -133,6 +133,18 @@ class SmartSelector:
         )
         excluded_set = set(stage.exclude_families)
         has_diverse_candidate = any(r.family not in excluded_set for r in eligible)
+        prefer_sub = self.config.routing.prefer_subscription_over_metered
+        avoid_accs = set(stage.avoid_accounts)
+        has_alt_account = False
+        if avoid_accs:
+            has_sub = any(r.cost_mode == CostMode.SUBSCRIPTION_QUOTA for r in eligible)
+            if prefer_sub and has_sub:
+                has_alt_account = any(
+                    r.cost_mode == CostMode.SUBSCRIPTION_QUOTA and r.account_id not in avoid_accs
+                    for r in eligible
+                )
+            else:
+                has_alt_account = any(r.account_id not in avoid_accs for r in eligible)
 
         ranked: list[RankedRoute] = []
         for r in eligible:
@@ -152,12 +164,15 @@ class SmartSelector:
             else:
                 s_div = 1.0
 
+            account_spread = -6.0 if (has_alt_account and r.account_id in avoid_accs) else 0.0
+
             total = (
                 40.0 * s_cap
                 + 25.0 * s_strat
                 + 20.0 * s_div
                 + 10.0 * s_pref
                 + 5.0 * s_hist
+                + account_spread
             )
             ranked.append(
                 RankedRoute(
@@ -169,6 +184,7 @@ class SmartSelector:
                         "diversity": round(20.0 * s_div, 2),
                         "preference": round(10.0 * s_pref, 2),
                         "history": round(5.0 * s_hist, 2),
+                        "account_spread": account_spread,
                     },
                     single_family_fallback=single_family_fallback,
                 )
@@ -178,7 +194,6 @@ class SmartSelector:
         # 1. When cross-family verification is active and diverse routes exist, diverse families outrank same-family.
         # 2. When prefer_subscription_over_metered is enabled, healthy subscription plans strictly outrank metered APIs
         #    so zero-marginal-cost subscriptions are exhausted before paid per-token APIs step in as backup.
-        prefer_sub = self.config.routing.prefer_subscription_over_metered
         ranked.sort(
             key=lambda item: (
                 1 if (enforce_div and has_diverse_candidate and item.route.family not in excluded_set) else 0,

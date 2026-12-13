@@ -23,7 +23,7 @@ def default_adapter_registry() -> dict[str, HarnessAdapter]:
         ),
         "grok": GenericCLIAdapter(
             "grok",
-            ["grok", "--model", "{model}", "{prompt}"],
+            ["grok", "--model", "{model}", "--no-subagents", "-p", "{prompt}"],
             default_models=("grok-4.7",),
         ),
         "mock": MockHarnessAdapter(),

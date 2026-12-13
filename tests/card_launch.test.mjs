@@ -6,19 +6,40 @@ import vm from "node:vm";
 const html = readFileSync(new URL("../src/harnessgrid/ui_assets/app.html", import.meta.url), "utf8");
 const script = html.split("<script>")[1].split("</script>")[0];
 
+test("light preset selects distinct subscription channels and skips C", () => {
+  const context = vm.createContext({
+    window: { addEventListener() {} }, document: { documentElement: { dataset: {} } },
+    navigator: { language: "en" }, setTimeout() {},
+  });
+  vm.runInContext(script, context);
+  const state = vm.runInContext("render = showToast = () => {}; state", context);
+  state.data = { available_models: ["api", "a", "b", "d"].map(id => ({
+    route_id: id, account_id: id, family: id, tier: id === "d" ? "flagship" : "balanced",
+    cost_mode: id === "api" ? "metered_api" : "subscription_quota",
+  })) };
+  state.planPins.analyst_c = "old";
+  context.window._planApplyLightPreset();
+  assert.equal(state.planSkipC, true);
+  assert.deepEqual({ ...state.planPins }, { analyst_a: "a", analyst_b: "b", decision: "d" });
+});
+
 for (const mode of ["accepted", "unsupported", "rejected", "error", "launchFailed", "replayed"]) {
   test("card launch notification: " + mode, async () => {
     const messages = [], polls = [], toasts = [];
     const context = vm.createContext({
       window: { addEventListener() {} }, document: { documentElement: { dataset: {} } },
-      navigator: { language: "en" }, setTimeout() {}, polls, toasts,
+      navigator: { language: "en" }, setTimeout() {}, clearTimeout() {}, polls, toasts,
     });
     // Hold initialization at the host handshake and inject the card's tool responses.
     vm.runInContext(script, context);
     const { bridge, state } = vm.runInContext(`
       render = () => {};
       updateCouncilCard = () => {};
-      startPolling = (id, _seq, once = false) => polls.push(id + ":" + (once ? "once" : "live"));
+      const originalPoll = startPolling;
+      startPolling = (id, seq, once = false) => {
+        polls.push(id + ":" + (once ? "once" : "live"));
+        return originalPoll(id, seq, once);
+      };
       showToast = text => toasts.push(text);
       state.lang = "en";
       state.data = { view: "plan", playbook_id: "council_decision", roster: [
@@ -32,7 +53,9 @@ for (const mode of ["accepted", "unsupported", "rejected", "error", "launchFaile
     `, context);
     bridge.hostCapabilities = { message: mode !== "unsupported" };
     let launches = 0;
-    bridge.callTool = async () => {
+    let status = mode === "replayed" ? "completed" : "running";
+    bridge.callTool = async name => {
+      if (name === "hgrid_ui_poll_events") return { ok: true, status };
       launches++;
       return mode === "launchFailed" ? { error: "blocked" } : { task_id: "tsk_test", replayed: mode === "replayed" };
     };
@@ -50,18 +73,22 @@ for (const mode of ["accepted", "unsupported", "rejected", "error", "launchFaile
       mode === "launchFailed" ? [] : [mode === "replayed" ? "tsk_test:once" : "tsk_test:live"],
       "active launch starts backoff polling; replay performs one-shot refresh",
     );
-    assert.equal(messages.length, ["unsupported", "launchFailed", "replayed"].includes(mode) ? 0 : 1);
-    if (mode === "replayed") return;
+    assert.equal(messages.length, 0);
+    if (mode === "launchFailed" || mode === "replayed") return;
+    assert.equal(state.view, "run");
+    assert.match(toasts.at(-1), /Task started/);
+    await context.window._refreshProgress();
+    assert.equal(messages.length, 0);
+    status = mode === "error" ? "waiting_quota" : "completed";
+    await context.window._refreshProgress();
+    await context.window._refreshProgress();
+    assert.equal(state.notifyChatTaskId, null);
+    assert.equal(messages.length, mode === "unsupported" ? 0 : 1);
     if (messages.length) {
       assert.equal(messages[0][0], "ui/message");
       assert.match(messages[0][1], /tsk_test/);
-      assert.match(messages[0][1], /Delta, Beta/);
-      assert.equal(messages[0][1].includes("Gamma"), !state.planSkipC);
-      assert.doesNotMatch(messages[0][1], /Alpha|Final/);
-    }
-    if (mode !== "launchFailed") {
-      assert.equal(state.view, "run");
-      assert.equal(toasts.at(-1).includes("notification unavailable"), mode !== "accepted");
+      assert.ok(messages[0][1].includes(status));
+      assert.match(messages[0][1], /hgrid_status once/);
     }
   });
 }

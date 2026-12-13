@@ -466,7 +466,9 @@
         toastSaveFail: "保存失败: {err}",
         toastReset: "已恢复默认排班",
         toastStarted: "排班已确认，任务已启动 {id}",
-        launchChat: "HarnessGrid 任务 {id} 已确认。请用 hgrid_status 核实。运行中只回复一句“你选择的 {models} 正在执行任务。”不列排班、编号或技术细节。跟进至完成或暂停，直接给出结果或简述阻塞原因。不要重复启动或应用改动。",
+        completeChat: "HarnessGrid 任务 {id} 已运行至状态 {status}。请调用一次 hgrid_status 汇报最终结论或阻塞原因，不要重复启动或自动应用改动。",
+        lightPreset: "⚡ 轻量省流",
+        toastLightPreset: "已切换为轻量省流排班（2 席均衡模型）",
         launchLocal: "任务 {id} 已启动，无法通知对话。可在卡片查看进度，或在对话中发送任务编号查询。",
         toastStartFail: "启动失败（请重新选择路线）: {err}",
         toastRefreshed: "已刷新最新渠道与模型配置",
@@ -605,7 +607,9 @@
         toastSaveFail: "Save failed: {err}",
         toastReset: "Restored default roster",
         toastStarted: "Roster confirmed. Task started {id}",
-        launchChat: "HarnessGrid task {id} confirmed. Check hgrid_status. If running, reply only “Your selected models ({models}) are working on it.” Follow until completion or pause and give the result or blocker directly. Do not relaunch or apply changes.",
+        completeChat: "HarnessGrid task {id} reached status {status}. Call hgrid_status once to report the final result or blocker. Do not relaunch or auto-apply changes.",
+        lightPreset: "⚡ Light Mode",
+        toastLightPreset: "Switched to Light Mode (2 balanced seats)",
         launchLocal: "Task {id} started. Chat notification unavailable. Track the card or ask in chat with this ID.",
         toastStartFail: "Start failed (please re-select route): {err}",
         toastRefreshed: "Refreshed channels and model pool",
@@ -800,6 +804,7 @@
       lastPlanId: null,
       planExecuting: false,
       detailsOpen: false,
+      notifyChatTaskId: null,
     };
     document.documentElement.lang = state.lang === "zh" ? "zh-CN" : "en";
 
@@ -978,6 +983,10 @@
             if (!res.has_more && TERMINAL_OR_PAUSED_STATUSES.includes(res.status)) {
               shouldStop = true;
               stopPolling();
+              if (state.notifyChatTaskId === taskId) {
+                state.notifyChatTaskId = null;
+                bridge.sendMessage(t("completeChat", { id: taskId, status: res.status })).catch(() => false);
+              }
             }
             if (!inline) render();
             else if (before !== councilSnapshot(state.data) || shouldStop) updateCouncilCard(state.data);
@@ -1134,9 +1143,12 @@
         bodyHtml = `
           <div class="hdr" style="margin-bottom:8px;">
             <div class="topo-label" style="margin-bottom:0;">${esc(skipC ? t("parallelBlind2") : t("parallelBlind3"))}</div>
-            <div class="mini-seg">
-              <button class="${skipC ? "active" : ""}" onclick="window._planSetSkipC(true)">${esc(t("seats2"))}</button>
-              <button class="${!skipC ? "active" : ""}" onclick="window._planSetSkipC(false)">${esc(t("seats3"))}</button>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <div class="mini-seg">
+                <button class="${skipC ? "active" : ""}" onclick="window._planSetSkipC(true)">${esc(t("seats2"))}</button>
+                <button class="${!skipC ? "active" : ""}" onclick="window._planSetSkipC(false)">${esc(t("seats3"))}</button>
+              </div>
+              <button class="btn-tertiary" style="height:24px;font-size:11px;" onclick="window._planApplyLightPreset()">${esc(t("lightPreset"))}</button>
             </div>
           </div>
           <div class="parallel-grid">
@@ -1966,6 +1978,42 @@
       if (found) state.planChannelOverride[sid] = _channelKey(found);
       render();
     };
+    window._planApplyLightPreset = () => {
+      const avail = (state.data && state.data.available_models) || [];
+      const subs = avail.filter(m => m.cost_mode === "subscription_quota");
+      if (!subs.length) return;
+      state.planSkipC = true;
+      delete state.planPins.analyst_c;
+      delete state.planBackups.analyst_c;
+      if (state.editingPlanSeat === "analyst_c") state.editingPlanSeat = null;
+      const lightSubs = subs.filter(m => m.tier === "balanced" || m.tier === "economy_fast");
+      const primaryPool = lightSubs.length ? lightSubs : subs;
+      const fallbackPool = subs;
+      const usedFamilies = new Set();
+      const usedChannels = new Set();
+      const pick = () => {
+        for (const pool of [primaryPool, fallbackPool]) {
+          const both = pool.find(m => !usedChannels.has(_channelKey(m)) && !usedFamilies.has(m.family));
+          if (both) return both;
+          const diffCh = pool.find(m => !usedChannels.has(_channelKey(m)));
+          if (diffCh) return diffCh;
+          const diffFam = pool.find(m => !usedFamilies.has(m.family));
+          if (diffFam) return diffFam;
+        }
+        return primaryPool[0] || fallbackPool[0] || null;
+      };
+      for (const seat of ["analyst_a", "analyst_b", "decision"]) {
+        const chosen = pick();
+        if (chosen) {
+          state.planPins[seat] = chosen.route_id;
+          state.planChannelOverride[seat] = _channelKey(chosen);
+          usedChannels.add(_channelKey(chosen));
+          if (chosen.family) usedFamilies.add(chosen.family);
+        }
+      }
+      render();
+      showToast(t("toastLightPreset"));
+    };
     window._planReset = () => {
       const allRoster = (state.data && state.data.roster) || [];
       const cItem = allRoster.find(r => r.stage_id === "analyst_c");
@@ -2019,18 +2067,10 @@
             await window._refreshProgress();
             return;
           }
+          state.notifyChatTaskId = res.task_id;
           startPolling(res.task_id, 0);
           if (state.data.playbook_id === "council_decision") updateCouncilCard(state.data);
           showToast(t("toastStarted", { id: res.task_id }));
-          // Host messaging is optional and must never change the launch outcome.
-          const id = res.task_id;
-          const selected = effectiveRoster.filter(r => !r.skipped && r.model);
-          const analysts = selected.filter(r => r.parallel_group === "analysts");
-          const models = [...new Set((analysts.length ? analysts : selected).map(r => r.model))]
-            .join(state.lang === "zh" ? "、" : ", ");
-          bridge.sendMessage(t("launchChat", { id, models })).catch(() => false).then(sent => {
-            if (!sent && state.data?.task_id === id) showToast(t("launchLocal", { id }));
-          });
         } else {
           showToast(t("toastStartFail", { err: (res && res.error) || "unknown" }));
           render();
@@ -2246,6 +2286,7 @@
       if (sc.view === "plan" && sc.plan_id && sc.plan_id === state.lastPlanId) return;
       previousCard = null;
       stopPolling();
+      state.notifyChatTaskId = null;
       if (sc.view === "plan" && sc.plan_id && sc.plan_id !== state.lastPlanId) {
         const cItem = (sc.roster || []).find(r => r.stage_id === "analyst_c");
         state.planPins = {};
