@@ -106,12 +106,17 @@ class ReleaseTests(unittest.TestCase):
         def launch(data):
             return server._call_tool("hgrid_start_council", data)
 
-        for bad in ({}, {**pins, "decision": "local:mock:billing:test:one"}, {**pins, "analyst_a": "missing"}):
-            self.assertFalse(launch({**args, "pinned_routes": bad})["ok"])
-        with patch.object(engine, "run_task") as run:
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                results = list(pool.map(launch, [args, args]))
-            self.assertEqual(results[0]["task_id"], results[1]["task_id"])
-            run.assert_called_once()
-            self.assertEqual(run.call_args.kwargs["confirmed_routes"], {k: [v] for k, v in pins.items()})
-            self.assertEqual(launch({**args, "goal": "changed"})["error"], "request_id_conflict")
+        # Disabled by default unless explicitly opted in via HGRID_ALLOW_DIRECT_COUNCIL=1
+        with patch.dict("os.environ", {"HGRID_ALLOW_DIRECT_COUNCIL": ""}):
+            self.assertEqual(launch(args)["error"], "plan_confirmation_required")
+
+        with patch.dict("os.environ", {"HGRID_ALLOW_DIRECT_COUNCIL": "1"}):
+            for bad in ({}, {**pins, "decision": "local:mock:billing:test:one"}, {**pins, "analyst_a": "missing"}):
+                self.assertFalse(launch({**args, "pinned_routes": bad})["ok"])
+            with patch.object(engine, "run_task") as run:
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    results = list(pool.map(launch, [args, args]))
+                self.assertEqual(results[0]["task_id"], results[1]["task_id"])
+                run.assert_called_once()
+                self.assertEqual(run.call_args.kwargs["confirmed_routes"], {k: [v] for k, v in pins.items()})
+                self.assertEqual(launch({**args, "goal": "changed"})["error"], "request_id_conflict")

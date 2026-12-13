@@ -124,10 +124,10 @@ class TestM6PluginMCPApp(unittest.TestCase):
             )
             self.assertIn("resources", init_resp["result"]["capabilities"])
             ui_tools = ui_mcp.handle_message({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})["result"]["tools"]
-            self.assertEqual(len(ui_tools), 15)
+            self.assertEqual(len(ui_tools), 14)
             by_name = {t["name"]: t for t in ui_tools}
             self.assertNotIn("_meta", by_name["hgrid_status"])
-            self.assertNotIn("_meta", by_name["hgrid_start_council"])
+            self.assertNotIn("hgrid_start_council", by_name)
             self.assertEqual(by_name["hgrid_plan"]["_meta"]["ui"]["resourceUri"], APP_HTML_URI)
             self.assertNotIn("hgrid_run", by_name)
             self.assertEqual(by_name["hgrid_ui_execute_plan"]["_meta"]["ui"]["visibility"], ["app"])
@@ -263,16 +263,87 @@ class TestM6PluginMCPApp(unittest.TestCase):
             with patch("harnessgrid.connect._write_atomic", side_effect=OSError("interrupted")):
                 with self.assertRaises(OSError):
                     connect()
+            self.assertEqual((plugin / "plugin.json").read_text(encoding="utf-8"), "custom")
+
+            from harnessgrid.connect import _write_atomic as real_write_atomic
+
+            calls = {"n": 0}
+
+            def fail_on_second(path, text):
+                calls["n"] += 1
+                if calls["n"] == 2:
+                    raise OSError("mid-update failure")
+                return real_write_atomic(path, text)
+
+            with patch("harnessgrid.connect._write_atomic", side_effect=fail_on_second):
+                with self.assertRaises(OSError):
+                    connect()
+            # First file written before mid-update failure must be rolled back to prior state
+            self.assertEqual((plugin / "plugin.json").read_text(encoding="utf-8"), "custom")
+
             backup = Path(connect()["backup"])
-            self.assertEqual((backup / "plugin.json").read_text(), "custom")
+            self.assertEqual((backup / "plugin.json").read_text(encoding="utf-8"), "custom")
             self.assertFalse((plugin / "skills/harnessgrid/SKILL.md").exists())
-            self.assertEqual(extra.read_text(), "keep")
+            self.assertEqual(extra.read_text(encoding="utf-8"), "keep")
             with patch.object(Path, "unlink", side_effect=PermissionError):
                 with self.assertRaises(PermissionError):
                     connect(uninstall=True)
             connect(uninstall=True)
-            self.assertEqual(extra.read_text(), "keep")
+            self.assertEqual(extra.read_text(encoding="utf-8"), "keep")
             self.assertEqual(connect(uninstall=True)["action"], "skip_unmanaged")
+
+    def test_standalone_console_requires_token(self):
+        import threading
+        import urllib.error
+        import urllib.request
+        from harnessgrid.server.console import create_console_server
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = GridConfig(routing=RoutingConfig(auto_discover_harnesses=False))
+            db = StateDB(root / "state")
+            control = ControlService(cfg, db, config_path=root / "config.toml")
+            server, origin, token = create_console_server(control, 0)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                with self.assertRaises(urllib.error.HTTPError) as no_tok:
+                    urllib.request.urlopen(f"{origin}/")
+                self.assertEqual(no_tok.exception.code, 403)
+
+                with urllib.request.urlopen(f"{origin}/?token={token}") as resp:
+                    body = resp.read().decode("utf-8")
+                    self.assertEqual(resp.status, 200)
+                    self.assertIn(f'data-console-token="{token}"', body)
+
+                req_no_tok = urllib.request.Request(
+                    f"{origin}/hgrid_ui_open_console",
+                    data=b"{}",
+                    headers={"Content-Type": "application/json", "Origin": origin},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as post_no_tok:
+                    urllib.request.urlopen(req_no_tok)
+                self.assertEqual(post_no_tok.exception.code, 403)
+
+                req_ok = urllib.request.Request(
+                    f"{origin}/hgrid_ui_open_console",
+                    data=b"{}",
+                    headers={
+                        "Content-Type": "application/json",
+                        "Origin": origin,
+                        "X-HGrid-Token": token,
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_ok) as resp:
+                    payload = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(resp.status, 200)
+                    self.assertTrue(payload["ok"])
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=2)
 
     def test_cross_family_verifier_security_regressions(self) -> None:
         """Regression tests for array-of-tables boundary, strict UI ext matching, wire-size cap & error redaction."""

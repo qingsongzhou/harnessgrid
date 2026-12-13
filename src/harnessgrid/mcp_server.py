@@ -49,7 +49,7 @@ TOOLS_MANIFEST: list[dict[str, Any]] = [
     },
     {
         "name": "hgrid_plan",
-        "description": "Preview and confirm a HarnessGrid workflow. Use hgrid_start_council instead for explicitly authorized, fully specified subscription-only councils. Keep constraints in goal. Never substitute chat answers or host subagents. Wait for card confirmation after preview.",
+        "description": "Preview and confirm a HarnessGrid workflow. Keep constraints in goal. Never substitute chat answers or host subagents. Wait for card confirmation after preview.",
         "inputSchema": {
             "type": "object",
             "required": ["goal", "workspace_path"],
@@ -323,6 +323,10 @@ class HarnessGridMCPServer:
         else:
             self.ui_enabled = False
 
+    @staticmethod
+    def _direct_council_enabled() -> bool:
+        return os.environ.get("HGRID_ALLOW_DIRECT_COUNCIL", "").strip().lower() in {"1", "true", "yes"}
+
     def _tools_for_client(self) -> list[dict[str, Any]]:
         if not self.ui_enabled:
             return TOOLS_MANIFEST
@@ -335,18 +339,19 @@ class HarnessGridMCPServer:
             if item["name"] == "hgrid_plan":
                 item["_meta"] = INLINE_UI_META
             enriched.append(item)
-        enriched.append({
-            "name": "hgrid_start_council",
-            "description": "Run once without a card only when the user requests execution and specifies every "
-                           "reviewer and synthesizer unambiguously. Subscription only, no fallback. Pin A, B, "
-                           "optional C and decision by route ID. Reuse request_id on retries. For preview, "
-                           "ambiguity or extra costs use hgrid_plan. Give analysts the same complete question.",
-            "inputSchema": {"type": "object", "additionalProperties": False,
-                "required": ["goal", "workspace_path", "pinned_routes", "request_id"],
-                "properties": {"goal": {"type": "string"}, "workspace_path": {"type": "string"},
-                               "request_id": {"type": "string", "minLength": 1},
-                               "pinned_routes": {"type": "object", "additionalProperties": {"type": "string"}}}},
-        })
+        if self._direct_council_enabled():
+            enriched.append({
+                "name": "hgrid_start_council",
+                "description": "Run once without a card only when the user requests execution and specifies every "
+                               "reviewer and synthesizer unambiguously. Subscription only, no fallback. Pin A, B, "
+                               "optional C and decision by route ID. Reuse request_id on retries. For preview, "
+                               "ambiguity or extra costs use hgrid_plan. Give analysts the same complete question.",
+                "inputSchema": {"type": "object", "additionalProperties": False,
+                    "required": ["goal", "workspace_path", "pinned_routes", "request_id"],
+                    "properties": {"goal": {"type": "string"}, "workspace_path": {"type": "string"},
+                                   "request_id": {"type": "string", "minLength": 1},
+                                   "pinned_routes": {"type": "object", "additionalProperties": {"type": "string"}}}},
+            })
         enriched.extend(UI_TOOLS_MANIFEST)
         return enriched
 
@@ -414,6 +419,8 @@ class HarnessGridMCPServer:
             )
 
         if name == "hgrid_start_council" and self.ui_enabled:
+            if not self._direct_council_enabled():
+                return {"ok": False, "error": "plan_confirmation_required"}
             return self._start_council(arguments)
         if name == "hgrid_plan":
             return self.control.plan_task(

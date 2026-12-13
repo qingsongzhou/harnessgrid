@@ -35,8 +35,8 @@ Ask D to weigh conflicting evidence, unique findings and common omissions before
 
 1. **MCP Tools (`hgrid mcp` / `harnessgrid_harnessgrid`)**:
    - **Interactive confirmation**:
-     - For an explicit request to execute a council with all active reviewers and synthesizer unambiguously specified, use `hgrid_start_council` when available. Pin only the requested subscription routes, omit C for two reviewers, use no backups and reuse one request_id per authorization on retry. Never infer a particular version from an ambiguous name.
-     - Otherwise call `hgrid_plan` and wait for card confirmation, including previews, changed assignments, fallback choices, ambiguity or potential fees.
+     - Always call `hgrid_plan` and wait for card confirmation (default Alpha policy: zero launches before user confirmation).
+     - Only when the user explicitly opts in via `HGRID_ALLOW_DIRECT_COUNCIL=1` and `hgrid_start_council` is exposed by the server, an explicit request with every active reviewer and synthesizer unambiguously specified on subscription routes may use `hgrid_start_council` (no backups, one stable `request_id` per authorization). Never infer a particular version from an ambiguous name.
      - The card shows the main model and ordered subscription backups for each seat. The user can adjust them for this run. Confirmation locks those routes. Use Refresh for a snapshot or Live updates to opt into polling.
    - **Text-only execution (`hgrid_run`)**:
      - Preview the assignment and get the user's confirmation, or use `hgrid_run` when they explicitly request immediate execution. Direct launch is available from text-only MCP or the CLI.

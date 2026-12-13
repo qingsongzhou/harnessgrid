@@ -1,14 +1,21 @@
 """Loopback-only browser transport for the settings UI."""
 
 import json
+import secrets
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
 
 from ..control import ControlService
 from ..ui_assets import load_app_html
 
 
-def serve_console(control: ControlService, port: int) -> None:
+def create_console_server(control: ControlService, port: int, *, token: str | None = None) -> tuple[ThreadingHTTPServer, str, str]:
+    auth_token = token or secrets.token_urlsafe(24)
+
     class ConsoleHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            return None
+
         def respond(self, content_type: str, body: bytes) -> None:
             self.send_response(200)
             self.send_header("Content-Type", content_type + "; charset=utf-8")
@@ -19,15 +26,29 @@ def serve_console(control: ControlService, port: int) -> None:
             self.wfile.write(body)
 
         def do_GET(self) -> None:
-            if self.headers.get("Host") != authority or self.path != "/":
+            parsed = urlsplit(self.path)
+            if self.headers.get("Host") != authority or parsed.path != "/":
                 self.send_error(404)
                 return
-            html = load_app_html().replace("<html ", '<html data-standalone="true" ', 1)
+            supplied = (parse_qs(parsed.query).get("token") or [""])[0]
+            if not secrets.compare_digest(supplied, auth_token):
+                self.send_error(403)
+                return
+            html = load_app_html().replace(
+                "<html ",
+                f'<html data-standalone="true" data-console-token="{auth_token}" ',
+                1,
+            )
             self.respond("text/html", html.encode())
 
         def do_POST(self) -> None:
-            if (self.headers.get("Host") != authority or self.headers.get("Origin") != origin
-                    or self.headers.get_content_type() != "application/json"):
+            supplied = self.headers.get("X-HGrid-Token") or ""
+            if (
+                self.headers.get("Host") != authority
+                or self.headers.get("Origin") != origin
+                or self.headers.get_content_type() != "application/json"
+                or not secrets.compare_digest(supplied, auth_token)
+            ):
                 self.send_error(403)
                 return
             try:
@@ -54,10 +75,16 @@ def serve_console(control: ControlService, port: int) -> None:
                 return
             self.respond("application/json", json.dumps(result).encode())
 
-    with ThreadingHTTPServer(("127.0.0.1", port), ConsoleHandler) as server:
-        authority = f"127.0.0.1:{server.server_port}"
-        origin = f"http://{authority}"
-        print(f"HarnessGrid Console {origin}/", flush=True)
+    server = ThreadingHTTPServer(("127.0.0.1", port), ConsoleHandler)
+    authority = f"127.0.0.1:{server.server_port}"
+    origin = f"http://{authority}"
+    return server, origin, auth_token
+
+
+def serve_console(control: ControlService, port: int) -> None:
+    server, origin, auth_token = create_console_server(control, port)
+    with server:
+        print(f"HarnessGrid Console {origin}/?token={auth_token}", flush=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:

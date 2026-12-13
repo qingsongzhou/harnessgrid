@@ -36,7 +36,6 @@ def mcp_config_snippet(*, ui_always: bool = False) -> dict[str, Any]:
         server_cfg["tools"] = {
             "hgrid_capabilities": {"eager": True},
             "hgrid_plan": {"eager": True},
-            "hgrid_run": {"eager": True},
             "hgrid_status": {"eager": True},
             "hgrid_apply": {"eager": True},
             "hgrid_rollback": {"eager": True},
@@ -64,7 +63,7 @@ def _install_antigravity_plugin(
 
     if plugin_dir.is_symlink() or marker.is_symlink():
         raise FileExistsError("Refusing linked plugin directory or marker.")
-    managed = marker.is_file() and marker.read_text().startswith("managed_by=harnessgrid\n")
+    managed = marker.is_file() and marker.read_text(encoding="utf-8").startswith("managed_by=harnessgrid\n")
     if uninstall and not managed:
         return {"target": "antigravity_plugin", "path": str(plugin_dir), "action": "skip_unmanaged"}
     if plugin_dir.exists() and not managed:
@@ -87,7 +86,7 @@ def _install_antigravity_plugin(
     if not universal.is_file():
         files[skill] = skill_text
     # Older markers predate the file list. Preserve their original files before migration.
-    previous = marker.read_text().splitlines() if managed else []
+    previous = marker.read_text(encoding="utf-8").splitlines() if managed else []
     if not uninstall and skill in files and "bundled_skill=no" in previous and (plugin_dir / skill).exists():
         raise FileExistsError("Unmanaged plugin skill already exists.")
     targets = list(files)
@@ -129,24 +128,41 @@ def _install_antigravity_plugin(
             (backup / relative).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source, backup / relative)
 
-    if not uninstall and skill in files and "bundled_skill=no" in previous:
-        _write_atomic(marker, "managed_by=harnessgrid\nbundled_skill=yes\n")
-    for relative in targets:
-        path = plugin_dir / relative
-        if uninstall or relative not in files:
-            path.unlink(missing_ok=True)
+    def _restore_from_backup() -> None:
+        for relative in [*targets, Path(MANAGED_MARKER)]:
+            dest = plugin_dir / relative
+            saved = backup / relative
+            try:
+                if saved.is_file():
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    _write_atomic(dest, saved.read_text(encoding="utf-8"))
+                elif dest.is_file():
+                    dest.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    try:
+        if not uninstall and skill in files and "bundled_skill=no" in previous:
+            _write_atomic(marker, "managed_by=harnessgrid\nbundled_skill=yes\n")
+        for relative in targets:
+            path = plugin_dir / relative
+            if uninstall or relative not in files:
+                path.unlink(missing_ok=True)
+            else:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                _write_atomic(path, files[relative])
+        if uninstall:
+            for directory in [plugin_dir / skill.parent, plugin_dir / "skills", plugin_dir / "assets"]:
+                if directory.resolve() == directory and directory.is_dir() and not any(directory.iterdir()):
+                    directory.rmdir()
+            marker.unlink()
+            if not any(plugin_dir.iterdir()):
+                plugin_dir.rmdir()
         else:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            _write_atomic(path, files[relative])
-    if uninstall:
-        for directory in [plugin_dir / skill.parent, plugin_dir / "skills", plugin_dir / "assets"]:
-            if directory.resolve() == directory and directory.is_dir() and not any(directory.iterdir()):
-                directory.rmdir()
-        marker.unlink()
-        if not any(plugin_dir.iterdir()):
-            plugin_dir.rmdir()
-    else:
-        _write_atomic(marker, marker_text)
+            _write_atomic(marker, marker_text)
+    except Exception:
+        _restore_from_backup()
+        raise
     return result
 
 

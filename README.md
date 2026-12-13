@@ -53,7 +53,7 @@ Host support, subscription entitlements and model reporting vary. An installed C
 ## Workflows and controls
 
 - `council_decision` runs two or three independent reviews, then a synthesis with at least two valid reports. The filter catches empty replies and common preambles. It cannot verify factual accuracy.
-- Explicit subscription-only councils with unambiguous seats can use `hgrid_start_council` without backups. Use the card for previews, backups, ambiguity or charges. Inline progress refreshes on demand with optional live updates.
+- Interactive MCP clients always preview and wait for card confirmation via `hgrid_plan`. Experimental cardless direct launch (`hgrid_start_council`, subscription-only, no backups) is opt-in via `HGRID_ALLOW_DIRECT_COUNCIL=1`. Inline progress refreshes on demand with optional live updates.
 - `code_strict` requires a clean Git repository and a check command (`--check` or `check_command`). `app_builder` may initialize Git in the selected folder. `research_ops` copies a folder for drafting and verification.
 - Example live command, which may consume quota: `hgrid run "Review the release checklist" --playbook council_decision --workspace .`
 - Inspect `hgrid status TASK_ID` and the diff before `hgrid apply TASK_ID`. Use `hgrid rollback TASK_ID` only after applying. Conflicts require review. `hgrid resume TASK_ID` retries a waiting task.
@@ -61,7 +61,7 @@ Host support, subscription entitlements and model reporting vary. An installed C
 
 ### Global settings
 
-Open ⚙ Settings from a plan or task card in an MCP Apps host. Alternatively run `hgrid console` and bookmark the [local console](http://127.0.0.1:8766/). Keep the terminal open, press Ctrl+C to stop, or choose a different port with `--port`. Use a trusted machine because local users can change settings.
+Open ⚙ Settings from a plan or task card in an MCP Apps host. Alternatively run `hgrid console` and open the tokenized loopback URL printed in the terminal. Keep the terminal open, press Ctrl+C to stop, or choose a different port with `--port`. Use a trusted machine because anyone with the URL token can change settings.
 
 Use Sync Models on the Codex account and save your selection for future plans. Discovery reads `$CODEX_HOME/models_cache.json` (default `~/.codex/models_cache.json`) with a built-in fallback. Explicit account selections take precedence.
 

@@ -65,7 +65,7 @@ class CodexPluginPackageTest(unittest.TestCase):
             self.assertNotIn("hgrid_run", tools)
             self.assertIn("Never substitute", tools["hgrid_plan"]["description"])
             self.assertIn("hgrid_ui_poll_events", tools)
-            self.assertIn("hgrid_start_council", tools)
+            self.assertNotIn("hgrid_start_council", tools)
             self.assertNotIn("_meta", tools["hgrid_status"])
             self.assertEqual(
                 replies[3]["contents"][0]["text"],

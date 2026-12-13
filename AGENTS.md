@@ -4,7 +4,7 @@ Welcome to **HarnessGrid (`hgrid`)**. Follow these invariants when implementing 
 
 ## Explicit HarnessGrid workflow requests
 
-For interactive workflows, use `hgrid_plan` and wait for card confirmation. One exception is an explicit request to execute an independent council with every active reviewer and synthesizer unambiguously specified on subscription routes. Use `hgrid_start_council` if available, with a stable request ID per user authorization and no automatic backups. Preview requests, ambiguous versions, extra charges and changes to the requested roster require the card. Keep constraints in the goal. If they cannot be met, explain and stop. Never substitute chat role-play or host subagents. This applies to workflow requests only, not development or diagnostics.
+For interactive workflows, always use `hgrid_plan` and wait for card confirmation. Cardless direct council execution (`hgrid_start_council`) is opt-in via `HGRID_ALLOW_DIRECT_COUNCIL=1` and only applies when explicitly enabled and every active reviewer and synthesizer is unambiguously specified on subscription routes (with a stable request ID per user authorization and no automatic backups). Preview requests, ambiguous versions, extra charges and changes to the requested roster always require the card. Keep constraints in the goal. If they cannot be met, explain and stop. Never substitute chat role-play or host subagents. This applies to workflow requests only, not development or diagnostics.
 
 ## Core Architectural Invariants
 
