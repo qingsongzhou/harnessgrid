@@ -1,12 +1,20 @@
 # HarnessGrid
 
-**让多个 AI 分别评审同一个项目，再把不同意见汇成一份建议。** HarnessGrid 可以接入本机的 Codex、Claude Code 和 Antigravity 等工具。你选两到三位评审，再指定一个模型汇总。某个模型额度用完时，系统按你确认的顺序尝试订阅替补。
+**把你已有的 AI 订阅，变成一支协同工作的团队。**
+
+自由组合 Codex、Claude、Gemini 等多个 AI，独立评审、自动接力、隔离写码与跨模型验收，全程在你熟悉的工具中完成任务。
 
 [English](README.md) · [桌面安装](docs/hosts.md) · [验收清单](docs/release.md) · [参与贡献](CONTRIBUTING.md)
 
-**0.2.2rc1 · Alpha** · Python 3.11–3.14 · Git · 目标平台为 macOS 和 Linux · 核心运行时仅依赖 Python 标准库
+**0.2.2rc1 · Alpha** · Python 3.11–3.14 · Git · 目标平台为 macOS 和 Linux · 核心运行时仅依赖 Python 标准库 · [让 Agent 帮你装](#交给你的-agent-安装)
 
-[▶ 32 秒看懂插件 · 评审到一半，额度用完怎么办？](docs/harnessgrid.mp4) · [让 Agent 帮你装](#交给你的-agent-安装)
+## 它解决什么问题
+
+如果你手里已有两份及以上 AI 订阅，经常在不同窗口之间搬运上下文，HarnessGrid 把三个高频场景收拢到同一套协作流程里：
+
+- **主模型限额，候补按约定自动接力** —— 做完设计或写到一半遇到额度上限，系统按你确认的订阅替补顺序把已保存的阶段成果交给下一位接着干，不重新解释，也不未经授权转付费 API。
+- **多个 AI 独立评审重要决策（`council_decision`）** —— 派出两席或三席互不可见的独立评审，再由综合席汇总共识、保留分歧并标出缺失视角。
+- **隔离写码 + 另一模型独立验收（`code_strict` / `app_builder` / `research_ops`）** —— 在独立 Git Worktree 或文件夹沙盒中实现并跑自动测试，由另一模型家族独立复核差异；满意一键采纳，随时一键回滚。
 
 ## 一条命令安装
 

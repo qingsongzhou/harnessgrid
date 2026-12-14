@@ -1,12 +1,20 @@
 # HarnessGrid
 
-**Ask several AI assistants to review one project and get one recommendation.** HarnessGrid connects local tools such as Codex, Claude Code and Antigravity. Pick two or three independent reviewers and a model to combine their reports. If a reviewer hits a quota limit, HarnessGrid tries the subscription backups you approved in order.
+**Turn your AI subscriptions into one coordinated team.**
+
+Use Codex, Claude, Gemini and other AI assistants together. Choose your team, get independent reviews, and automatically switch when a model hits its limit — right inside the tools you already use.
 
 [简体中文](README.zh-CN.md) · [Desktop setup](docs/hosts.md) · [Release checks](docs/release.md) · [Contributing](CONTRIBUTING.md)
 
-**0.2.2rc1 · Alpha** · Python 3.11–3.14 · Git · macOS and Linux target · No required third-party Python runtime packages
+**0.2.2rc1 · Alpha** · Python 3.11–3.14 · Git · macOS and Linux target · No required third-party Python runtime packages · [Let your agent install it](#let-your-agent-install-it)
 
-[▶ What happens when quota runs out mid-review? · 32s, Chinese captions](docs/harnessgrid.mp4) · [Let your agent install it](#let-your-agent-install-it)
+## What it solves
+
+If you already hold two or more AI subscriptions and keep copying context between windows, HarnessGrid handles three everyday workflows in one place:
+
+- **Automatic quota failover without re-explaining** — When your primary model hits a usage limit mid-task, HarnessGrid hands the saved stage output to the next subscription backup you approved, without manual copy-paste or unauthorized paid API calls.
+- **Independent multi-AI reviews (`council_decision`)** — Assign two or three blind reviewers and a separate synthesizer to weigh evidence, flag missing perspectives, and preserve real disagreements.
+- **Isolated coding with independent verification (`code_strict` / `app_builder` / `research_ops`)** — One model builds in an isolated Git worktree or folder sandbox, deterministic tests run, and a separate model family reviews the diff before you apply or roll back.
 
 ## One-command setup
 
