@@ -932,8 +932,71 @@
 
     // --- Polling, Artifacts, Config Patch ---
     const POLL_BACKOFF_MS = [1500, 5000, 5000, 5000, 5000, 5000, 5000, 10000, 10000, 10000, 10000, 15000];
+    const POLL_ERROR_RETRY_MS = 30000;
     const TERMINAL_OR_PAUSED_STATUSES = ["ready_to_apply", "completed", "applied", "failed", "rolled_back", "waiting_quota"];
+    const NOTIFY_PENDING_KEY = "hgrid_pending_notify_tasks_v1";
+    const NOTIFY_DONE_KEY = "hgrid_notified_tasks_v1";
     let pollGeneration = 0;
+    let notifyInFlightTaskId = null;
+
+    function readNotifyStore(key) {
+      try {
+        const raw = window.localStorage && window.localStorage.getItem(key);
+        const parsed = raw ? JSON.parse(raw) : [];
+        return Array.isArray(parsed) ? parsed : [];
+      } catch (_) {
+        return [];
+      }
+    }
+
+    function writeNotifyStore(key, list) {
+      try {
+        if (window.localStorage) window.localStorage.setItem(key, JSON.stringify(list.slice(-50)));
+      } catch (_) {}
+    }
+
+    function hasNotifiedTask(taskId) {
+      return Boolean(taskId && readNotifyStore(NOTIFY_DONE_KEY).includes(taskId));
+    }
+
+    function isPendingNotify(taskId) {
+      return Boolean(taskId && readNotifyStore(NOTIFY_PENDING_KEY).includes(taskId) && !hasNotifiedTask(taskId));
+    }
+
+    function rememberPendingNotify(taskId) {
+      if (!taskId || hasNotifiedTask(taskId)) return;
+      const list = readNotifyStore(NOTIFY_PENDING_KEY);
+      if (!list.includes(taskId)) writeNotifyStore(NOTIFY_PENDING_KEY, list.concat([taskId]));
+    }
+
+    function markTaskNotified(taskId) {
+      if (!taskId) return;
+      const done = readNotifyStore(NOTIFY_DONE_KEY);
+      if (!done.includes(taskId)) writeNotifyStore(NOTIFY_DONE_KEY, done.concat([taskId]));
+      const pending = readNotifyStore(NOTIFY_PENDING_KEY).filter(id => id !== taskId);
+      writeNotifyStore(NOTIFY_PENDING_KEY, pending);
+    }
+
+    async function notifyTaskCompletion(taskId, status) {
+      if (!taskId || hasNotifiedTask(taskId)) {
+        if (state.notifyChatTaskId === taskId) state.notifyChatTaskId = null;
+        return true;
+      }
+      if (notifyInFlightTaskId === taskId) return false;
+      notifyInFlightTaskId = taskId;
+      try {
+        const sent = await bridge.sendMessage(t("completeChat", { id: taskId, status }));
+        if (sent !== false) {
+          markTaskNotified(taskId);
+          return true;
+        }
+      } catch (_) {} finally {
+        if (state.notifyChatTaskId === taskId) state.notifyChatTaskId = null;
+        if (notifyInFlightTaskId === taskId) notifyInFlightTaskId = null;
+      }
+      return false;
+    }
+
     window._refreshProgress = () => startPolling(state.data.task_id, state.data.last_seq, true);
     window._toggleLive = () => {
       if (state.pollTimer) stopPolling();
@@ -949,9 +1012,11 @@
       let step = 0;
       let failures = 0;
 
-      const scheduleNext = () => {
+      const scheduleNext = (overrideDelay) => {
         if (once || generation !== pollGeneration || state.data?.task_id !== taskId) return;
-        const delay = POLL_BACKOFF_MS[Math.min(step, POLL_BACKOFF_MS.length - 1)];
+        const delay = typeof overrideDelay === "number"
+          ? overrideDelay
+          : POLL_BACKOFF_MS[Math.min(step, POLL_BACKOFF_MS.length - 1)];
         step += 1;
         state.pollTimer = setTimeout(poll, delay);
       };
@@ -984,32 +1049,37 @@
               shouldStop = true;
               stopPolling();
               if (state.notifyChatTaskId === taskId) {
-                state.notifyChatTaskId = null;
-                bridge.sendMessage(t("completeChat", { id: taskId, status: res.status })).catch(() => false);
+                notifyTaskCompletion(taskId, res.status);
               }
             }
             if (!inline) render();
             else if (before !== councilSnapshot(state.data) || shouldStop) updateCouncilCard(state.data);
           } else {
             failures += 1;
-            if (once || failures >= 3) {
+            if (once) {
               shouldStop = true;
               stopPolling();
               showToast(state.lang === "zh" ? "刷新失败，请重试" : "Refresh failed. Try again.");
               if (state.data?.playbook_id === "council_decision") updateCouncilCard(state.data);
+            } else if (failures === 3) {
+              showToast(state.lang === "zh" ? "网络或宿主暂时不可用，将自动退避重试" : "Temporary refresh error; retrying automatically");
             }
           }
         } catch (_) {
           failures += 1;
-          if (once || failures >= 3) {
+          if (once) {
             shouldStop = true;
             stopPolling();
             showToast(state.lang === "zh" ? "刷新失败，请重试" : "Refresh failed. Try again.");
             if (state.data?.playbook_id === "council_decision") updateCouncilCard(state.data);
+          } else if (failures === 3) {
+            showToast(state.lang === "zh" ? "网络或宿主暂时不可用，将自动退避重试" : "Temporary refresh error; retrying automatically");
           }
         } finally {
           pending = false;
-          if (!shouldStop && !once && generation === pollGeneration) scheduleNext();
+          if (!shouldStop && !once && generation === pollGeneration) {
+            scheduleNext(failures >= 3 ? POLL_ERROR_RETRY_MS : undefined);
+          }
         }
       };
 
@@ -2068,6 +2138,7 @@
             return;
           }
           state.notifyChatTaskId = res.task_id;
+          rememberPendingNotify(res.task_id);
           startPolling(res.task_id, 0);
           if (state.data.playbook_id === "council_decision") updateCouncilCard(state.data);
           showToast(t("toastStarted", { id: res.task_id }));
@@ -2286,7 +2357,7 @@
       if (sc.view === "plan" && sc.plan_id && sc.plan_id === state.lastPlanId) return;
       previousCard = null;
       stopPolling();
-      state.notifyChatTaskId = null;
+      state.notifyChatTaskId = (sc.task_id && isPendingNotify(sc.task_id)) ? sc.task_id : null;
       if (sc.view === "plan" && sc.plan_id && sc.plan_id !== state.lastPlanId) {
         const cItem = (sc.roster || []).find(r => r.stage_id === "analyst_c");
         state.planPins = {};
@@ -2305,9 +2376,30 @@
       state.data = sc;
       state.view = sc.view || (sc.task_id ? "run" : "console");
       render();
-      if (sc.task_id && sc.status === "running" &&
-          (sc.playbook_id !== "council_decision" || sc.view === "monitor")) startPolling(sc.task_id, sc.last_seq || 0);
+      if (sc.task_id && TERMINAL_OR_PAUSED_STATUSES.includes(sc.status) && state.notifyChatTaskId === sc.task_id) {
+        notifyTaskCompletion(sc.task_id, sc.status);
+      } else if (sc.task_id && sc.status === "running" &&
+          (state.notifyChatTaskId === sc.task_id || sc.playbook_id !== "council_decision" || sc.view === "monitor")) {
+        startPolling(sc.task_id, sc.last_seq || 0);
+      }
     };
+
+    if (typeof document !== "undefined" && document.addEventListener) {
+      document.addEventListener("visibilitychange", () => {
+        if (document.hidden || !state.data?.task_id) return;
+        const taskId = state.data.task_id;
+        if (TERMINAL_OR_PAUSED_STATUSES.includes(state.data.status)) {
+          if (state.notifyChatTaskId === taskId || isPendingNotify(taskId)) {
+            state.notifyChatTaskId = taskId;
+            notifyTaskCompletion(taskId, state.data.status);
+          }
+        } else if (state.data.status === "running" && !state.pollTimer &&
+            (state.notifyChatTaskId === taskId || isPendingNotify(taskId))) {
+          state.notifyChatTaskId = taskId;
+          startPolling(taskId, state.data.last_seq || 0);
+        }
+      });
+    }
 
     if (typeof ResizeObserver !== "undefined") {
       const rootEl = document.getElementById("root");
