@@ -35,7 +35,7 @@ package-dir = { "" = "src" }
 include-package-data = true
 
 [tool.setuptools.package-data]
-harnessgrid = ["router/*.toml", "skills/harnessgrid/*.md", "ui_assets/*.html", "workflow/templates/*.toml"]
+harnessgrid = ["router/*.toml", "skills/harnessgrid/*.md", "skills/harnessgrid/references/*.md", "ui_assets/*.html", "workflow/templates/*.toml"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
