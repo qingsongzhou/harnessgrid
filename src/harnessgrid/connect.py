@@ -41,6 +41,32 @@ def mcp_config_snippet(*, ui_always: bool = False, include_plugin_tools: bool = 
     return {"mcpServers": {"harnessgrid": server_cfg}}
 
 
+def _guides() -> dict[str, str]:
+    root = _bundled_skill_path().parent / "references"
+    return {name: (root / name).read_text(encoding="utf-8")
+            for name in ("routing.md", "execution.md", "monitoring.md")}
+
+
+def _sync_guides(folder: Path, *, uninstall: bool = False) -> None:
+    root = folder / "references"
+    if folder.is_symlink() or root.is_symlink():
+        raise FileExistsError("Refusing symlinked skill directories")
+    guides = _guides()
+    for name, content in guides.items():
+        path = root / name
+        if path.is_symlink() or (path.exists() and path.read_bytes() != content.encode()):
+            raise FileExistsError(f"Back up conflicting guide before continuing: {path}")
+    if uninstall:
+        for name in guides:
+            (root / name).unlink(missing_ok=True)
+        if root.is_dir() and not any(root.iterdir()):
+            root.rmdir()
+    else:
+        root.mkdir(exist_ok=True)
+        for name, content in guides.items():
+            _write_atomic(root / name, content)
+
+
 def _write_atomic(path: Path, text: str) -> None:
     with tempfile.TemporaryDirectory(dir=path.parent) as staging:
         staged = Path(staging) / path.name
@@ -85,7 +111,11 @@ def _install_antigravity_plugin(
     universal_sync: str | None = None
     warning: str | None = None
     if not universal.is_file():
-        files[skill] = skill_text
+        # Standalone plugins manage a single skill file.
+        guides = _guides()
+        for name in guides:
+            skill_text = skill_text.replace(f"(references/{name})", "")
+        files[skill] = skill_text + "\n" + "\n".join(guides.values())
     elif not uninstall:
         existing_universal = universal.read_text(encoding="utf-8")
         if existing_universal != skill_text:
@@ -93,6 +123,7 @@ def _install_antigravity_plugin(
                 if dry_run:
                     universal_sync = "dry_run_update"
                 else:
+                    _sync_guides(universal.parent)
                     _write_atomic(universal, skill_text)
                     universal_sync = "updated"
             else:
@@ -221,6 +252,7 @@ def connect_local_hosts(
                         backups = sorted(dest_dir.glob("SKILL.md.bak-*"))
                         if dest_skill.is_file() and dest_skill.read_bytes() != _bundled_skill_path().read_bytes():
                             raise FileExistsError("Skill modified or from another version. Back it up before uninstalling.")
+                        _sync_guides(dest_dir, uninstall=True)
                         if backups:
                             shutil.copy2(backups[-1], dest_skill)
                         else:
@@ -249,6 +281,7 @@ def connect_local_hosts(
             )
             if not dry_run:
                 dest_dir.mkdir(parents=True, exist_ok=True)
+                _sync_guides(dest_dir)
                 dest_skill.write_text(skill_text, encoding="utf-8")
                 marker.write_text(f"managed_by=harnessgrid\ninstalled_at={timestamp}\n", encoding="utf-8")
 

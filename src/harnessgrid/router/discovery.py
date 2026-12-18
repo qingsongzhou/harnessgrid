@@ -29,7 +29,7 @@ class CapabilityRule:
 DEFAULT_FALLBACK_CAPABILITIES = ("reasoning", "backend_code", "verification", "fast_edit")
 
 DEFAULT_HARNESS_MODELS: dict[str, tuple[str, ...]] = {
-    "codex": ("gpt-6.2-sol", "gpt-6.2-astra", "gpt-5.6-luna"),
+    "codex": ("gpt-6.2-sol", "gpt-6.3-astra", "gpt-5.6-luna"),
     "antigravity": ("gemini-4-carbon", "gemini-4-neon"),
     "claude-code": ("claude-sonnet-4-6",),
     "dsh": ("deepseek-v4-flash", "deepseek-v4-pro"),

@@ -190,6 +190,17 @@ class TestM4DaemonMCPConnectDemo(unittest.TestCase):
 
             installed = connect_local_hosts(home_dir=home, dry_run=False)
             self.assertTrue(installed["ok"])
+            guides = existing_skill_dir / "references"
+            for name in ("routing.md", "execution.md", "monitoring.md"):
+                self.assertTrue((guides / name).is_file())
+            self.assertTrue(connect_local_hosts(home_dir=home)["ok"])
+            routing = guides / "routing.md"
+            original = routing.read_bytes()
+            routing.write_text("local edits")
+            with self.assertRaises(FileExistsError):
+                connect_local_hosts(home_dir=home, uninstall=True)
+            self.assertEqual(routing.read_text(), "local edits")
+            routing.write_bytes(original)
             self.assertIn("HarnessGrid Skill", (existing_skill_dir / "SKILL.md").read_text(encoding="utf-8"))
             self.assertTrue((home / ".claude" / "skills" / "harnessgrid" / "SKILL.md").is_file())
             # Existing custom SKILL.md was backed up before overwrite
