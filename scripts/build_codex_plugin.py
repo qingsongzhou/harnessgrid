@@ -40,7 +40,7 @@ def build(destination: Path, *, overwrite: bool = False) -> None:
         write_json(plugin / ".codex-plugin" / "plugin.json", {
             "name": "harnessgrid",
             "version": version,
-            "description": "Plan and monitor local multi-model workflows with an interactive roster.",
+            "description": "Open the model picker immediately for @HarnessGrid tasks, including evaluations. Pure lookups return directly. Run defaults only on explicit request.",
             "requires_local_executor": True,
             "skills": "./skills/",
             "mcpServers": "./.mcp.json",

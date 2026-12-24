@@ -4,8 +4,8 @@
 
 1. **MCP Tools (`hgrid mcp` / `harnessgrid_harnessgrid`)**:
    - **Interactive confirmation**:
-     - Always call `hgrid_plan` and wait for card confirmation (default Alpha policy: zero launches before user confirmation).
-     - Only when the user explicitly opts in via `HGRID_ALLOW_DIRECT_COUNCIL=1` and `hgrid_start_council` is exposed by the server, an explicit request with every active reviewer and synthesizer unambiguously specified on subscription routes may use `hgrid_start_council` (no backups, one stable `request_id` per authorization). Never infer a particular version from an ambiguous name.
+     - For explicit @HarnessGrid tasks open hgrid_plan immediately and wait. Only explicit execution with defaults now allows execute_defaults=true with a stable request_id and playbook, without overrides.
+     - Never use hgrid_start_council for explicit @HarnessGrid tasks, even when the legacy tool is enabled.
      - The card shows the main model and ordered subscription backups for each seat. The user can adjust them for this run. Confirmation locks those routes. Newly confirmed active cards poll with gentle backoff (with Pause/Refresh controls); replayed history cards refresh on demand.
    - **Global settings & side-pane monitor (UI hosts with control-plane entrypoints)**:
      - When the user asks to open HarnessGrid global settings, manage channel/model routing, or view the live monitor side pane, call `hgrid_ui_open_console` or `hgrid_ui_open_monitor` directly when exposed.

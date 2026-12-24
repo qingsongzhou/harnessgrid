@@ -86,7 +86,7 @@ TOOLS_MANIFEST: list[dict[str, Any]] = [
     },
     {
         "name": "hgrid_plan",
-        "description": "Preview and confirm a HarnessGrid workflow. Keep constraints in goal. Never substitute chat answers or host subagents. Wait for card confirmation after preview.",
+        "description": "FIRST action for explicit @HarnessGrid tasks including evaluation, comparison and diagnostics. Show picker before work. Keep constraints in goal. Never substitute chat answers or host subagents. Wait for confirmation unless user explicitly requests execution with defaults.",
         "inputSchema": {
             "type": "object",
             "required": ["goal", "workspace_path"],
@@ -409,6 +409,14 @@ class HarnessGridMCPServer:
                 continue
             if item["name"] == "hgrid_plan":
                 item["_meta"] = INLINE_UI_META
+                schema = item["inputSchema"]
+                item["inputSchema"] = {**schema, "properties": {
+                    **schema["properties"],
+                    "execute_defaults": {"type": "boolean", "default": False,
+                        "description": "True ONLY for explicit user authorization to run with defaults now. Requires playbook and request_id. Never infer from goal or use with overrides."},
+                    "request_id": {"type": "string", "minLength": 1,
+                        "description": "Unique per default-run authorization, stable across retries."},
+                }}
             enriched.append(item)
         if self._direct_council_enabled():
             enriched.append({
@@ -427,7 +435,6 @@ class HarnessGridMCPServer:
         return enriched
 
     def _start_council(self, args: Mapping[str, Any]) -> dict[str, Any]:
-        from .contracts import CostMode
         blocked = {"ok": False, "error": "plan_confirmation_required"}
         if set(args) != {"goal", "workspace_path", "pinned_routes", "request_id"}:
             return blocked
@@ -441,6 +448,11 @@ class HarnessGridMCPServer:
             return blocked
         if not all(isinstance(value, str) and value for value in pins.values()):
             return blocked
+        return self._launch_once(args, pins)
+
+    def _launch_once(self, args: Mapping[str, Any], pins: dict[str, str] | None = None) -> dict[str, Any]:
+        from .contracts import CostMode
+        blocked = {"ok": False, "error": "plan_confirmation_required"}
         key = hashlib.sha256(args["request_id"].encode()).hexdigest()
         digest = hashlib.sha256(json.dumps(args, sort_keys=True).encode()).hexdigest()
         folder = self.engine.runs_dir / "_plans"
@@ -454,19 +466,28 @@ class HarnessGridMCPServer:
                     return {"ok": False, "error": "request_id_conflict"}
                 if "result" in receipt:
                     return receipt["result"]
-                return self._call_tool("hgrid_status", {"task_id": receipt["plan_id"]})
+                return self._call_tool("hgrid_status", {"task_id": "tsk_" + receipt["plan_id"].removeprefix("pln_")})
             plan = self.control.plan_task(goal=args["goal"], workspace_path=args["workspace_path"],
-                                          playbook_id="council_decision", pinned_routes=pins)
+                                          playbook_id=args.get("playbook", "council_decision"),
+                                          workflow=None if pins else workflow_options(args),
+                                          check_command=args.get("check_command"),
+                                          pinned_routes=pins or {})
+            if not plan.get("ok") or not plan.get("roster"):
+                return blocked
             eligible = {r.route_id for r in self.state_db.list_routes()
                         if r.cost_mode == CostMode.SUBSCRIPTION_QUOTA and self.engine.selector._is_eligible(r)[0]}
-            if not plan.get("ok") or any(rid not in eligible for seat, rid in pins.items()
+            selected = pins or {s["stage_id"]: s.get("route_id") for s in plan["roster"] if not s.get("skipped")}
+            if not selected or any(rid not in eligible for seat, rid in selected.items()
                                         if not (seat == "analyst_c" and rid == "__skip__")):
                 return blocked
             receipt = {"digest": digest, "plan_id": plan["plan_id"]}
             atomic_write_json(path, receipt)
-            result = self._call_tool("hgrid_ui_execute_plan", {
-                "plan_id": plan["plan_id"], "fallback_routes": {seat: [] for seat in pins},
-            })
+            launch = {"plan_id": plan["plan_id"]}
+            if pins:
+                launch["fallback_routes"] = {seat: [] for seat in pins}
+            result = self._call_tool("hgrid_ui_execute_plan", launch)
+            if pins is None and result.get("task_id"):
+                result = {**result, "defaults_started": True, "plan_id": plan["plan_id"]}
             atomic_write_json(path, {**receipt, "result": result})
             return result
 
@@ -494,6 +515,16 @@ class HarnessGridMCPServer:
                 return {"ok": False, "error": "plan_confirmation_required"}
             return self._start_council(arguments)
         if name == "hgrid_plan":
+            if arguments.get("execute_defaults", False) is not False:
+                required = {"request_id", "playbook", "goal", "workspace_path"}
+                if (not self.ui_enabled or arguments["execute_defaults"] is not True
+                        or set(arguments) - required - {"execute_defaults", "check_command"}
+                        or any(not isinstance(arguments.get(k), str) or not arguments[k].strip() for k in required)
+                        or arguments["playbook"] not in {"code_strict", "app_builder", "research_ops", "council_decision"}
+                        or ("check_command" in arguments and arguments["playbook"] != "code_strict")
+                        or (arguments["playbook"] == "code_strict" and not arguments.get("check_command"))):
+                    return {"ok": False, "error": "plan_confirmation_required"}
+                return self._launch_once(arguments)
             options = workflow_options(arguments)
             return self.control.plan_task(
                 goal=str(arguments["goal"]),
@@ -803,6 +834,8 @@ class HarnessGridMCPServer:
         if not self.ui_enabled or not data.get("ok", True) or "error" in data:
             return data
         if tool_name == "hgrid_plan":
+            if data.get("task_id"):
+                return {k: data.get(k) for k in ("view", "task_id", "playbook_id", "status", "defaults_started")}
             return {
                 "ok": True,
                 "view": "plan",

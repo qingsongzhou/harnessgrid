@@ -97,7 +97,7 @@ Host support, subscription entitlements and model reporting vary. An installed C
 ## Workflows and controls
 
 - `council_decision` runs two or three independent reviews, then a synthesis with at least two valid reports. The filter catches empty replies and common preambles. It cannot verify factual accuracy.
-- Interactive MCP clients always preview and wait for card confirmation via `hgrid_plan`. Experimental cardless direct launch (`hgrid_start_council`, subscription-only, no backups) is opt-in via `HGRID_ALLOW_DIRECT_COUNCIL=1`. Inline progress refreshes on demand with optional live updates.
+- In interactive hosts, explicit @HarnessGrid tasks open the model picker first, including evaluations and diagnostics. Pure status, configuration and capability lookups return directly. Explicitly say “run with defaults now” to start a subscription workflow immediately and show progress. Custom rosters require confirmation.
 - `code_strict` requires a clean Git repository and a check command (`--check` or `check_command`). `app_builder` may initialize Git in the selected folder. `research_ops` copies a folder for drafting and verification.
 - Example live command, which may consume quota: `hgrid run "Review the release checklist" --playbook council_decision --workspace .`
 - Inspect `hgrid status TASK_ID` and the diff before `hgrid apply TASK_ID`. Use `hgrid rollback TASK_ID` only after applying. Conflicts require review. `hgrid resume TASK_ID` retries a waiting task.

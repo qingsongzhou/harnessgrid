@@ -6,6 +6,25 @@ import vm from "node:vm";
 const html = readFileSync(new URL("../src/harnessgrid/ui_assets/app.html", import.meta.url), "utf8");
 const script = html.split("<script>")[1].split("</script>")[0];
 
+test("preview waits, default launch displays progress without a second execute", () => {
+  const polls = [];
+  const context = vm.createContext({
+    window: { addEventListener() {} }, document: { documentElement: { dataset: {} } },
+    navigator: { language: "en" }, setTimeout() {}, clearTimeout() {}, polls,
+  });
+  vm.runInContext(script, context);
+  const {bridge, state} = vm.runInContext(
+    "render = () => {}; startPolling = id => polls.push(id); ({bridge, state})", context);
+  bridge.callTool = () => assert.fail("unexpected execution");
+  bridge.onToolResult({structuredContent: {view: "plan", plan_id: "pln_test"}});
+  assert.equal(state.view, "plan");
+  assert.deepEqual(polls, []);
+  bridge.onToolResult({structuredContent: {view: "run", defaults_started: true,
+    playbook_id: "council_decision", task_id: "tsk_test", status: "running"}});
+  assert.equal(state.view, "run");
+  assert.deepEqual(polls, ["tsk_test"]);
+});
+
 test("light preset selects distinct subscription channels and skips C", () => {
   const context = vm.createContext({
     window: { addEventListener() {} }, document: { documentElement: { dataset: {} } },

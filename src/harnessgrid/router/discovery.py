@@ -111,10 +111,12 @@ def profile_model(
     return recognized_fam or account_family or "generic", ModelTier.BALANCED, DEFAULT_FALLBACK_CAPABILITIES
 
 
-def _probe_binary(names: Sequence[str]) -> dict[str, Any]:
+def _probe_binary(names: Sequence[str], *, versions: bool = True) -> dict[str, Any]:
     for name in names:
         located = shutil.which(name)
         if located:
+            if not versions:
+                return {"installed": True, "binary": located, "version": ""}
             version_text = ""
             try:
                 proc = subprocess.run(
@@ -210,6 +212,7 @@ def discover_live_models(harness: str, *, timeout: int = 8) -> dict[str, Any]:
 
 def probe_local_harnesses(
     adapters: Mapping[str, HarnessAdapter] | None = None,
+    *, versions: bool = True,
 ) -> dict[str, dict[str, Any]]:
     """Zero-token local probe of installed harnesses."""
     report: dict[str, dict[str, Any]] = {}
@@ -217,7 +220,7 @@ def probe_local_harnesses(
         if adapters and harness_name in adapters:
             report[harness_name] = adapters[harness_name].probe_local()
         else:
-            info = _probe_binary(binaries)
+            info = _probe_binary(binaries, versions=versions)
             info["harness"] = harness_name
             info["models"] = list(DEFAULT_HARNESS_MODELS.get(harness_name, ())) if info["installed"] else []
             if harness_name == "codex" and info["installed"]:

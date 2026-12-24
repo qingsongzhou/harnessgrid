@@ -2276,7 +2276,9 @@
       previousCard = null;
       editing=flowPlan=launchedPlan=null; historyStack=[];
       stopPolling();
-      state.notifyChatTaskId = (sc.task_id && isPendingNotify(sc.task_id)) ? sc.task_id : null;
+      const freshDefault = sc.defaults_started && sc.status === "running" && !hasNotifiedTask(sc.task_id);
+      if (freshDefault) rememberPendingNotify(sc.task_id);
+      state.notifyChatTaskId = (sc.task_id && (freshDefault || isPendingNotify(sc.task_id))) ? sc.task_id : null;
       if (sc.view === "plan" && sc.plan_id && sc.plan_id !== state.lastPlanId) {
         const cItem = (sc.roster || []).find(r => r.stage_id === "analyst_c");
         state.planPins = {};

@@ -71,6 +71,8 @@ class CodexPluginPackageTest(unittest.TestCase):
             self.assertIn("hgrid_ui_execute_plan", tools)
             self.assertNotIn("hgrid_run", tools)
             self.assertIn("Never substitute", tools["hgrid_plan"]["description"])
+            self.assertIn("FIRST action", tools["hgrid_plan"]["description"])
+            self.assertFalse(tools["hgrid_plan"]["inputSchema"]["properties"]["execute_defaults"]["default"])
             self.assertIn("hgrid_ui_poll_events", tools)
             self.assertNotIn("hgrid_start_council", tools)
             self.assertNotIn("_meta", tools["hgrid_status"])

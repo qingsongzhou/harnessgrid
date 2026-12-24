@@ -97,7 +97,7 @@ hgrid routes --role verifier
 ## 工作流和结果管理
 
 - `council_decision` 支持两席或三席独立评审，至少两份有效报告才综合。过滤空白和常见开场白，事实仍需核实。
-- 交互式 MCP 宿主默认一律先通过 `hgrid_plan` 展示排班卡并等待用户确认；免卡片直启（`hgrid_start_council`，仅订阅无替补）默认关闭，需显式设置环境变量 `HGRID_ALLOW_DIRECT_COUNCIL=1` 开启。聊天卡默认按需刷新，可手动开启实时进度。
+- 在交互式宿主中，显式调用 @HarnessGrid 做评估、竞品分析、诊断或开发时先展示模型选择框，确认后执行。单纯查询现有配置、模型和任务状态可直接返回。明确说“按默认配置执行”可直接启动订阅工作流并展示进度。指定模型或替补仍需确认。
 - `code_strict` 要求干净的 Git 仓库和明确的检查命令（CLI 用 `--check`，MCP 用 `check_command`）。`app_builder` 可能在指定目录初始化 Git，`research_ops` 复制目录后起草和核查。
 - 真实调用示例为 `hgrid run "评估发布清单" --playbook council_decision --workspace .`，会消耗额度。
 - 用 `hgrid status TASK_ID` 查看状态。检查差异后用 `hgrid apply TASK_ID` 采纳。已采纳的任务可用 `hgrid rollback TASK_ID` 回滚，发生冲突先核对文件。等待中的任务用 `hgrid resume TASK_ID` 恢复。

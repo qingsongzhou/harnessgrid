@@ -91,6 +91,45 @@ class ReleaseTests(unittest.TestCase):
         self.assertFalse(self.adapter.calls)
         self.assertEqual(self.db.get_daily_spend_summary("billing")["committed"], 0)
 
+    def test_plan_first_and_explicit_defaults(self):
+        cfg = GridConfig(routing=RoutingConfig(auto_discover_harnesses=False))
+        engine = WorkflowEngine(cfg, self.db, adapters={"mock": self.adapter})
+        server = HarnessGridMCPServer(cfg, self.db, engine=engine, ui_enabled=True,
+                                      config_path=self.root / "config.toml")
+        for model in ("one", "two", "three", "four"):
+            self.db.upsert_route(RouteSpec("local", "mock", "sub", "test", model,
+                                           capabilities=("reasoning", "architecture")))
+        args = dict(goal="评估插件，比较竞品，包括“按默认配置执行”这个选项",
+                    workspace_path=str(self.work), playbook="council_decision")
+        def plan(**extra):
+            return server._call_tool("hgrid_plan", {**args, **extra})
+        with patch.object(engine, "run_task") as run:
+            self.assertEqual(plan()["view"], "plan")
+            self.assertEqual(plan(execute_defaults=False)["view"], "plan")
+            self.assertFalse(plan(execute_defaults=True)["ok"])
+            for override in ({"pinned_routes": {}}, {"fallback_routes": {}},
+                             {"strategy": "speed_first"}, {"execute_defaults": "true"}):
+                self.assertFalse(plan(**{"execute_defaults": True, "request_id": "test", **override})["ok"])
+            run.assert_not_called()
+            launch = dict(execute_defaults=True, request_id="approved")
+            result = plan(**launch)
+            self.assertEqual(result["view"], "run")
+            self.assertTrue(server._project_llm_text_payload("hgrid_plan", result)["defaults_started"])
+            self.assertEqual(plan(**launch)["task_id"], result["task_id"])
+            self.assertEqual(plan(**launch, goal="changed")["error"], "request_id_conflict")
+            run.assert_called_once()
+            self.assertTrue(run.call_args.kwargs["confirmed_routes"])
+
+    def test_plan_skips_version_processes(self):
+        cfg = GridConfig(routing=RoutingConfig(auto_discover_harnesses=True))
+        server = HarnessGridMCPServer(cfg, self.db, ui_enabled=True, config_path=self.root / "config.toml")
+        with patch("harnessgrid.router.discovery.shutil.which", return_value="/mock/bin"), \
+             patch("harnessgrid.router.discovery.subprocess.run") as spawn:
+            result = server._call_tool("hgrid_plan", dict(goal="compare", workspace_path=str(self.work),
+                                                          playbook="council_decision"))
+            self.assertEqual(result["view"], "plan")
+            spawn.assert_not_called()
+
     def test_explicit_subscription_launch_only_once(self):
         cfg = GridConfig(routing=RoutingConfig(auto_discover_harnesses=False))
         engine = WorkflowEngine(cfg, self.db, adapters={"mock": self.adapter})

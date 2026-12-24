@@ -896,7 +896,8 @@ class ControlService:
 
         self._reload_config_if_present()
         if self.config.routing.auto_discover_harnesses or self.config.accounts:
-            probed = probe_local_harnesses()
+            # The roster only needs executable paths and local model metadata.
+            probed = probe_local_harnesses(versions=False)
             sync_discovered_routes(self.config, self.state_db, probe_report=probed)
         synced = [r for r in self.state_db.list_routes(only_usable=True)
                   if r.cost_mode == CostMode.SUBSCRIPTION_QUOTA and self.engine.selector._is_eligible(r)[0]]
