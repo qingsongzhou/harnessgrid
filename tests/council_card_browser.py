@@ -13,6 +13,52 @@ def check_card(path: Path) -> None:
         page.route("**/*", lambda route: route.fulfill(content_type="text/html", body=path.read_text(encoding="utf-8"))
                    if route.request.url == "https://card.invalid/" else route.abort())
         page.goto("https://card.invalid/")
+        for width in (320, 360, 375, 480):
+            page.set_viewport_size({"width": width, "height": 520})
+            page.evaluate("""async () => {
+              const check = (ok, msg) => { if (!ok) throw Error(msg); };
+              const models = ["one","two"].map(route_id => ({
+                route_id, account_id:route_id, harness:"mock", model:"long".repeat(25),
+                cost_mode:"subscription_quota"
+              }));
+              state.lang="zh";
+              state.view="plan";
+              state.data={plan_id:"draft",workflow_mode:"relay",available_models:models};
+              flowPlan=null; editing=null; historyStack=[];
+              render();
+              const strip=document.querySelector("#flow");
+              check(strip.children.length===4 && strip.scrollWidth>strip.clientWidth,"relay columns");
+              _editStep(4);
+              const name=document.querySelector("#stepName");
+              name.value="新环节";
+              name.dispatchEvent(new Event("input"));
+              editing.dest=1;
+              _planAddBackup();
+              _pickRoute(0,"two");
+              check(editing.step.ids.join()==="two,one","swap subscriptions");
+              check(document.querySelector("#go").disabled,"editor must block launch");
+              check(document.documentElement.scrollWidth<=innerWidth,"page overflow");
+              if(innerWidth<=380) {
+                const labels=document.querySelectorAll("#modal .grid label");
+                check(labels[1].offsetTop>labels[0].offsetTop,"stacked route picker");
+              }
+              const original=bridge.callTool;
+              bridge.callTool=async (tool,args)=>{
+                check(tool==="hgrid_ui_open_console","unexpected tool");
+                return args.refresh_plan_id ? {plan_id:"updated",available_models:models} : {ok:true};
+              };
+              await toggleSettings();
+              await _refreshConsole();
+              check(document.querySelector("#settingsBtn").textContent.includes("返回流程配置"),"return");
+              await toggleSettings();
+              bridge.callTool=original;
+              check(document.querySelector("#stepName").value==="新环节","editor draft");
+              _commitStep(false);
+              check(flowPlan.items[1].ids.join()==="two,one","insert and preserve routes");
+              _undoFlow();
+              check(flowPlan.items.length===4,"undo insertion");
+            }""")
+        page.set_viewport_size({"width": 360, "height": 420})
         page.evaluate("""async () => {
           const check = (ok, msg) => { if (!ok) throw Error(msg); };
           const seats = ["analyst_a", "analyst_b", "decision"].map(stage_id =>

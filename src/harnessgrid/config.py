@@ -44,6 +44,8 @@ class RoutingConfig:
     on_all_routes_exhausted: str = "wait_reset"
     role_chains: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
     council_chains: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    implementation_timeout_seconds: int = 1800
+    review_timeout_seconds: int = 600
 
 
 @dataclass(frozen=True)
@@ -133,7 +135,15 @@ def parse_config_mapping(raw: Mapping[str, Any]) -> GridConfig:
             out[str(k)] = tuple(x.strip() for x in v if x.strip())
         return out
 
+    def timeout(key: str, default: int) -> int:
+        value = rt_raw.get(key, default)
+        if type(value) is not int or not 1 <= value <= 7200:
+            raise ConfigError(f"routing.{key} must be an integer between 1 and 7200 seconds")
+        return value
+
     routing = RoutingConfig(
+        implementation_timeout_seconds=timeout("implementation_timeout_seconds", 1800),
+        review_timeout_seconds=timeout("review_timeout_seconds", 600),
         mode=mode,
         strategy=strategy,
         enforce_cross_family_review=bool(rt_raw.get("enforce_cross_family_review", True)),

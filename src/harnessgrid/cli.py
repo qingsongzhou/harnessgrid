@@ -398,6 +398,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             strategy_override=spec.get("strategy_override"),
             pinned_routes=spec.get("pinned_routes"),
             confirmed_routes=spec.get("confirmed_routes"),
+            workflow=spec.get("workflow"),
             check_command=spec.get("check_command"),
         )
         print(json.dumps(res, ensure_ascii=False))

@@ -185,7 +185,7 @@ class TestM3WorkflowAndWorkspaces(unittest.TestCase):
             self.assertFalse((repo / "CHANGELOG.txt").exists())
 
     def test_no_delivery_on_missing_pass_or_partial_write_before_limit(self) -> None:
-        for reason in ("reviewer_rejected", "partial_write"):
+        for reason in ("reviewer_rejected", "partial_write", "timeout"):
             with self.subTest(reason=reason), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 repo = root / "repo"
@@ -199,6 +199,9 @@ class TestM3WorkflowAndWorkspaces(unittest.TestCase):
                         self.assertIn("design handoff", req.prompt)
                         writes.append(req.route.route_id)
                         (req.cwd / "draft").write_text("partial")
+                        if reason == "timeout":
+                            return HarnessResponse(exit_code=124, stdout="", stderr="execution timed out",
+                                                   requested_model=req.route.model)
                         if reason == "partial_write":
                             return HarnessResponse(exit_code=1, stdout="", stderr="HTTP 429 rate limit",
                                                    requested_model=req.route.model)
@@ -208,7 +211,11 @@ class TestM3WorkflowAndWorkspaces(unittest.TestCase):
                 engine = WorkflowEngine(GridConfig(), db, adapters={"mock": MockHarnessAdapter(handler)})
                 result = engine.run_task(goal="test", workspace_path=repo, playbook_id="code_strict",
                                          check_command=[sys.executable, "-B", "-c", "import calc; assert callable(calc.add)"])
-                self.assertEqual(result["error_code"], reason)
+                self.assertEqual(result["error_code"], "partial_write" if reason == "timeout" else reason)
+                if reason == "timeout":
+                    events = db.list_events(result["task_id"])
+                    self.assertTrue(any(e["event_type"] == "stage_timeout" for e in events))
+                    self.assertIn("1800", events[-1]["user_message"])
                 self.assertEqual(len(writes), 1)
                 with self.assertRaises(WorkspaceViolationError):
                     engine.apply_task(result["task_id"])

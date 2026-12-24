@@ -540,6 +540,8 @@ class ControlService:
             ("analyst_c", run_dir / "council" / "analyst_c.md"),
             ("proof", run_dir / "proof.md"),
         ]
+        candidates.extend(("stage_" + path.stem, path) for path in sorted((run_dir / "stages").glob("*.md"))
+                          if re.fullmatch("[a-z0-9_]{1,32}", path.stem))
         for key, path in candidates:
             if path.is_file():
                 raw = path.read_bytes()
@@ -576,8 +578,6 @@ class ControlService:
         )
 
     def council_progress(self, task: Mapping[str, Any], events: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
-        if task["playbook_id"] != "council_decision":
-            return None
         roster = next(
             (ev["tech_detail"].get("roster", []) for ev in reversed(events)
              if ev["event_type"] == "execution_plan_announced"),
@@ -608,6 +608,8 @@ class ControlService:
                 "stage_completed": "complete",
                 "stage_invalid_report": "invalid",
                 "stage_failed": "failed",
+                "stage_timeout": "failed",
+                "task_failed_closed": "failed",
                 "route_failover": "switching" if ev["tech_detail"].get("next_route") else "waiting",
                 "waiting_quota": "waiting",
             }.get(ev["event_type"])
@@ -616,8 +618,15 @@ class ControlService:
         active = list(planned)
         reviews = [seat for seat in active if seat.startswith("analyst_")]
         summary = None
+        files = []
         if task["status"] in ("ready_to_apply", "completed", "applied", "rolled_back"):
             decision = self.engine.runs_dir / str(task["task_id"]) / "council" / "decision.md"
+            if task["playbook_id"] != "council_decision" and active:
+                run = decision.parent.parent
+                decision = run / "stages" / (active[-1] + ".md")
+                if (run / "deliverables.json").is_file():
+                    proof = json.loads((run / "deliverables.json").read_text(encoding="utf-8"))
+                    files = proof.get("preview", {}).get("files_changed", [])[:30]
             if decision.is_file():
                 with decision.open(encoding="utf-8") as stream:
                     lines = [line.strip() for line in stream.read(4096).splitlines() if line.strip()]
@@ -627,6 +636,11 @@ class ControlService:
             "total_reviews": len(reviews),
             "seats": [{"stage_id": seat, "state": states.get(seat, "pending")} for seat in active],
             "models": models,
+            "subscriptions": {ev["stage_id"]: ev["tech_detail"]["account_id"] for ev in events
+                              if ev.get("event_type") == "stage_started" and ev.get("stage_id") in active
+                              and (ev.get("tech_detail") or {}).get("account_id")},
+            "files": files,
+            "roster": roster,
             "assignments": {seat: assignments[seat] for seat in active if seat in assignments},
             "switched": [seat for seat in active if assignments.get(seat, {}).get("priority")
                          or (planned[seat] and routes.get(seat) and routes[seat] != planned[seat])],
@@ -651,6 +665,8 @@ class ControlService:
             "proof": run_dir / "proof.md",
             "stage_errors": run_dir / "stage_errors.log",
         }
+        if re.fullmatch("stage_[a-z0-9_]{1,32}", artifact):
+            mapping[artifact] = run_dir / "stages" / (artifact[6:] + ".md")
         if artifact == "diff_summary":
             deliv_path = run_dir / "deliverables.json"
             if not deliv_path.is_file():
@@ -872,22 +888,34 @@ class ControlService:
         strategy_override: str | None = None,
         pinned_routes: Mapping[str, str] | None = None,
         check_command: Sequence[str] | None = None,
+        workflow: dict[str, Any] | None = None,
+        fallback_routes: Mapping[str, list[str]] | None = None,
     ) -> dict[str, Any]:
         """Compute upfront collaboration roster & persist a pre-flight plan (0 tokens, 0 workspace mutation)."""
-        from .workflow.playbooks import load_playbook
+        from .workflow.playbooks import build_effective_playbook
 
         self._reload_config_if_present()
         if self.config.routing.auto_discover_harnesses or self.config.accounts:
             probed = probe_local_harnesses()
             sync_discovered_routes(self.config, self.state_db, probe_report=probed)
-        synced = self.state_db.list_routes()
-        playbook = load_playbook(playbook_id)
+        synced = [r for r in self.state_db.list_routes(only_usable=True)
+                  if r.cost_mode == CostMode.SUBSCRIPTION_QUOTA and self.engine.selector._is_eligible(r)[0]]
+        playbook = build_effective_playbook(playbook_id, **(workflow or {}))
+        if pinned_routes is None:
+            pinned_routes = {}
+            if playbook_id == "council_decision" and re.search(r"[2两二]\s*[路人位席]", goal):
+                pinned_routes["analyst_c"] = "__skip__"
+            for stage, clause in zip(playbook.stages, re.split("[，,；;、]", goal)):
+                matches = [r for r in synced if r.model.casefold() in clause.casefold()]
+                if len(matches) == 1 and stage.stage_id not in pinned_routes:
+                    pinned_routes[stage.stage_id] = matches[0].route_id
 
         roster = self.engine._build_execution_roster(
             playbook,
             pinned_routes=dict(pinned_routes or {}),
             strategy_override=strategy_override,
             has_frozen_design=bool(design_context),
+            subscriptions_only=True,
         )
         route_by_id = {r.route_id: r for r in synced}
         available_models = [
@@ -917,13 +945,14 @@ class ControlService:
             copy_item["account_id"] = acc_id
             copy_item["channel_label"] = self._channel_label(harness_name, acc_id) if acc_id else harness_name
             copy_item["selection_mode"] = "pinned" if sid in explicit_pins else "auto"
-            copy_item["fallback_route_ids"] = copy_item.get("fallback_route_ids", [])[:2]
+            copy_item["fallback_route_ids"] = (fallback_routes or {}).get(sid, copy_item.get("fallback_route_ids", [])[:2])
             enriched_roster.append(copy_item)
 
         plan_id = f"pln_{uuid.uuid4().hex[:10]}"
         plans_dir = self.engine.runs_dir / "_plans"
         plans_dir.mkdir(parents=True, exist_ok=True)
         plan_record = {
+            "workflow": workflow,
             "plan_id": plan_id,
             "goal": goal,
             "workspace_path": str(Path(workspace_path).resolve()),
@@ -949,6 +978,7 @@ class ControlService:
                 "plan_id": plan_id,
                 "playbook_id": playbook_id,
                 "playbook_title": playbook.title,
+                **(workflow or {}),
                 "goal": goal[:300],
                 "workspace_path": plan_record["workspace_path"],
                 "roster": enriched_roster,
@@ -974,10 +1004,10 @@ class ControlService:
         backups: Mapping[str, Any],
     ) -> tuple[dict[str, str], dict[str, list[str]]]:
         from .workflow.engine import OPTIONAL_SKIPPABLE_ANALYSTS, SKIP_ROUTE_SENTINEL
-        from .workflow.playbooks import load_playbook
+        from .workflow.playbooks import build_effective_playbook
 
         stages = {item["stage_id"]: item for item in plan["roster"]}
-        skippable = load_playbook(str(plan["playbook_id"])).skippable_stages
+        skippable = build_effective_playbook(plan["playbook_id"], **(plan.get("workflow") or {})).skippable_stages
         frozen_skips = skippable if plan.get("design_context") else frozenset()
         if (pins.keys() | backups.keys()) - stages.keys() or (pins.keys() | backups.keys()) & frozen_skips:
             raise ValueError("The plan contains changes to an unavailable seat.")
@@ -989,7 +1019,8 @@ class ControlService:
             if stage_id in frozen_skips:
                 continue
             primary = pins.get(stage_id, seat.get("route_id") or (SKIP_ROUTE_SENTINEL if seat["skipped"] else None))
-            if primary == SKIP_ROUTE_SENTINEL and stage_id in OPTIONAL_SKIPPABLE_ANALYSTS:
+            if (primary == SKIP_ROUTE_SENTINEL and stage_id in OPTIONAL_SKIPPABLE_ANALYSTS
+                    and plan["playbook_id"] == "council_decision"):
                 primary_routes[stage_id] = primary
                 continue
             chain = backups.get(stage_id, [
@@ -1009,6 +1040,9 @@ class ControlService:
             costs = plan.get("route_cost_modes", {})
             if primary in costs and routes[primary].cost_mode.value != costs[primary]:
                 raise ValueError(f"The billing mode for {stage_id} changed. Preview a new plan.")
+            if any(routes[rid].cost_mode != CostMode.SUBSCRIPTION_QUOTA
+                   or not self.engine.selector._is_eligible(routes[rid])[0] for rid in ordered_ids):
+                raise ValueError(f"Select currently available subscriptions for {stage_id}.")
             primary_routes[stage_id] = primary
             confirmed[stage_id] = ordered_ids
         return primary_routes, confirmed

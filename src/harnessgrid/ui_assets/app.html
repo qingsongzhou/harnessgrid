@@ -340,6 +340,29 @@
       position: fixed; right: 16px; bottom: 16px; background: var(--text-primary); color: var(--bg-surface);
       padding: 8px 13px; border-radius: 8px; font-size: 12px; display: none; z-index: 99; box-shadow: var(--shadow-md);
     }
+    .shell-card,#root {width:100%;max-width:696px;margin:auto;overflow-wrap:anywhere}
+    .v8 fieldset {border:none;padding:0;margin:0;min-width:0}
+    .v8 .line,.positions,.grid {display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin:9px 0}
+    .line b,.line small {margin-right:auto}
+    .v8 button,.v8 select,.v8 input,#settingsBtn {border:1px solid var(--border-strong);border-radius:9px;background:var(--bg-surface);color:var(--text-primary);padding:6px 9px;min-height:32px;max-width:100%;font:inherit}
+    .v8 button:not(:disabled):hover,.v8 [aria-pressed=true],.v8 [aria-expanded=true] {color:var(--accent);border-color:var(--accent);background:var(--accent-soft)}
+    .v8 .btn-primary {background:var(--accent);color:white;padding:8px 16px}
+    .v8 input,.v8 select,.v8 .grid label,.modes button {min-width:0;flex:1}
+    .v8 label input,.v8 label select {display:block;width:100%;margin-top:4px}
+    .v8 small {color:var(--text-secondary)}
+    .v8 .grid,.v8 .positions {display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
+    .v8 .positions {grid-template-columns:auto minmax(0,1fr) auto}
+    #flow,.columns.council-pills {display:flex;gap:7px;overflow-x:auto;scroll-snap-type:x proximity;margin:10px 0;flex-wrap:nowrap;padding:3px}
+    #flow .node,.columns .runrow {display:flex;flex:1 0 136px;min-width:132px;max-width:none;flex-direction:column;align-items:stretch;text-align:left;gap:7px;padding:10px;scroll-snap-align:start;white-space:nowrap;border-radius:12px;height:auto}
+    #flow .node>*,.columns .runrow>* {overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:block}
+    .node span,.runrow span {font-size:12px;color:var(--text-secondary)}
+    .node small,.runrow small {border-top:1px solid var(--border-hairline);padding-top:7px}
+    .columns .running {background:var(--accent-soft);color:var(--accent)}
+    .columns .complete small {color:var(--dot-green)}
+    .columns .waiting,.columns .switching {color:var(--dot-amber)}
+    .columns .invalid,.columns .failed {color:var(--dot-red)}
+    @media(max-width:540px){#go{flex:auto}.v8 .modes button{padding:5px 2px}.v8 .pad{padding:10px}}
+    @media(max-width:380px){.v8 .grid,.v8 .positions{grid-template-columns:minmax(0,1fr)}.v8 header{font-size:12px}}
   </style>
 </head>
 <body>
@@ -1004,7 +1027,7 @@
       updateCouncilCard(state.data);
     };
 
-    function startPolling(taskId, afterSeq, once = false) {
+    function startPolling(taskId, afterSeq, once = false, immediately = false) {
       stopPolling();
       const generation = pollGeneration;
       let seq = afterSeq || 0;
@@ -1035,7 +1058,7 @@
           if (res && res.ok) {
             failures = 0;
             seq = res.next_seq || seq;
-            const inline = state.data?.playbook_id === "council_decision" &&
+            const inline =
               ["run", "decision"].includes(state.view);
             const before = inline && councilSnapshot(state.data);
             if (state.data) {
@@ -1084,6 +1107,7 @@
       };
 
       if (once) return poll();
+      if (immediately) return scheduleNext(0);
       scheduleNext();
     }
 
@@ -1157,212 +1181,195 @@
     }
 
     // --- View 1: Inline Pre-run Plan Card ---
-    function planBackupsFor(stageId, primaryId) {
-      const original = state.data?.roster?.find(item => item.stage_id === stageId);
-      const routes = state.planBackups[stageId] || original?.fallback_route_ids || [];
-      return routes.filter(route => route !== primaryId);
+    // The draft is independent of the console snapshot and survives settings navigation.
+    let flowPlan, editing, historyStack = [], launchedPlan;
+    const cloneFlow = value => JSON.parse(JSON.stringify(value));
+    const localText = (zh,en) => state.lang === "zh" ? zh : en;
+    const routes = () => (state.data.available_models || []).filter(m => m.cost_mode === "subscription_quota");
+    const routeFor = id => routes().find(m => m.route_id === id);
+    const decisionIds = ["analyst_a","analyst_b","analyst_c","decision"];
+    const relayIds = ["ui_design","arch_design","implement","verify"];
+    const relayTitles = ["UI 交互设计","架构设计","研发实现","测试"];
+    function makeStep(id,title,index,source) {
+      const model = source ? routeFor(source.route_id) : routes()[index % routes().length];
+      return {id,title,role:source?.role_type, ids:[model?.route_id || "",
+        ...(source?.fallback_route_ids || []).filter(x => routeFor(x) && x !== model?.route_id)]};
     }
-
-    function renderPlanCard(d) {
-      const allRoster = d.roster || [];
-      const avail = d.available_models || [];
-      const channels = _groupChannels(avail);
-      const byRouteId = new Map(avail.map(m => [m.route_id, m]));
-      const isCouncil = d.playbook_id === "council_decision";
-      const rosterById = new Map(allRoster.map(r => [r.stage_id, r]));
-      const cInitSkipped = Boolean(rosterById.get("analyst_c") && rosterById.get("analyst_c").skipped);
-
-      const effectiveRoute = (stageId) => {
-        const pinId = state.planPins[stageId];
-        if (pinId && pinId !== SKIP_SENTINEL && byRouteId.has(pinId)) {
-          return Object.assign({}, byRouteId.get(pinId), { _pinned: true });
-        }
-        const item = rosterById.get(stageId);
-        if (item && item.route_id && byRouteId.has(item.route_id)) {
-          return Object.assign({}, byRouteId.get(item.route_id), { _pinned: item.selection_mode === "pinned" });
-        }
-        return null;
-      };
-      const firstBackup = (stageId, route) => {
-        const id = planBackupsFor(stageId, route?.route_id)[0];
-        const backup = byRouteId.get(id);
-        return backup ? t("firstBackup", { model: _channelShort(backup) + " · " + backup.model }) : t("primaryOnly");
-      };
-      const modCount = new Set([...Object.keys(state.planPins), ...Object.keys(state.planBackups)]).size
-        + (state.planSkipC !== cInitSkipped ? 1 : 0);
-      const edSeat = state.editingPlanSeat;
-      const edEff = edSeat ? effectiveRoute(edSeat) : null;
-      const backups = edSeat ? planBackupsFor(edSeat, edEff?.route_id) : [];
-      const backupOptions = avail.filter(m => m.cost_mode === "subscription_quota"
-        && m.route_id !== edEff?.route_id && !backups.includes(m.route_id));
-      const missingPrimary = allRoster.some(item => {
-        if (isCouncil && item.stage_id === "analyst_c") return !state.planSkipC && !effectiveRoute(item.stage_id);
-        return !item.skipped && !effectiveRoute(item.stage_id);
+    function preset(mode,parallel=false,source=null) {
+      const council = mode === "council";
+      const ids = council ? decisionIds : parallel ? ["step_1","step_2"] : relayIds;
+      const rows = source?.roster || ids.map(stage_id=>({stage_id}));
+      const items = rows.filter(row=>!row.skipped).map((row,i)=>{
+        const id = row.stage_id;
+        const title = council ? (id === "decision" ? "审核汇总" : "独立决策") :
+          row.title && row.title !== id ? row.title : parallel ? "独立输出 "+(i+1) : relayTitles[relayIds.indexOf(id)] || id;
+        return makeStep(id,title,i,source && row);
       });
-      const selChKey = (edSeat && state.planChannelOverride[edSeat])
-        || (edEff ? _channelKey(edEff) : (channels[0] ? channels[0].key : ""));
-      const activeCh = channels.find(c => c.key === selChKey) || channels[0] || null;
-      const chRoutes = activeCh ? activeCh.routes : [];
-      const dupModels = new Set();
-      const seenM = new Set();
-      for (const r of chRoutes) { if (seenM.has(r.model)) dupModels.add(r.model); seenM.add(r.model); }
-
-      let bodyHtml = "";
-      if (isCouncil) {
-        const skipC = state.planSkipC;
-        bodyHtml = `
-          <div class="hdr" style="margin-bottom:8px;">
-            <div class="topo-label" style="margin-bottom:0;">${esc(skipC ? t("parallelBlind2") : t("parallelBlind3"))}</div>
-            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-              <div class="mini-seg">
-                <button class="${skipC ? "active" : ""}" onclick="window._planSetSkipC(true)">${esc(t("seats2"))}</button>
-                <button class="${!skipC ? "active" : ""}" onclick="window._planSetSkipC(false)">${esc(t("seats3"))}</button>
-              </div>
-              <button class="btn-tertiary" style="height:24px;font-size:11px;" onclick="window._planApplyLightPreset()">${esc(t("lightPreset"))}</button>
-            </div>
-          </div>
-          <div class="parallel-grid">
-            ${["analyst_a", "analyst_b"].map(k => {
-              const eff = effectiveRoute(k);
-              return renderSeatCard({
-                label: seatLabel(k), routeObj: eff, isSelected: edSeat === k,
-                firstBackup: firstBackup(k, eff),
-                onClick: `window._planSeat('${k}')`,
-                extraRight: eff && eff._pinned ? `<span class="pin-badge">${esc(t("pinnedShort"))}</span>` : `<span class="auto-badge">${esc(t("autoShort"))}</span>`,
-              });
-            }).join("")}
-            ${skipC ? `
-              <button class="ghost-seat" onclick="window._planSetSkipC(false)">
-                <span style="font-size:12.5px;font-weight:600;">${esc(t("restoreC"))}</span>
-                <span style="font-size:11px;">${esc(t("restoreCSub"))}</span>
-              </button>` : (() => {
-              const eff = effectiveRoute("analyst_c");
-              return renderSeatCard({
-                label: seatLabel("analyst_c"), routeObj: eff, isSelected: edSeat === "analyst_c",
-                firstBackup: firstBackup("analyst_c", eff),
-                onClick: `window._planSeat('analyst_c')`,
-                extraRight: eff && eff._pinned ? `<span class="pin-badge">${esc(t("pinnedShort"))}</span>` : `<span class="auto-badge">${esc(t("autoShort"))}</span>`,
-              });
-            })()}
-          </div>
-          <div class="fanin-connector">${esc(skipC ? t("fanin2") : t("fanin3"))}</div>
-          ${(() => {
-            const eff = effectiveRoute("decision");
-            return renderSeatCard({
-              label: seatLabel("decision"), routeObj: eff, isSelected: edSeat === "decision",
-              firstBackup: firstBackup("decision", eff),
-              onClick: `window._planSeat('decision')`, isSynthesis: true,
-              extraRight: eff && eff._pinned ? `<span class="pin-badge">${esc(t("pinnedLong"))}</span>` : `<span class="auto-badge">${esc(t("autoLong"))}</span>`,
-            });
-          })()}`;
-      } else {
-        const activeStages = allRoster.filter(r => !r.skipped);
-        bodyHtml = `
-          <div class="topo-label">${esc(t("serialFlow"))}</div>
-          <div class="${activeStages.length === 3 ? "pipeline-grid" : "parallel-grid"}">
-            ${activeStages.map((item, idx) => {
-              const eff = effectiveRoute(item.stage_id);
-              const card = renderSeatCard({
-                label: seatLabel(item.stage_id), routeObj: eff, isSelected: edSeat === item.stage_id,
-                firstBackup: firstBackup(item.stage_id, eff),
-                onClick: `window._planSeat('${esc(item.stage_id)}')`,
-                extraRight: eff && eff._pinned ? `<span class="pin-badge">${esc(t("pinnedShort"))}</span>` : `<span class="auto-badge">${esc(t("autoShort"))}</span>`,
-              });
-              return (activeStages.length === 3 && idx < activeStages.length - 1) ? card + `<div class="pipe-arrow">→</div>` : card;
-            }).join("")}
-          </div>`;
+      return {mode,parallel,items,title:source?.workflow_title || ""};
+    }
+    function changeFlow(action) {
+      if (state.planExecuting) return;
+      historyStack.push(cloneFlow(flowPlan));
+      if (historyStack.length>60) historyStack.shift();
+      editing=null;
+      action();
+      render();
+    }
+    window._mode = (mode,parallel=false)=>{
+      if(flowPlan.mode===mode && flowPlan.parallel===parallel) return;
+      changeFlow(()=>flowPlan=preset(mode,parallel));
+    };
+    window._undoFlow = ()=>{editing=null; flowPlan=historyStack.pop(); render(); showToast(localText("已恢复上一次配置","Restored"));};
+    window._planSetSkipC = skip=>changeFlow(()=>{
+      const p=flowPlan;
+      if(skip && p.items.length===4) p.extraC=p.items.splice(2,1)[0];
+      if(!skip && p.items.length===3) p.items.splice(2,0,p.extraC || makeStep("analyst_c","独立决策",2));
+    });
+    window._planApplyLightPreset = ()=>{
+      flowPlan ||= preset("council");
+      changeFlow(()=>{
+      const p=flowPlan;
+      if(p.items.length===4) p.extraC=p.items.splice(2,1)[0];
+      const used=new Set();
+      p.items.forEach(s=>{
+        const score=m=>Number(used.has(m.account_id))*10 +
+          (s.id==="decision" ? Number(m.tier!=="flagship") : ["economy_fast","balanced","flagship"].indexOf(m.tier));
+        const best=routes().sort((a,b)=>score(a)-score(b))[0];
+        if(best){used.add(best.account_id); s.ids=[best.route_id];}
+      });
+      state.planPins=Object.fromEntries(p.items.map(s=>[s.id,s.ids[0]]));
+      state.planSkipC=true;
+      });
+    };
+    function library() {
+      try {return JSON.parse(localStorage.getItem("hgrid_flows_v8") || "[]");} catch {return [];}
+    }
+    window._saveFlow = ()=>{
+      const name=document.getElementById("flowName").value.trim();
+      if(!name) return document.getElementById("flowName").focus();
+      const saved={...flowPlan,title:name,mode:"custom"};
+      try {
+        localStorage.setItem("hgrid_flows_v8",JSON.stringify([saved,...library().filter(f=>f.title!==name)]));
+        render(); showToast(localText("已保存到我的流程","Saved locally"));
+      } catch {showToast(localText("宿主未开放本地存储","Local storage unavailable"));}
+    };
+    window._loadFlow = i=>changeFlow(()=>{
+      const saved=library()[i];
+      flowPlan={...saved,items:saved.items.map((item,n)=>{
+        const ids=item.ids.filter(routeFor);
+        if(!routeFor(item.ids[0])) ids.unshift(routes()[0]?.route_id || "");
+        return {...item,id:"step_"+(n+1),ids:[...new Set(ids)]};
+      })};
+      showToast(localText("请核对订阅与候补，不可用路线已调整","Review subscriptions and backups"));
+    });
+    window._editStep = i=>{
+      const items=flowPlan.items;
+      let n=1;
+      while(items.some(s=>s.id==="new_"+n)) n++;
+      editing=editing?.index===i ? null : {index:i,dest:i,step:cloneFlow(items[i] || makeStep("new_"+n,"",i))};
+      render();
+      document.getElementById("stepName")?.focus();
+    };
+    window._closeStep = ()=>{editing=null;render();};
+    window._commitStep = remove=>{
+      const {index,dest,step}=editing;
+      if(!remove && !step.title.trim()){
+        document.getElementById("stepName").focus();
+        return showToast(localText("请先填写环节名称","Enter a stage name"));
       }
-
-      return `
-        <div class="shell-card">
-          <div class="card">
-            <div class="pad">
-              <div class="hdr" style="margin-bottom:12px;">
-                <div style="display:flex;align-items:center;gap:8px;font-weight:600;flex-wrap:wrap;">
-                  <span class="dot dot-green"></span>
-                  <span>${esc(t("planTitle"))}</span>
-                  ${modCount ? `<span class="pin-badge">${esc(t("tweakedBadge", { n: modCount }))}</span>` : ""}
-                </div>
-                <div style="display:flex;align-items:center;gap:6px;">
-                  ${renderLangButton()}
-                  <button class="btn-primary" ${state.planExecuting || missingPrimary ? "disabled" : ""} onclick="window._planExecute('${esc(d.plan_id)}')">
-                    ${esc(state.planExecuting ? t("launching") : t("runNow"))}
-                  </button>
-                </div>
-              </div>
-
-              ${bodyHtml}
-
-              ${edSeat ? `
-                <div class="inline-editor">
-                  <div class="hdr" style="margin-bottom:9px;">
-                    <strong style="font-size:12.5px;">${esc(t("singleTweakTitle", { seat: seatLabel(edSeat) }))}</strong>
-                    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                      ${isCouncil && edSeat === "analyst_c" ? `
-                        <button class="btn-danger-ghost" onclick="window._planSetSkipC(true)">${esc(t("removeCBtn"))}</button>` : ""}
-                      <span style="font-size:11px;color:var(--text-muted);">${esc(t("singleTweakHint"))}</span>
-                    </div>
-                  </div>
-                  <div class="ed-row">
-                    <span class="ed-label">${esc(t("channelLabel"))}</span>
-                    <div class="ch-pills">
-                      ${channels.map(ch => `
-                        <button class="ch-pill ${activeCh && activeCh.key === ch.key ? "active" : ""}" onclick="window._planSetChannel('${esc(edSeat)}','${esc(ch.key)}')" title="${esc(ch.full)}">
-                          <span class="dot ${ch.dot}"></span>
-                          <span>${esc(ch.short)}</span>
-                          ${ch.metered ? `<span class="billing-chip">${esc(t("metered"))}</span>` : ""}
-                          <span class="cnt">${ch.routes.length}</span>
-                        </button>`).join("")}
-                    </div>
-                  </div>
-                  <div class="ed-row" style="margin-bottom:0;">
-                    <span class="ed-label">${esc(t("modelLabel"))}</span>
-                    <select class="clean" aria-label="${esc(t("modelLabel"))}" onchange="window._planSetRoute('${esc(edSeat)}', this.value)">
-                      ${!edEff ? '<option value="" selected disabled>—</option>' : ""}
-                      ${chRoutes.map(m => {
-                        const extra = dupModels.has(m.model) ? ` · ${m.node}` : "";
-                        const isSel = !!(edEff && edEff.route_id === m.route_id);
-                        return `<option value="${esc(m.route_id)}" ${isSel ? "selected" : ""}>${esc(m.model)} (${esc(m.family)}${esc(extra)})</option>`;
-                      }).join("")}
-                    </select>
-                    <button class="btn-secondary" onclick="window._planCloseSeat()">${esc(t("doneBtn"))}</button>
-                  </div>
-                  <div class="fb-box" style="margin-top:11px;">
-                    <div class="hdr" style="margin-bottom:6px;">
-                      <strong style="font-size:12px;">${esc(t("backupOrder"))}</strong>
-                      ${backups.length ? `<button class="btn-tertiary" style="height:24px;font-size:11.5px;" onclick="window._planPrimaryOnly('${esc(edSeat)}')">${esc(t("usePrimaryOnlyBtn"))}</button>` : ""}
-                    </div>
-                    ${backups.length ? backups.map((id, index) => {
-                      const model = byRouteId.get(id);
-                      return `<div class="fb-row">
-                        <span><span class="mono" style="color:var(--text-muted);margin-right:6px;">${index + 1}.</span>${esc(model ? _channelShort(model) + " · " + model.model : id)}</span>
-                        <span style="display:inline-flex;align-items:center;gap:2px;">
-                          <button class="icon-btn" aria-label="${esc(t("backupUp"))}" ${index === 0 ? "disabled" : ""} onclick="window._planEditBackup('${esc(edSeat)}', ${index}, -1)">↑</button>
-                          <button class="icon-btn" aria-label="${esc(t("backupDown"))}" ${index === backups.length - 1 ? "disabled" : ""} onclick="window._planEditBackup('${esc(edSeat)}', ${index}, 1)">↓</button>
-                          <button class="icon-btn" aria-label="${esc(t("backupRemove"))}" onclick="window._planEditBackup('${esc(edSeat)}', ${index}, 0)">×</button>
-                        </span>
-                      </div>`;
-                    }).join("") : `<div style="font-size:12px;color:var(--text-muted);padding:4px 0;">${esc(t("primaryOnly"))}</div>`}
-                    ${backups.length < 4 && backupOptions.length ? `
-                      <div style="margin-top:8px;">
-                        <select class="clean" style="width:100%;" aria-label="${esc(t("addFb"))}" onchange="window._planAddBackup('${esc(edSeat)}', this.value)">
-                          <option value="" selected disabled>${esc(t("addFb"))}</option>
-                          ${backupOptions.map(m => `<option value="${esc(m.route_id)}">${esc(_channelShort(m) + " · " + m.model)}</option>`).join("")}
-                        </select>
-                      </div>` : ""}
-                  </div>
-                </div>` : ""}
-            </div>
-
-            <div class="ftr">
-              <span style="font-size:11.5px;color:var(--text-muted);">${esc(t("planFooterHint"))} · ${esc(d.prefer_subscription_over_metered ? t("subFirst") : t("freeOrder"))}</span>
-              ${modCount ? `<button class="btn-tertiary" onclick="window._planReset()">${esc(t("resetDefault"))}</button>` : ""}
-            </div>
-          </div>
-        </div>`;
+      changeFlow(()=>{
+        flowPlan.items.splice(index,1);
+        if(!remove) flowPlan.items.splice(dest,0,step);
+      });
+      document.querySelectorAll("#flow .node")[Math.min(dest,flowPlan.items.length-1)]?.focus();
+    };
+    window._pickRoute = (i,id)=>{
+      const ids=editing.step.ids, other=ids.indexOf(id);
+      if(other!==-1) ids[other]=ids[i];
+      ids[i]=id;
+      render();
+    };
+    window._pickChannel = (i,key)=>{
+      const choices=routes().filter(m=>_channelKey(m)===key);
+      window._pickRoute(i,(choices.find(m=>!editing.step.ids.includes(m.route_id)) || choices[0]).route_id);
+    };
+    window._planPrimaryOnly = ()=>{editing.step.ids.splice(1);render();};
+    window._planAddBackup = ()=>{editing.step.ids.push(routes().find(m=>!editing.step.ids.includes(m.route_id)).route_id);render();};
+    window._planEditBackup = (i,dir)=>{
+      const ids=editing.step.ids;
+      if(!dir) ids.splice(i,1);
+      else [ids[i],ids[i+dir]]=[ids[i+dir],ids[i]];
+      render();
+    };
+    function routePicker(id,i) {
+      const current=routeFor(id), key=_channelKey(current);
+      const channels=[...new Map(routes().map(m=>[_channelKey(m),m])).values()];
+      const option=(v,text,selected)=>`<option value="${esc(v)}" ${selected?"selected":""}>${esc(text)}</option>`;
+      return `<div class="grid"><label>${localText("订阅","Subscription")}
+        <select onchange="_pickChannel(${i},this.value)">${current?"":option("","—",true)}
+        ${channels.map(m=>option(_channelKey(m),_channelFull(m),_channelKey(m)===key)).join("")}</select></label>
+        <label>${localText("模型","Model")}<select onchange="_pickRoute(${i},this.value)">
+        ${routes().filter(m=>_channelKey(m)===key).map(m=>option(m.route_id,m.model,m.route_id===id)).join("")}</select></label></div>`;
+    }
+    function flowEditor(p) {
+      const {index,dest,step}=editing, ids=step.ids, council=p.mode==="council";
+      const rest=p.items.filter((_,i)=>i!==index);
+      const old=index<p.items.length, L=localText;
+      return `<div id="modal" class="inline-editor">
+        ${council?"":`<label>${L("环节名称","Stage name")}<input id="stepName" maxlength="80" value="${esc(step.title)}" oninput="editing.step.title=this.value;delete editing.step.role"></label>`}
+        ${!council&&!p.parallel&&rest.length?`<div class="positions">
+          <button onclick="editing.dest=0;render()">${L("放最前","First")}</button>
+          <select aria-label="环节位置" onchange="editing.dest=+this.value">
+          ${Array.from({length:rest.length+1},(_,n)=>`<option value="${n}" ${dest===n?"selected":""}>${n+1} · ${n?L("在「","After "):L("在「","Before ")}${esc(rest[n?n-1:0].title)}${L(n?"」之后":"」之前","")}</option>`).join("")}</select>
+          <button onclick="editing.dest=${rest.length};render()">${L("放最后","Last")}</button></div>`:""}
+        <div class="line"><b>${L("主选","Primary")}</b><button onclick="_planPrimaryOnly()">${L("仅用主模型","Primary only")}</button></div>
+        ${routePicker(ids[0],0)}
+        ${ids.slice(1).map((id,n)=>`<div class="line"><b>${L("候补","Backup")} ${n+1}</b>
+          <button ${!n?"disabled":""} onclick="_planEditBackup(${n+1},-1)">↑</button>
+          <button ${n===ids.length-2?"disabled":""} onclick="_planEditBackup(${n+1},1)">↓</button>
+          <button onclick="_planEditBackup(${n+1},0)">${L("移除","Remove")}</button></div>${routePicker(id,n+1)}`).join("")}
+        <div class="line">${ids.length<5&&routes().some(m=>!ids.includes(m.route_id))?`<button onclick="_planAddBackup()">＋ ${L("添加候补","Backup")}</button>`:""}
+        ${council&&step.id==="analyst_c"?`<button onclick="_planSetSkipC(true)">${L("去掉该评审","Remove C")}</button>`:""}
+        ${!council&&old&&rest.length?`<button onclick="_commitStep(true)">${L("删除环节","Delete")}</button>`:""}
+        <button onclick="_closeStep()">${L("取消","Cancel")}</button><button class="btn-primary" onclick="_commitStep(false)">${L("保存","Save")}</button></div></div>`;
+    }
+    function renderPlanCard(d) {
+      if(!flowPlan) flowPlan=preset(d.workflow_mode || (d.playbook_id==="council_decision"?"council":"relay"),!!d.parallel,d);
+      const p=flowPlan, council=p.mode==="council", custom=p.mode==="custom", count=p.items.length, L=localText;
+      const toggle=(text,active,action)=>`<button aria-pressed="${active}" onclick="${action}">${text}</button>`;
+      const invalid=!count||p.items.some(s=>!routeFor(s.ids[0])||s.ids.some(id=>!routeFor(id)));
+      return `<div class="shell-card"><div class="card v8"><div class="pad">
+        <header class="line"><b>HarnessGrid</b>${renderLangButton()}</header>
+        <fieldset ${state.planExecuting?"disabled":""}>
+        <div class="line modes">${toggle(L("并行决策","Council"),council,"_mode('council')")}
+        ${toggle(L("接力实现","Relay"),p.mode==="relay","_mode('relay')")}
+        ${toggle(L("自定义","Custom"),custom,"_mode('custom',true)")}</div>
+        <div class="line">
+        ${council?`${L("独立评审","Reviews")} ${toggle(L("2 人","2"),count===3,"_planSetSkipC(true)")}
+        ${toggle(L("3 人","3"),count===4,"_planSetSkipC(false)")} + 1 ${L("审核","synthesis")}
+        <button onclick="_planApplyLightPreset()">⚡ ${L("轻量省流","Light")}</button>`:""}
+        ${custom?toggle(L("同时进行","Parallel"),p.parallel,"_mode('custom',true)")+toggle(L("依次接力","Sequential"),!p.parallel,"_mode('custom')"):""}
+        ${!council&&count<(p.parallel?2:12)?`<button onclick="_editStep(${count})">＋ ${p.parallel?L("第二个模型","Second model"):L("添加环节","Stage")}</button>`:""}
+        ${p.parallel&&!council&&count===2?`<button onclick="changeFlow(()=>flowPlan.items.pop())">${L("保留一个模型","Keep one")}</button>`:""}
+        ${historyStack.length?`<button onclick="_undoFlow()">↶ ${L("撤销","Undo")}</button>`:""}</div>
+        ${custom&&library().length?`<div class="line">${L("我的流程","My workflows")} ${library().map((f,i)=>`<button onclick="_loadFlow(${i})">${esc(f.title)}</button>`).join("")}</div>`:""}
+        <small>${council?L("独立判断后集中审核 · 只读","Independent reviews · Read only"):p.parallel?L("分别输出结果 · 只读","Separate outputs · Read only"):L("按顺序交接，每一步都能看到上一步的成果。","Each stage receives prior outputs.")}</small>
+        <div id="flow">${p.items.map((s,i)=>{
+          const m=routeFor(s.ids[0]), backup=routeFor(s.ids[1]);
+          const label=m?_channelFull(m):L("请选择订阅","Select subscription");
+          return `<button class="node" aria-expanded="${editing?.index===i}" onclick="_editStep(${i})">
+            <b title="${esc(s.title)}">${council?String.fromCharCode(65+i):i+1} · ${esc(s.title)}</b>
+            <span title="${esc(label)}">● ${esc(label)}</span><strong title="${esc(m?.model)}">${esc(m?.model || "—")}</strong>
+            <small class="seat-backup">${backup?L("候补","Backup")+" "+(s.ids.length-1)+" · "+esc(backup.model):L("仅用主模型","Primary only")} ⌄</small></button>`;
+        }).join("")}</div>
+        ${editing?flowEditor(p):""}
+        ${!council?`<div class="line"><input id="flowName" maxlength="80" placeholder="${L("流程名称","Name")}" value="${esc(p.title)}" oninput="flowPlan.title=this.value">
+          <button ${editing?"disabled":""} onclick="_saveFlow()">${L("另存为自定义流程","Save as custom")}</button></div>`:""}
+        <div class="line"><small>✓ ${L("仅用订阅额度 · 按候补顺序切换","Subscriptions only · Ordered backups")}</small>
+        <button id="go" class="btn-primary" ${editing||invalid?"disabled":""} onclick="_planExecute(state.data.plan_id)">${L("确认并开始","Confirm and start")} →</button></div>
+        </fieldset></div></div></div>`;
     }
 
-    // --- View 2: Inline Running / Decision Card ---
     function councilSnapshot(d) {
       return JSON.stringify([d.status, d.council_progress, d.council_decision_summary,
         state.detailsOpen && d.events, state.detailsOpen && d.artifacts_manifest]);
@@ -1388,7 +1395,7 @@
             if (node.classList.contains("council-bar-fill")) {
               target.className = node.className;
               target.style.width = node.style.width;
-            } else if (target.innerHTML !== node.innerHTML) target.replaceChildren(...node.childNodes);
+            } else {target.className=node.className; if(target.innerHTML!==node.innerHTML) target.replaceChildren(...node.childNodes);}
           });
         } else {
           const top = current.scrollTop;
@@ -1403,41 +1410,53 @@
 
     function renderCouncilCard(d) {
       const progress = d.council_progress || {};
-      const planned = (d.roster || []).filter(item => !item.skipped);
+      const council=d.playbook_id==="council_decision";
+      const planned = (d.roster || progress.roster || []).filter(item => !item.skipped);
       const seats = progress.seats?.length ? progress.seats :
         planned.map(item => ({ stage_id: item.stage_id, state: "pending" }));
-      const seatRow = seat => {
-        const id = seat.stage_id;
-        const model = progress.models?.[id] || planned.find(item => item.stage_id === id)?.model || "—";
-        const backup = progress.switched?.includes(id) ? (state.lang === "zh" ? "替补 · " : "Backup · ") : "";
-        const letter = id === "decision" ? "D" : id.slice(-1).toUpperCase();
-        return `<span class="council-pill" aria-label="${esc(seatLabel(id))}">
-          <span class="dot ${seatDotCls(seat.state)}"></span><b>${esc(letter)}</b>
-          <span class="council-model" title="${esc(model)}">${esc(backup + model)}</span>
-          <span>${esc(seatStateText(seat))}</span></span>`;
+      const stageName=id=>council ? (id==="decision"?localText("审核汇总","Synthesis"):localText("独立决策","Review")) :
+        planned.find(r=>r.stage_id===id)?.title || id;
+      const subscription = (id,a) => {
+        const account=progress.subscriptions?.[id];
+        return account && a?.channel===account
+          ? account : [a?.channel,account].filter(Boolean).join(" / ");
+      };
+      const seatRow = (seat,i) => {
+        const id=seat.stage_id, a=progress.assignments?.[id], r=planned.find(item=>item.stage_id===id);
+        const model=a?.model || progress.models?.[id] || r?.model || "—";
+        const channel=subscription(id,a) || r?.channel_label || (r?.account_id?_channelFull(r):"—");
+        const backup=a?.priority?localText(" · 替补 "," · Backup ")+Number(a.priority):
+          progress.switched?.includes(id)?localText(" · 替补"," · Backup"):"";
+        const label=council?String.fromCharCode(65+i):i+1;
+        return `<div class="council-pill runrow ${esc(seat.state)}">
+          <b title="${esc(stageName(id))}">${label} · ${esc(stageName(id))}</b>
+          <span title="${esc(channel)}">● ${esc(channel)}</span>
+          <strong title="${esc(model)}">${esc(model)}</strong>
+          <small>${esc(!council && seat.state==="pending"?localText("等待交接","Pending"):seatStateText(seat))}${backup}</small></div>`;
       };
       const total = progress.total_reviews || (d.roster || []).filter(item =>
         !item.skipped && item.stage_id.startsWith("analyst_")).length;
       const completed = progress.completed_reviews || 0;
+      const done=seats.filter(s=>s.state==="complete").length;
       const waiting = d.status === "waiting_quota";
       const failed = d.status === "failed";
       const finished = ["ready_to_apply", "completed", "applied", "rolled_back"].includes(d.status);
       const zh = state.lang === "zh";
-      const attribution = seats.map(seat => {
+      const attribution = seats.map((seat,i) => {
         const a = progress.assignments?.[seat.stage_id];
         if (!a || seat.state !== "complete") return "";
         const order = a.priority == null ? "—" : a.priority === 0 ? (zh ? "主选" : "Primary")
-          : (zh ? "第 " + a.priority + " 替补" : "Backup " + a.priority);
+          : (zh ? "第 " + Number(a.priority) + " 替补" : "Backup " + Number(a.priority));
         const evidence = a.observed ? (zh ? "已观测" : "observed") : (zh ? "请求值" : "requested");
-        return `<div>${esc(seatLabel(seat.stage_id))} · ${esc(order)} · ${esc(a.model)}
-          (${evidence}) · ${esc(a.channel || "—")}${a.cost_mode === "metered_api" ? " · " + esc(t("metered")) : ""}</div>`;
+        return `<div>${i+1} · ${esc(stageName(seat.stage_id))} · ${esc(order)} · ${esc(a.model)}
+          (${evidence}) · ${esc(subscription(seat.stage_id,a) || "—")}${a.cost_mode === "metered_api" ? " · " + esc(t("metered")) : ""}</div>`;
       }).join("");
       const summarizing = seats.some(seat => seat.stage_id === "decision" && seat.state === "running");
       const heading = finished ? "councilComplete" : failed ? "councilFailed" : waiting
         ? "councilWaiting" : summarizing ? "councilSynthesis" : "councilWorking";
       const dotCls = finished ? "dot-green" : failed ? "dot-red" : waiting ? "dot-amber" : "dot-blue";
       const barCls = finished ? "done" : failed ? "err" : waiting ? "warn" : "";
-      const pct = finished ? 100 : Math.round(100 * completed / (total + 1));
+      const pct = Math.round(100 * done / Math.max(1,seats.length));
       const retryTime = progress.next_wakeup_at && new Date(progress.next_wakeup_at);
       const waitingSeats = seats.filter(item => item.state === "waiting").map(item => seatLabel(item.stage_id));
       const invalidSeats = seats.filter(seat => seat.state === "invalid");
@@ -1445,7 +1464,8 @@
         .replace(/^#{1,6}\s+/gm, "").replace(/\*\*/g, "");
       const artifacts = d.artifacts_manifest || [];
       const known = new Set(artifacts.map(item => item.artifact));
-      const tabs = ["decision", "analyst_a", "analyst_b", "analyst_c"].filter(id => known.has(id));
+      const tabs = council?["decision","analyst_a","analyst_b","analyst_c"].filter(id=>known.has(id)):
+        [...known].filter(id=>/^(proof|stage_[a-z0-9_]+)$/.test(id)).concat(finished?["diff_summary"]:[]);
       const taskId = d.task_id;
       const activeArt = tabs.includes(state.activeArtifact) ? state.activeArtifact : (tabs[0] || "decision");
       const body = state.artifactCache[taskId + ":" + activeArt];
@@ -1479,22 +1499,19 @@
               <div class="hdr">
                 <div class="section-title" data-part="heading">
                   <span class="dot ${dotCls}"></span>
-                  <span>${esc(t(heading))}</span>
+                  <span>HarnessGrid · ${esc(council?t(heading):finished?localText("全部完成","Complete"):failed?localText("未完成","Failed"):waiting?localText("等待额度","Waiting"):localText("正在执行","Running"))}</span>
                 </div>
                 ${renderLangButton()}
               </div>
               <div aria-live="polite">
                 <div data-part="progress">
-                ${total ? `
-                  <div class="council-bar"><div class="council-bar-fill ${barCls}" style="width:${pct}%"></div></div>
-                  <div class="council-count" style="font-size:12.5px;color:var(--text-secondary);">${esc(t("councilProgress", { done: completed, total }))}</div>
-                ` : ""}
-                ${seats.length ? `
-                  <div class="council-pills">
-                    ${seats.map(seatRow).join("")}
-                  </div>` : ""}
+                <div class="council-pills columns">${seats.map(seatRow).join("")}</div>
+                <div class="council-count">${zh?"已完成":"Completed"} ${done} / ${seats.length}
+                  ${council?" · "+esc(t("councilProgress",{done:completed,total})):""}</div>
+                <div class="council-bar"><div class="council-bar-fill ${barCls}" style="width:${pct}%"></div></div>
                 </div>
                 <div data-part="notices">
+                ${(d.events||[]).filter(e=>/fail|timeout|invalid|waiting|repair/.test(e.event_type)).slice(-3).map(e=>`<div class="council-notice">${esc(e.user_message)}</div>`).join("")}
                 ${waiting ? `
                   <div class="council-notice">
                     ${waitingSeats.length ? `<div>${esc(t("waitingSeats", { seats: waitingSeats.join(" · ") }))}</div>` : ""}
@@ -1505,11 +1522,18 @@
                   <div class="council-notice">${esc(t("invalidReview", { seat: seatLabel(seat.stage_id) }))}</div>
                 `).join("")}
                 ${finished ? `<div class="council-summary">${esc(summary || t("summaryPending"))}</div>` : ""}
-                ${finished || failed ? `<div style="overflow-wrap:anywhere;font-size:12px">${attribution}</div>` : ""}
+                ${finished || failed ? `<div style="overflow-wrap:anywhere;font-size:12px">${attribution}
+                  <small>${localText("用模依据适配器观测或调度记录，候补按确认顺序编号。","Based on adapter observations or requests.")}</small></div>` : ""}
+                ${progress.files?.length?`<pre class="code">${esc(progress.files.join("\n"))}</pre>`:""}
                 </div>
               </div>
               <div style="margin-top:8px;">
-                <span data-part="controls">${finished || failed ? "" : state.pollTimer
+                <span data-part="controls">
+                  ${launchedPlan && (failed||waiting||finished&&council)?`<button class="btn-secondary" onclick="_replan()">${finished?localText("反馈再议","Revisit"):localText("重新配置","Reconfigure")}</button>`:""}
+                  ${launchedPlan&&finished&&council?`<button class="btn-primary" onclick="_replan(true)">${localText("交给接力实现","Hand off to relay")} →</button>`:""}
+                  ${!council&&progress.files?.length&&d.status==="ready_to_apply"?`<button class="btn-primary" onclick="_taskAct('apply',state.data.task_id)">${esc(t("applyBtn"))}</button>`:""}
+                  ${d.status==="applied"?`<button class="btn-secondary" onclick="_taskAct('rollback',state.data.task_id)">${esc(t("rollbackBtn"))}</button>`:""}
+                  ${finished || failed ? "" : state.pollTimer
                   ? `<button class="btn-tertiary" onclick="window._toggleLive()">${zh ? "暂停刷新" : "Pause updates"}</button>`
                   : `<button class="btn-tertiary" onclick="window._refreshProgress()">${zh ? "刷新进度" : "Refresh"}</button>
                      <button class="btn-tertiary" onclick="window._toggleLive()">${zh ? "开启实时更新" : "Live updates"}</button>`}</span>
@@ -1537,67 +1561,21 @@
     }
 
     function renderInlineCard(d) {
-      if (d.playbook_id === "council_decision") return renderCouncilCard(d);
-      const taskId = d.task_id || (d.task && d.task.task_id) || "unknown";
-      const status = d.status || (d.task && d.task.status) || "running";
-      const roster = (d.roster || []).filter(r => !r.skipped);
-      const dotCls = status === "failed" ? "dot-red" : (status === "running" ? "dot-blue" : "dot-green");
-      const canMsg = Boolean(bridge.hostCapabilities && bridge.hostCapabilities.message);
-      const artKey = taskId + ":" + state.activeArtifact;
-      const artBody = state.artifactCache[artKey] || d.council_decision_summary || d.headline || t("clickTabLoad");
-      const recentEvents = (d.events || []).slice(-8);
-
-      return `
-        <div class="shell-card">
-          <div class="card">
-            <div class="pad">
-              <div class="hdr" style="margin-bottom:10px;">
-                <div style="display:flex;align-items:center;gap:8px;font-weight:600;">
-                  <span class="dot ${dotCls}"></span>
-                  <span>${esc(d.playbook_id || "HarnessGrid")} · <span class="mono">${esc(taskId)}</span></span>
-                </div>
-                <div style="display:flex;align-items:center;gap:6px;">
-                  ${renderLangButton()}
-                  <span style="font-size:12px;color:var(--text-secondary);">${esc(status)}</span>
-                </div>
-              </div>
-              ${roster.length ? `
-                <div class="parallel-grid" style="margin-bottom:10px;">
-                  ${roster.map(r => `
-                    <div class="seat-card" style="cursor:default;">
-                      <div class="seat-top">
-                        <span class="seat-name">${esc(seatLabel(r.stage_id))}</span>
-                        ${renderChannelBadge(r)}
-                      </div>
-                      <div class="seat-model">${esc(r.model)}</div>
-                    </div>`).join("")}
-                </div>` : ""}
-              ${recentEvents.length ? `
-                <div role="log" style="margin-bottom:10px;">
-                  ${recentEvents.map(ev => `
-                    <div style="padding:4px 0;border-bottom:1px solid var(--border-hairline);font-size:12px;">
-                      <span class="mono" style="color:var(--text-muted);">#${esc(ev.seq)}</span> ${esc(ev.user_message)}
-                    </div>`).join("")}
-                </div>` : ""}
-              <div class="utabs">
-                ${((d.artifacts_manifest || []).map(item => item.artifact).filter(Boolean).length
-                  ? (d.artifacts_manifest || []).map(item => item.artifact).filter(Boolean)
-                  : ["proof", "deliverables"]).map(a => `
-                  <button class="utab ${state.activeArtifact === a ? "active" : ""}" onclick="window._loadArt('${esc(taskId)}','${esc(a)}')">${esc(a)}</button>
-                `).join("")}
-              </div>
-              <pre class="code">${esc(artBody)}</pre>
-            </div>
-            <div class="ftr">
-              <button class="btn-primary" ${status === "ready_to_apply" ? "" : "disabled"} onclick="window._taskAct('apply','${esc(taskId)}')">${esc(t("applyBtn"))}</button>
-              <div style="display:flex;gap:6px;">
-                <button class="btn-tertiary" ${status === "applied" ? "" : "disabled"} onclick="window._taskAct('rollback','${esc(taskId)}')">${esc(t("rollbackBtn"))}</button>
-                ${canMsg ? `<button class="btn-tertiary" onclick="window._sendSummary('${esc(taskId)}')">${esc(t("sendSummaryBtn"))}</button>` : ""}
-              </div>
-            </div>
-          </div>
-        </div>`;
+      return renderCouncilCard(d);
     }
+
+    window._replan = async (handoff=false)=>{
+      if(!launchedPlan) return;
+      const old=launchedPlan;
+      const plan=await bridge.callTool("hgrid_ui_open_console",{refresh_plan_id:old.id,handoff});
+      if(!plan.plan_id) return showToast(plan.error || "Plan unavailable");
+      stopPolling();
+      flowPlan=handoff?null:cloneFlow(old.flow);
+      editing=null;historyStack=[];launchedPlan=null;
+      state.data=plan;state.view="plan";state.lastPlanId=plan.plan_id;
+      render();
+      if(handoff) showToast(localText("已带入上一轮建议，确认后才开始制作","Decision attached. Confirm to start."));
+    };
 
     // --- View 3: Read-only Monitor Side Pane ---
     function renderMonitor(d) {
@@ -1608,7 +1586,7 @@
           <div class="card">
             <div class="row" style="background:var(--bg-subtle);min-height:38px;padding:8px 14px;">
               <span style="font-size:12px;"><span class="dot dot-green"></span> ${esc(t("monitorSub", { v: d.pool_mini_bar && d.pool_mini_bar.prefer_subscription_over_metered ? t("on") : t("off"), c: d.pool_mini_bar ? d.pool_mini_bar.active_cooldowns : 0 }))}</span>
-              <span style="display:flex;align-items:center;gap:6px;font-size:11px;color:var(--text-muted);">${renderLangButton()}${esc(t("readOnlyMonitor"))}</span>
+              <span style="display:flex;align-items:center;gap:6px;font-size:11px;color:var(--text-muted);">${renderLangButton()}<button class="btn-secondary" onclick="_refreshConsole()">⚙ ${esc(t("refreshCfg"))}</button>${esc(t("readOnlyMonitor"))}</span>
             </div>
             <div class="pad">
               <div class="hdr" style="margin-bottom:8px;">
@@ -1776,6 +1754,8 @@
             <div style="display:flex;align-items:center;gap:6px;">
               ${renderLangButton()}
               <button class="btn-secondary" onclick="window._refreshConsole()">${esc(t("refreshCfg"))}</button>
+              <button class="btn-secondary" onclick="_monitor()">${localText("任务监控","Monitor")}</button>
+              <small>${localText("仅用订阅额度，保存默认不会修改当前草稿。探活可能消耗少量订阅额度。免确认直启","Subscription only. Probes may consume quota. Direct start")} · ${d.direct_council_enabled?t("on"):t("off")}</small>
               <button class="btn-secondary" onclick="window._smokeSub()">${esc(t("smokeBtn"))}</button>
             </div>
           </div>
@@ -1968,6 +1948,7 @@
     function render() {
       const root = document.getElementById("root");
       if (!state.data) return;
+      const left=root.querySelector("#flow,.columns")?.scrollLeft || 0;
       if (state.view === "plan") root.innerHTML = renderPlanCard(state.data);
       else if (state.view === "monitor") root.innerHTML = renderMonitor(state.data);
       else if (state.view === "run" || state.view === "decision") root.innerHTML = renderInlineCard(state.data);
@@ -1975,12 +1956,18 @@
       if (state.view !== "console" || previousCard) {
         const button = document.createElement("button");
         button.className = "btn-secondary";
-        button.style.cssText = "display:block;margin:0 0 6px auto";
-        button.textContent = previousCard
-          ? (state.lang === "zh" ? "← 返回" : "← Back")
-          : (state.lang === "zh" ? "⚙ 全局设置" : "⚙ Settings");
-        button.onclick = toggleSettings;
-        root.prepend(button);
+        button.id="settingsBtn";
+        button.disabled=state.planExecuting;
+        const L=localText;
+        button.textContent = previousCard ? "← "+(previousCard.view==="plan"?L("返回流程配置","Back to Plan"):
+          ["running","waiting_quota"].includes(previousCard.data.status)?L("返回执行状态","Back to Status"):L("返回执行结果","Back to Results"))
+          : L("⚙ 全局配置 · 探活 · 监控","⚙ Settings · Monitor");
+        button.onclick=toggleSettings;
+        const header=root.querySelector("header,.hdr") || root;
+        header.style.flexWrap="wrap";
+        header.append(button);
+        const strip=root.querySelector("#flow,.columns");
+        if(strip) strip.scrollLeft=left;
       }
       bridge.scheduleSizeReport();
     }
@@ -1994,129 +1981,33 @@
 
     // --- Plan Card Handlers ---
     window._toggleRunDetails = () => { state.detailsOpen = !state.detailsOpen; render(); };
-    window._planPrimaryOnly = (sid) => {
-      state.planBackups[sid] = [];
-      render();
-    };
-    window._planAddBackup = (sid, routeId) => {
-      const primary = state.planPins[sid] || state.data?.roster?.find(item => item.stage_id === sid)?.route_id;
-      const backups = planBackupsFor(sid, primary);
-      if (routeId && backups.length < 4 && !backups.includes(routeId)) {
-        state.planBackups[sid] = [...backups, routeId];
-        render();
-      }
-    };
-    window._planEditBackup = (sid, index, direction) => {
-      const primary = state.planPins[sid] || state.data?.roster?.find(item => item.stage_id === sid)?.route_id;
-      const backups = planBackupsFor(sid, primary);
-      const target = index + direction;
-      if (index < 0 || index >= backups.length || target < 0 || target >= backups.length) return;
-      if (direction) [backups[index], backups[target]] = [backups[target], backups[index]];
-      else backups.splice(index, 1);
-      state.planBackups[sid] = backups;
-      render();
-    };
-    window._planSeat = (sid) => { state.editingPlanSeat = state.editingPlanSeat === sid ? null : sid; render(); };
-    window._planCloseSeat = () => { state.editingPlanSeat = null; render(); };
-    window._planSetSkipC = (skip) => {
-      state.planSkipC = !!skip;
-      if (skip) {
-        delete state.planPins.analyst_c;
-        delete state.planBackups.analyst_c;
-        if (state.editingPlanSeat === "analyst_c") state.editingPlanSeat = null;
-      } else {
-        const allRoster = (state.data && state.data.roster) || [];
-        const cItem = allRoster.find(r => r.stage_id === "analyst_c");
-        if (cItem && cItem.skipped && !state.planPins.analyst_c) {
-          const avail = (state.data && state.data.available_models) || [];
-          if (avail[0]) state.planPins.analyst_c = avail[0].route_id;
-        }
-      }
-      render();
-    };
-    window._planSetChannel = (sid, chKey) => {
-      state.planChannelOverride[sid] = chKey;
-      const avail = (state.data && state.data.available_models) || [];
-      const firstInCh = avail.find(m => _channelKey(m) === chKey);
-      if (firstInCh) state.planPins[sid] = firstInCh.route_id;
-      render();
-    };
-    window._planSetRoute = (sid, routeId) => {
-      state.planPins[sid] = routeId;
-      const avail = (state.data && state.data.available_models) || [];
-      const found = avail.find(m => m.route_id === routeId);
-      if (found) state.planChannelOverride[sid] = _channelKey(found);
-      render();
-    };
-    window._planApplyLightPreset = () => {
-      const avail = (state.data && state.data.available_models) || [];
-      const subs = avail.filter(m => m.cost_mode === "subscription_quota");
-      if (!subs.length) return;
-      state.planSkipC = true;
-      delete state.planPins.analyst_c;
-      delete state.planBackups.analyst_c;
-      if (state.editingPlanSeat === "analyst_c") state.editingPlanSeat = null;
-      const lightSubs = subs.filter(m => m.tier === "balanced" || m.tier === "economy_fast");
-      const primaryPool = lightSubs.length ? lightSubs : subs;
-      const fallbackPool = subs;
-      const usedFamilies = new Set();
-      const usedChannels = new Set();
-      const pick = () => {
-        for (const pool of [primaryPool, fallbackPool]) {
-          const both = pool.find(m => !usedChannels.has(_channelKey(m)) && !usedFamilies.has(m.family));
-          if (both) return both;
-          const diffCh = pool.find(m => !usedChannels.has(_channelKey(m)));
-          if (diffCh) return diffCh;
-          const diffFam = pool.find(m => !usedFamilies.has(m.family));
-          if (diffFam) return diffFam;
-        }
-        return primaryPool[0] || fallbackPool[0] || null;
-      };
-      for (const seat of ["analyst_a", "analyst_b", "decision"]) {
-        const chosen = pick();
-        if (chosen) {
-          state.planPins[seat] = chosen.route_id;
-          state.planChannelOverride[seat] = _channelKey(chosen);
-          usedChannels.add(_channelKey(chosen));
-          if (chosen.family) usedFamilies.add(chosen.family);
-        }
-      }
-      render();
-      showToast(t("toastLightPreset"));
-    };
-    window._planReset = () => {
-      const allRoster = (state.data && state.data.roster) || [];
-      const cItem = allRoster.find(r => r.stage_id === "analyst_c");
-      state.planPins = {};
-      state.planBackups = {};
-      state.planChannelOverride = {};
-      state.planSkipC = Boolean(cItem && cItem.skipped);
-      state.editingPlanSeat = null;
-      render();
-      showToast(t("toastReset"));
-    };
     window._planExecute = async (planId) => {
-      if (state.planExecuting || state.data?.task_id) return;
+      if (editing || state.planExecuting || state.data?.task_id) return;
+      if(!flowPlan){
+        flowPlan=preset(state.data.workflow_mode || "council",!!state.data.parallel,state.data);
+        if(state.planSkipC) flowPlan.items=flowPlan.items.filter(s=>s.id!=="analyst_c");
+        for(const s of flowPlan.items) if(state.planPins[s.id]) s.ids=[state.planPins[s.id]];
+      }
       state.planExecuting = true;
       state.editingPlanSeat = null;
       render();
       try {
-        const submitPins = Object.assign({}, state.planPins);
-        if (state.data && state.data.playbook_id === "council_decision" && state.planSkipC) {
-          submitPins.analyst_c = SKIP_SENTINEL;
-        }
+        const {mode,parallel,items,title}=flowPlan;
+        const submitPins=Object.fromEntries(items.map(s=>[s.id,s.ids[0]]));
+        if(mode==="council"&&!submitPins.analyst_c) submitPins.analyst_c=SKIP_SENTINEL;
         const res = await bridge.callTool("hgrid_ui_execute_plan", {
-          plan_id: planId, pinned_routes: submitPins,
-          fallback_routes: Object.fromEntries(Object.keys(state.planBackups).map(sid => {
-            const primary = submitPins[sid] || state.data?.roster?.find(item => item.stage_id === sid)?.route_id;
-            return [sid, planBackupsFor(sid, primary)];
-          })),
+          plan_id:planId, pinned_routes:submitPins,
+          fallback_routes:Object.fromEntries(items.map(s=>[s.id,s.ids.slice(1)])),
+          workflow_mode:mode, parallel, workflow_title:title,
+          ...(mode==="council"?{}:{custom_stages:items.map(s=>({stage_id:s.id,title:s.title,role_type:s.role}))})
         });
         state.planExecuting = false;
         if (res && res.task_id) {
           const avail = (state.data && state.data.available_models) || [];
           const byId = new Map(avail.map(m => [m.route_id, m]));
-          const effectiveRoster = ((state.data && state.data.roster) || []).map(r => {
+          launchedPlan={id:planId,flow:cloneFlow(flowPlan)};
+          state.data.playbook_id=mode==="council"?"council_decision":"app_builder";
+          const effectiveRoster = items.map(s=>({stage_id:s.id,title:s.title})).map(r => {
             const pinId = submitPins[r.stage_id];
             if (pinId === SKIP_SENTINEL) return Object.assign({}, r, { skipped: true });
             if (pinId && byId.has(pinId)) {
@@ -2250,23 +2141,46 @@
         await window._refreshConsole();
         return;
       }
-      const { view, data, polling } = previousCard;
+      const session=previousCard;
+      const {view,data,polling,left,top,detailsTop}=session;
+      if(view==="plan") {
+        try {
+          const refreshed=await bridge.callTool("hgrid_ui_open_console",{refresh_plan_id:data.plan_id});
+          if(previousCard!==session) return;
+          if(refreshed.plan_id) {
+            data.available_models=refreshed.available_models;
+            data.plan_id=refreshed.plan_id;
+          }
+        } catch {showToast(localText("刷新订阅失败","Refresh failed"));}
+      }
+      if(previousCard!==session) return;
       previousCard = null;
       state.view = view;
       state.data = data;
       render();
-      if (polling) startPolling(data.task_id, data.last_seq || 0);
+      const strip=document.querySelector("#flow,.columns");
+      if(strip) strip.scrollLeft=left;
+      const details=document.querySelector(".council-events");
+      if(details) details.scrollTop=detailsTop;
+      window.scrollTo(0,top);
+      document.getElementById("settingsBtn")?.focus({preventScroll:true});
+      if (polling) startPolling(data.task_id, data.last_seq || 0,false,true);
     }
 
     window._refreshConsole = async () => {
+      const origin=state.data;
       try {
         const snap = await bridge.callTool("hgrid_ui_open_console", { tab: state.consoleTab });
+        if(state.data!==origin) return;
         if (snap && snap.ok) {
-          if (state.view !== "console") {
-            previousCard = { view: state.view, data: state.data, polling: Boolean(state.pollTimer) };
+          if (state.view !== "console" && !previousCard) {
+            previousCard = {view:state.view,data:state.data,polling:Boolean(state.pollTimer),
+              left:document.querySelector("#flow,.columns")?.scrollLeft || 0,top:window.scrollY,
+              detailsTop:document.querySelector(".council-events")?.scrollTop || 0};
             stopPolling();
             state.view = "console";
           }
+          state.view="console";
           state.data = snap;
           state.draftChains = {};
           state.consoleChannelOverride = {};
@@ -2333,6 +2247,10 @@
         await window._refreshConsole();
       }
     };
+    window._monitor = async ()=>{
+      const snap=await bridge.callTool("hgrid_ui_open_monitor",previousCard?.data.task_id?{task_id:previousCard.data.task_id}:{});
+      if(snap.ok){state.view="monitor";state.data=snap;render();}
+    };
     window._smokeSub = async () => {
       state.smokeText = t("smokeRunning"); render();
       try {
@@ -2356,6 +2274,7 @@
       const sc = readToolResult(res);
       if (sc.view === "plan" && sc.plan_id && sc.plan_id === state.lastPlanId) return;
       previousCard = null;
+      editing=flowPlan=launchedPlan=null; historyStack=[];
       stopPolling();
       state.notifyChatTaskId = (sc.task_id && isPendingNotify(sc.task_id)) ? sc.task_id : null;
       if (sc.view === "plan" && sc.plan_id && sc.plan_id !== state.lastPlanId) {

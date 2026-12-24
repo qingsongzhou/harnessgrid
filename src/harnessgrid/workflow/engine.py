@@ -48,7 +48,7 @@ from ..server.humanizer import (
     humanize_waiting_quota,
 )
 from .evidence import write_deliverables_and_proof
-from .playbooks import PlaybookSpec, load_playbook
+from .playbooks import PlaybookSpec, build_effective_playbook
 from .workspace import FolderSandboxDriver, GitWorktreeDriver, ReadOnlyWorkspaceDriver, WorkspaceViolationError
 
 
@@ -218,7 +218,12 @@ class WorkflowEngine:
         strategy_override: str | None,
         has_frozen_design: bool,
         confirmed_routes: Mapping[str, Sequence[str]] | None = None,
+        subscriptions_only: bool = False,
     ) -> list[dict[str, Any]]:
+        pool = None
+        if subscriptions_only:
+            pool = [r for r in self.state_db.list_routes(only_usable=True)
+                    if r.cost_mode == CostMode.SUBSCRIPTION_QUOTA]
         roster: list[dict[str, Any]] = []
         group_families: dict[str, list[str]] = {}
         planned_impl_families: list[str] = []
@@ -264,7 +269,7 @@ class WorkflowEngine:
                 pinned_route_id=pin,
                 confirmed_route_ids=tuple(route_ids) if route_ids is not None else None,
             )
-            ranked = self.selector.rank_routes(req, strategy_override=strategy_override)
+            ranked = self.selector.rank_routes(req, candidates=pool, strategy_override=strategy_override)
             if ranked:
                 top = ranked[0].route
                 if top.account_id and top.account_id not in used_accounts:
@@ -281,6 +286,7 @@ class WorkflowEngine:
                         "collect_from_group": st.collect_from_group,
                         "skipped": False,
                         "route_id": top.route_id,
+                        "account_id": top.account_id,
                         "model": top.model,
                         "family": top.family,
                         "harness": top.harness,
@@ -305,6 +311,8 @@ class WorkflowEngine:
                         "harness": "none",
                     }
                 )
+        for item, stage in zip(roster, playbook.stages):
+            item["title"] = stage.title or stage.stage_id
         return roster
 
     def _select_driver(self, playbook: PlaybookSpec, source_path: Path) -> WorkspaceDriver:
@@ -428,13 +436,17 @@ class WorkflowEngine:
                     continue
 
             try:
+                timeout = (self.config.routing.implementation_timeout_seconds
+                           if stage.write_mode == "sandbox_write" else self.config.routing.review_timeout_seconds)
                 self._emit_event(
                     task_id=task_id,
                     stage_id=stage.stage_id,
                     event_type="stage_started",
                     user_message=humanize_stage_start(stage.stage_id, stage.role_type, route.model, route.family),
-                    tech_detail={"route_id": route.route_id, "model": route.model, "score": candidate.score,
+                    tech_detail={"title": stage.title, "account_id": route.account_id,
+                                 "route_id": route.route_id, "model": route.model, "score": candidate.score,
                                  "channel": (acc.display_name if acc else None) or route.harness,
+                                 "timeout_seconds": timeout,
                                  "cost_mode": route.cost_mode.value,
                                  "priority": (stage.confirmed_route_ids.index(route.route_id)
                                               if stage.confirmed_route_ids is not None else idx)},
@@ -455,6 +467,7 @@ class WorkflowEngine:
                     write_mode=stage.write_mode,
                     extra_env=extra_env,
                     pure_reasoning=is_pure_synthesis,
+                    timeout_seconds=timeout,
                 )
             except Exception:
                 if reservation is not None:
@@ -475,6 +488,8 @@ class WorkflowEngine:
             if resp.exit_code == 0:
                 if stage.parallel_group or stage.collect_from_group:
                     valid_review, invalid_code = validate_parallel_review(resp.stdout or "")
+                    if stage.parallel_group == "custom_parallel":
+                        valid_review = bool((resp.stdout or "").strip())
                     if not valid_review:
                         code = invalid_code or "empty_review"
                         self.state_db.record_route_outcome(
@@ -515,6 +530,13 @@ class WorkflowEngine:
                 )
                 return True, resp, candidate, None
 
+            if resp.exit_code == 124:
+                self._emit_event(
+                    task_id=task_id, stage_id=stage.stage_id, event_type="stage_timeout",
+                    user_message=f"{stage.title or stage.stage_id} 执行超时（上限 {timeout} 秒），请检查阶段产出。",
+                    tech_detail={"code": "stage_timeout", "timeout_seconds": timeout,
+                                 "duration_ms": resp.duration_ms, "route_id": route.route_id},
+                )
             classified = classify_failure(
                 exit_code=resp.exit_code,
                 stdout=resp.stdout,
@@ -526,7 +548,7 @@ class WorkflowEngine:
                 stage_id=stage.stage_id,
                 route_id=route.route_id,
                 exit_code=resp.exit_code,
-                error_code=classified.code,
+                error_code="stage_timeout" if resp.exit_code == 124 else classified.code,
                 stderr=resp.stderr or "",
                 stdout=resp.stdout or "",
             )
@@ -535,7 +557,9 @@ class WorkflowEngine:
                 if writer and writer.capture_and_verify(sandbox).patch_sha256 != before:
                     self._emit_event(
                         task_id=task_id, stage_id=stage.stage_id, event_type="task_failed_closed",
-                        user_message="Work stopped after a partial edit. Review the workspace before retrying.",
+                        user_message=(f"执行达到 {timeout} 秒上限，已保留部分改动。请检查后从本环节继续。"
+                                      if resp.exit_code == 124 else
+                                      "Work stopped after a partial edit. Review the workspace before retrying."),
                         tech_detail={"code": "partial_write", "route_id": route.route_id},
                     )
                     return False, resp, candidate, "partial_write"
@@ -598,13 +622,19 @@ class WorkflowEngine:
         check_command: Sequence[str] | None = None,
         pinned_routes: Mapping[str, str] | None = None,
         confirmed_routes: Mapping[str, Sequence[str]] | None = None,
+        workflow: dict[str, Any] | None = None,
         idempotency_key: str | None = None,
         stop_after_stage: str | None = None,
         task_id: str | None = None,
     ) -> dict[str, Any]:
-        playbook = load_playbook(playbook_id)
+        playbook = build_effective_playbook(playbook_id, **(workflow or {}))
         source_path = Path(workspace_path).resolve()
         driver = self._select_driver(playbook, source_path)
+        if workflow and playbook.default_workspace_driver == "read_only_ref":
+            driver = ReadOnlyWorkspaceDriver(self.runs_dir)
+        if workflow and isinstance(driver, ReadOnlyWorkspaceDriver) and any(
+                s.write_mode == "sandbox_write" for s in playbook.stages):
+            raise ValueError("Writing requires an isolated workspace")
 
         task_id = task_id or f"tsk_{uuid.uuid4().hex[:10]}"
         idem_key = idempotency_key or f"idem_{uuid.uuid4().hex[:12]}"
@@ -624,6 +654,7 @@ class WorkflowEngine:
                if confirmed_routes is not None else {}),
             "strategy_override": strategy_override,
             "stages": [s.stage_id for s in playbook.stages],
+            **({"workflow": workflow} if workflow else {}),
         }
         plan_sha = sha256_json(plan_payload)
 
@@ -681,11 +712,15 @@ class WorkflowEngine:
             raise KeyError(f"Task not found: {task_id!r}")
         run_dir = self.runs_dir / task_id
         plan_payload = json.loads((run_dir / "plan.json").read_text(encoding="utf-8"))
-        playbook = load_playbook(str(plan_payload["playbook_id"]))
+        playbook = build_effective_playbook(plan_payload["playbook_id"], **plan_payload.get("workflow", {}))
         driver = self._driver_for_task(task_row)
         sandbox = self._sandbox_from_task(task_row)
+        events = self.state_db.list_events(task_id)
+        last = events[-1] if events else {}
+        partial = last.get("stage_id") if (last.get("tech_detail") or {}).get("code") == "partial_write" else None
         self.state_db.update_task(task_id, status="running")
         return self._execute_from_checkpoint(
+            partial_stage=partial,
             task_id=task_id,
             playbook=playbook,
             plan_payload=plan_payload,
@@ -699,10 +734,22 @@ class WorkflowEngine:
         due = self.state_db.list_due_waiting_tasks()
         return [self.resume_task(str(row["task_id"])) for row in due]
 
-    def _execute_from_checkpoint(
+    def _execute_from_checkpoint(self, *, task_id: str, **kwargs: Any) -> dict[str, Any]:
+        try:
+            return self._execute_stages(task_id=task_id, **kwargs)
+        except Exception as exc:
+            # Detached and threaded workers must not leave a perpetual running card.
+            self.state_db.update_task(task_id, status="failed")
+            self._emit_event(task_id=task_id, event_type="task_failed_closed",
+                             user_message="任务异常中断，已保留工作区。请检查后继续。",
+                             tech_detail={"code": "worker_error", "type": type(exc).__name__})
+            raise
+
+    def _execute_stages(
         self,
         *,
         task_id: str,
+        partial_stage: str | None = None,
         playbook: PlaybookSpec,
         plan_payload: Mapping[str, Any],
         plan_sha: str,
@@ -849,6 +896,8 @@ class WorkflowEngine:
                         "Include concrete findings, supporting evidence, trade-offs, risks and a recommendation. "
                         "Keep the report concise and high-signal (target <= 1,800 words unless exhaustive length was requested)."
                     )
+                    if group_name == "custom_parallel":
+                        prompt_text = f"Goal: {plan_payload['goal']}\nIndependent output: {st_req.title}"
                     ok_r, resp_r, chosen_r, err_r = self._invoke_stage_with_failover(
                         task_id=task_id,
                         stage=st_req,
@@ -889,6 +938,8 @@ class WorkflowEngine:
                     text_out = sanitize_text((resp_r.stdout or "").strip() if resp_r else "")
                     report_sha = sha256_bytes(text_out.encode("utf-8"))
                     atomic_write_text(council_dir / f"{st_req.stage_id}.md", text_out + "\n")
+                    if group_name == "custom_parallel":
+                        atomic_write_text(ensure_secure_dir(run_dir / "stages") / f"{st_req.stage_id}.md", text_out + "\n")
                     grp_bucket[st_req.stage_id] = {
                         "route": chosen_r.route.route_id if chosen_r else "unknown",
                         "family": chosen_r.route.family if chosen_r else "unknown",
@@ -1001,11 +1052,18 @@ class WorkflowEngine:
                 goal_line = (council_prompt_goal(plan_payload["goal"]) if stage.collect_from_group
                              else f"Goal: {plan_payload['goal']}")
                 prompt = f"{goal_line}\nStage: {stage.stage_id} ({stage.role_type})"
+                if stage.title:
+                    prompt += f"\nStage instructions: {stage.title}"
+                if partial_stage == stage.stage_id:
+                    prompt += ("\nResuming after a partial edit. Inspect the existing changes first. "
+                               "Keep the completed design and working changes. Finish only remaining gaps. "
+                               "Do not restart, delegate, commit or apply. The engine runs the acceptance tests.")
+                limit = min(8000, 16000 // max(1, len(completed)))
                 for prior in playbook.stages:
-                    if prior.stage_id in completed and prior.role_type == "architect" and not prior.parallel_group:
+                    if prior.stage_id in completed and not prior.parallel_group:
                         saved = run_dir / "stages" / f"{prior.stage_id}.md"
                         if saved.is_file():
-                            prompt += f"\n\n=== Prior {prior.stage_id} ===\n{saved.read_text(encoding='utf-8')[:12000]}"
+                            prompt += f"\n\n=== Prior {prior.title or prior.stage_id} ===\n{saved.read_text(encoding='utf-8')[:limit]}"
                 if has_frozen_design and (run_dir / "frozen_design.json").is_file():
                     try:
                         fd_obj = json.loads((run_dir / "frozen_design.json").read_text(encoding="utf-8"))
@@ -1017,7 +1075,8 @@ class WorkflowEngine:
                 if stage.role_type == "verifier":
                     prompt += (
                         "\n\n=== VERIFICATION CONTRACT ===\n"
-                        "Inspect the workspace diff and verify against the goal/frozen design. "
+                        "Inspect git diff HEAD and untracked files in the workspace against the goal/frozen design. "
+                        "Report concrete evidence and, for each failure, file location and reproduction steps. "
                         "On its own line, write exactly VERDICT:PASS or VERDICT:FAIL."
                     )
                 if stage.collect_from_group and stage.collect_from_group in group_outputs:
@@ -1175,6 +1234,10 @@ class WorkflowEngine:
                     ver_upper = resp.stdout.upper()
                     if (not re.search(r"(?m)^\s*VERDICT:\s*PASS\s*$", ver_upper)
                             or re.search(r"VERDICT:\s*FAIL", ver_upper) or "不通过" in resp.stdout or "未通过" in resp.stdout):
+                        stages_dir = ensure_secure_dir(run_dir / "stages")
+                        atomic_write_text(stages_dir / f"{stage.stage_id}.rejected.md",
+                                          sanitize_text(resp.stdout.strip() or
+                                                        "No verdict received. " + (resp.stderr or "")[-1500:]) + "\n")
                         self._emit_event(
                             task_id=task_id, stage_id=stage.stage_id, event_type="task_failed_closed",
                             user_message="The reviewer did not approve the changes.",
@@ -1224,10 +1287,16 @@ class WorkflowEngine:
                              tech_detail={"code": "verification_failed"})
             return {"task_id": task_id, "status": "failed", "error_code": "verification_failed"}
         headline = humanize_task_headline(plan_payload["goal"][:48])
+        # Council consumers use ready_to_apply to signal a decision ready for review.
+        readonly_flow = (
+            plan_payload.get("workflow", {}).get("workflow_mode") in {"relay", "custom"}
+            and sandbox.driver_name == "read_only_ref"
+        )
+        final_status = "completed" if readonly_flow else "ready_to_apply"
         deliv_path, proof_path = write_deliverables_and_proof(
             run_dir,
             task_id=task_id,
-            status="ready_to_apply",
+            status=final_status,
             headline=headline,
             verdict=last_artifact.verdict,
             plan_sha256=plan_sha,
@@ -1240,19 +1309,19 @@ class WorkflowEngine:
         )
         self.state_db.update_task(
             task_id,
-            status="ready_to_apply",
+            status=final_status,
             deliverables_path=str(deliv_path),
             proof_path=str(proof_path),
         )
         self._emit_event(
             task_id=task_id,
-            event_type="task_ready_to_apply",
-            user_message=humanize_task_ready(headline),
+            event_type="task_completed" if readonly_flow else "task_ready_to_apply",
+            user_message="所有只读环节已完成。" if readonly_flow else humanize_task_ready(headline),
             tech_detail={"patch_sha256": last_artifact.patch_sha256, "files_changed": list(last_artifact.files_changed)},
         )
         return {
             "task_id": task_id,
-            "status": "ready_to_apply",
+            "status": final_status,
             "deliverables_path": str(deliv_path),
             "proof_path": str(proof_path),
             "worktree_branch": sandbox.branch_name,

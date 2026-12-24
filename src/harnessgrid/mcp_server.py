@@ -42,6 +42,42 @@ MONITOR_UI_META = {
 }
 APP_ONLY_META = {"ui": {"visibility": ["app"]}}
 
+WORKFLOW_FIELDS = {
+    "workflow_mode": {"enum": ["council", "relay", "custom"], "type": "string"},
+    "workflow_title": {"type": "string", "maxLength": 80},
+    "parallel": {"type": "boolean"},
+    "custom_stages": {"type": "array", "minItems": 1, "maxItems": 12, "items": {
+        "type": "object", "required": ["title"], "properties": {
+            "title": {"type": "string", "maxLength": 80},
+            "stage_id": {"type": "string", "pattern": "^[a-z0-9_]{1,32}$"},
+            "role_type": {"type": "string", "enum": ["architect", "implementer", "verifier"]},
+        }}},
+}
+
+
+def workflow_options(args):
+    options = {key: args[key] for key in WORKFLOW_FIELDS if key in args}
+    goal = args.get("goal", "")
+    if "workflow_mode" not in options:
+        if args.get("playbook") == "council_decision":
+            options["workflow_mode"] = "council"
+        elif "custom_stages" in options or "自定义" in goal and not args.get("playbook"):
+            options["workflow_mode"] = "custom"
+            options.setdefault("parallel", "并行" in goal or "同时进行" in goal)
+        elif not args.get("playbook"):
+            council = any(word in goal for word in ("并行决策", "路评审", "独立评审"))
+            options["workflow_mode"] = "council" if council else "relay"
+    return options if options.get("workflow_mode") else None
+
+
+def workflow_template(options, args):
+    if not options:
+        return str(args.get("playbook", "code_strict"))
+    if options["workflow_mode"] == "council":
+        return "council_decision"
+    return "code_strict" if args.get("check_command") else "app_builder"
+
+
 TOOLS_MANIFEST: list[dict[str, Any]] = [
     {
         "name": "hgrid_capabilities",
@@ -55,6 +91,9 @@ TOOLS_MANIFEST: list[dict[str, Any]] = [
             "type": "object",
             "required": ["goal", "workspace_path"],
             "properties": {
+                **WORKFLOW_FIELDS,
+                "fallback_routes": {"type": "object", "additionalProperties": {
+                    "type": "array", "maxItems": 4, "items": {"type": "string"}}},
                 "goal": {
                     "type": "string",
                     "description": "For council_decision give all analysts the same complete question. "
@@ -153,7 +192,8 @@ UI_TOOLS_MANIFEST: list[dict[str, Any]] = [
         "description": "Open the global HarnessGrid control plane (pool, rosters, budgets, backups).",
         "inputSchema": {
             "type": "object",
-            "properties": {"tab": {"type": "string", "enum": ["rosters", "pool"]}},
+            "properties": {"tab": {"type": "string", "enum": ["rosters", "pool"]},
+                           "refresh_plan_id": {"type": "string"}, "handoff": {"type": "boolean"}},
         },
         "_meta": CONSOLE_UI_META,
     },
@@ -244,6 +284,7 @@ UI_TOOLS_MANIFEST: list[dict[str, Any]] = [
             "type": "object",
             "required": ["plan_id"],
             "properties": {
+                **WORKFLOW_FIELDS,
                 "plan_id": {"type": "string"},
                 "pinned_routes": {"type": "object", "additionalProperties": {"type": "string"}},
                 "fallback_routes": {
@@ -453,10 +494,13 @@ class HarnessGridMCPServer:
                 return {"ok": False, "error": "plan_confirmation_required"}
             return self._start_council(arguments)
         if name == "hgrid_plan":
+            options = workflow_options(arguments)
             return self.control.plan_task(
                 goal=str(arguments["goal"]),
                 workspace_path=str(arguments["workspace_path"]),
-                playbook_id=str(arguments.get("playbook", "code_strict")),
+                playbook_id=workflow_template(options, arguments),
+                workflow=options,
+                fallback_routes=arguments.get("fallback_routes"),
                 design_context=arguments.get("design_context"),
                 strategy_override=arguments.get("strategy"),
                 pinned_routes=arguments.get("pinned_routes"),
@@ -468,6 +512,19 @@ class HarnessGridMCPServer:
             plan_rec = self.control.load_plan(plan_id)
             if not plan_rec:
                 return {"ok": False, "error": f"plan_not_found:{plan_id}"}
+            if "workflow_mode" in arguments:
+                from .workflow.playbooks import build_effective_playbook
+                options = workflow_options(arguments)
+                template = workflow_template(options, plan_rec)
+                effective = build_effective_playbook(template, **options)
+                ids = {s.stage_id for s in effective.stages}
+                pins = arguments.get("pinned_routes") or {}
+                backups = arguments.get("fallback_routes") or {}
+                if set(pins) != ids or any(not pins[k] or (pins[k] != "__skip__" and k not in backups)
+                                           for k in ids):
+                    return {"ok": False, "error": "incomplete_confirmation"}
+                plan_rec.update(playbook_id=template, workflow=options, pinned_routes={},
+                                roster=[{"stage_id": s.stage_id, "skipped": False} for s in effective.stages])
             merged_pins = dict(plan_rec.get("pinned_routes") or {})
             if isinstance(arguments.get("pinned_routes"), Mapping):
                 merged_pins.update({str(k): str(v) for k, v in arguments["pinned_routes"].items() if v})
@@ -481,7 +538,7 @@ class HarnessGridMCPServer:
             plans_dir = self.engine.runs_dir / "_plans"
             receipt_path = plans_dir / f"{plan_id}.launch.json"
             task_id = f"tsk_{plan_id.removeprefix('pln_')}"
-            receipt = {"confirmed_routes": confirmed, "pinned_routes": primaries}
+            receipt = {"confirmed_routes": confirmed, "pinned_routes": primaries, "workflow": plan_rec.get("workflow")}
             with (plans_dir / f"{plan_id}.lock").open("a") as lock:
                 fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
                 if receipt_path.is_file():
@@ -510,6 +567,7 @@ class HarnessGridMCPServer:
                         "strategy": plan_rec.get("strategy_override"),
                         "pinned_routes": primaries,
                         "check_command": plan_rec.get("check_command"),
+                        "workflow": plan_rec.get("workflow"),
                         "async_mode": "true",
                     },
                     confirmed_routes=confirmed,
@@ -530,6 +588,7 @@ class HarnessGridMCPServer:
                 design_context=arguments.get("design_context"),
                 strategy_override=arguments.get("strategy"),
                 pinned_routes=arguments.get("pinned_routes"),
+                workflow=arguments.get("workflow") if confirmed_routes is not None else None,
                 confirmed_routes=confirmed_routes,
                 check_command=arguments.get("check_command"),
             )
@@ -639,7 +698,7 @@ class HarnessGridMCPServer:
                 "last_seq": events[-1]["seq"] if events else 0,
                 "council_progress": self.control.council_progress(task, all_events),
             }
-            if self.ui_enabled and task["playbook_id"] == "council_decision":
+            if self.ui_enabled:
                 payload["artifacts_manifest"] = self.control._artifacts_manifest(task_id)
             # Status is data-only, including in interactive hosts.
             payload["council_decision_markdown"] = council_decision_md[:65536] if council_decision_md else None
@@ -674,7 +733,27 @@ class HarnessGridMCPServer:
 
         # --- UI / App-only tools (guarded by ui_enabled or explicit call) ---
         if name == "hgrid_ui_open_console":
-            return self.control.get_console_snapshot(tab=arguments.get("tab"))
+            if arguments.get("refresh_plan_id"):
+                source = self.control.load_plan(arguments["refresh_plan_id"])
+                if not source:
+                    return {"ok": False, "error": "plan_not_found"}
+                workflow = source.get("workflow")
+                context = source.get("design_context")
+                template = source["playbook_id"]
+                if arguments.get("handoff"):
+                    task_id = "tsk_" + source["plan_id"][4:]
+                    decision = self.engine.runs_dir / task_id / "council" / "decision.md"
+                    if not decision.is_file():
+                        return {"ok": False, "error": "decision_not_found"}
+                    context = decision.read_text(encoding="utf-8")[:65536]
+                    workflow = {"workflow_mode": "relay"}
+                    template = workflow_template(workflow, source)
+                return self.control.plan_task(
+                    goal=source["goal"], workspace_path=source["workspace_path"],
+                    design_context=context, playbook_id=template, workflow=workflow,
+                    strategy_override=source.get("strategy_override"), check_command=source.get("check_command"))
+            return {**self.control.get_console_snapshot(tab=arguments.get("tab")),
+                    "direct_council_enabled": self._direct_council_enabled()}
 
         if name == "hgrid_ui_open_monitor":
             return self.control.get_monitor_snapshot(task_id=arguments.get("task_id"))

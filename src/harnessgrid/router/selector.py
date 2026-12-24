@@ -98,9 +98,9 @@ class SmartSelector:
             by_id = {route.route_id: route for route in pool}
             return [
                 RankedRoute(by_id[route_id], 100.0, {"confirmed": 1.0})
-                for index, route_id in enumerate(stage.confirmed_route_ids)
+                for route_id in stage.confirmed_route_ids
                 if route_id in by_id
-                and (index == 0 or by_id[route_id].cost_mode == CostMode.SUBSCRIPTION_QUOTA)
+                and by_id[route_id].cost_mode == CostMode.SUBSCRIPTION_QUOTA
                 and self._is_eligible(by_id[route_id], now_dt=now_dt)[0]
             ]
 

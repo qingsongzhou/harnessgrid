@@ -70,6 +70,7 @@ class StageRequirement:
     diversify_within_group: bool = False
     confirmed_route_ids: tuple[str, ...] | None = None
     avoid_accounts: tuple[str, ...] = ()
+    title: str | None = None
 
 
 @dataclass(frozen=True)
