@@ -447,9 +447,9 @@
         tabPool: "算力与额度",
         refreshCfg: "刷新配置",
         smokeBtn: "健康探活 (仅订阅)",
-        councilTitle: "并行评审",
+        councilTitle: "并行决策",
         clickSeatHint: "点击任意席位卡片调整",
-        devFlowTitle: "研发与通用流程",
+        devFlowTitle: "接力实现",
         clickStageHint: "点击任意环节调整",
         globalEditTitle: "调整「{seat}」默认排班",
         globalEditHint: "先点渠道，再选该渠道下的模型",
@@ -588,9 +588,9 @@
         tabPool: "Pool & Budgets",
         refreshCfg: "Refresh",
         smokeBtn: "Smoke Test (Sub only)",
-        councilTitle: "Parallel Council",
+        councilTitle: "Council",
         clickSeatHint: "Click any seat card to edit",
-        devFlowTitle: "Engineering & General Playbooks",
+        devFlowTitle: "Relay",
         clickStageHint: "Click any stage to edit",
         globalEditTitle: "Edit default for {seat}",
         globalEditHint: "Pick a channel pill first, then select a model",
@@ -811,6 +811,7 @@
       view: "console",
       data: null,
       consoleTab: "rosters",
+      rosterSubTab: "council",
       expertOpen: false,
       famOrderOpen: false,
       editingGlobal: null,
@@ -1799,89 +1800,94 @@
             </div>
           </div>
           <div style="font-size:11.5px;color:var(--text-secondary);margin:0 0 14px;">
-            ${localText("仅用订阅额度，保存默认不会修改当前草稿。探活可能消耗少量订阅额度。免确认直启","Subscription only. Probes may consume quota. Direct start")} · ${d.direct_council_enabled?t("on"):t("off")}
+            ${localText("默认优先订阅额度（可手动选用按量渠道），保存默认不会修改当前草稿。探活可能消耗少量订阅额度。免确认直启","Subscription-first by default (metered channels selectable). Probes may consume quota. Direct start")} · ${d.direct_council_enabled?t("on"):t("off")}
           </div>
           ${state.smokeText ? `<div class="card pad" style="margin-bottom:14px;font-size:12px;">${esc(state.smokeText)}</div>` : ""}
 
           ${state.consoleTab === "rosters" ? `
             <div class="card pad" style="margin-bottom:16px;">
-              <div class="section-hdr">
-                <div class="section-title">${esc(t("councilTitle"))} <span class="mono" style="font-size:11.5px;color:var(--text-muted);font-weight:500;">council_decision</span></div>
+              <div class="section-hdr" style="margin-bottom:14px;">
                 <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
-                  <div class="mini-seg">
-                    <button class="${skipC ? "active" : ""}" onclick="window._globalSetSkipC(true)">${esc(t("seats2"))}</button>
-                    <button class="${!skipC ? "active" : ""}" onclick="window._globalSetSkipC(false)">${esc(t("seats3"))}</button>
+                  <div class="seg">
+                    <button class="${state.rosterSubTab !== "relay" ? "active" : ""}" onclick="window._setRosterTab('council')">${esc(t("councilTitle"))}</button>
+                    <button class="${state.rosterSubTab === "relay" ? "active" : ""}" onclick="window._setRosterTab('relay')">${esc(t("devFlowTitle"))}</button>
                   </div>
-                  <span class="section-sub">${esc(t("clickSeatHint"))}</span>
+                  <span class="mono" style="font-size:11.5px;color:var(--text-muted);font-weight:500;">${state.rosterSubTab === "relay" ? "code_strict · app_builder · research_ops" : "council_decision"}</span>
+                </div>
+                <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+                  ${state.rosterSubTab !== "relay" ? `
+                    <div class="mini-seg">
+                      <button class="${skipC ? "active" : ""}" onclick="window._globalSetSkipC(true)">${esc(t("seats2"))}</button>
+                      <button class="${!skipC ? "active" : ""}" onclick="window._globalSetSkipC(false)">${esc(t("seats3"))}</button>
+                    </div>
+                    <span class="section-sub">${esc(t("clickSeatHint"))}</span>
+                  ` : `
+                    <span class="section-sub">${esc(t("clickStageHint"))}</span>
+                  `}
                 </div>
               </div>
 
-              <div class="topo-label">${esc(skipC ? t("parallelGlobal2") : t("parallelGlobal3"))}</div>
-              <div class="parallel-grid">
-                ${["analyst_a", "analyst_b"].map(k => {
-                  const ch = councilDraft[k] || [];
+              ${state.rosterSubTab !== "relay" ? `
+                <div class="topo-label">${esc(skipC ? t("parallelGlobal2") : t("parallelGlobal3"))}</div>
+                <div class="parallel-grid">
+                  ${["analyst_a", "analyst_b"].map(k => {
+                    const ch = councilDraft[k] || [];
+                    return renderSeatCard({
+                      label: seatLabel(k),
+                      routeObj: _resolveRouteEntry(ch[0], byRouteId, usableRoutes),
+                      isSelected: eg && eg.group === "council_chains" && eg.seat === k,
+                      onClick: `window._openGlobalSeat('council_chains','${k}')`,
+                      fallbackCount: Math.max(0, ch.length - 1),
+                    });
+                  }).join("")}
+                  ${skipC ? `
+                    <button class="ghost-seat" onclick="window._globalSetSkipC(false)">
+                      <span style="font-size:12.5px;font-weight:600;">${esc(t("enableC"))}</span>
+                      <span style="font-size:11px;">${esc(t("enableCSub"))}</span>
+                    </button>` : (() => {
+                    const ch = (councilDraft.analyst_c || []).filter(x => x !== SKIP_SENTINEL);
+                    return renderSeatCard({
+                      label: seatLabel("analyst_c"),
+                      routeObj: _resolveRouteEntry(ch[0], byRouteId, usableRoutes) || usableRoutes[0],
+                      isSelected: eg && eg.group === "council_chains" && eg.seat === "analyst_c",
+                      onClick: `window._openGlobalSeat('council_chains','analyst_c')`,
+                      fallbackCount: Math.max(0, ch.length - 1),
+                    });
+                  })()}
+                </div>
+
+                <div class="fanin-connector">${esc(skipC ? t("faninGlobal2") : t("faninGlobal3"))}</div>
+
+                ${(() => {
+                  const ch = councilDraft.decision || [];
                   return renderSeatCard({
-                    label: seatLabel(k),
+                    label: seatLabel("decision"),
                     routeObj: _resolveRouteEntry(ch[0], byRouteId, usableRoutes),
-                    isSelected: eg && eg.group === "council_chains" && eg.seat === k,
-                    onClick: `window._openGlobalSeat('council_chains','${k}')`,
-                    fallbackCount: Math.max(0, ch.length - 1),
-                  });
-                }).join("")}
-                ${skipC ? `
-                  <button class="ghost-seat" onclick="window._globalSetSkipC(false)">
-                    <span style="font-size:12.5px;font-weight:600;">${esc(t("enableC"))}</span>
-                    <span style="font-size:11px;">${esc(t("enableCSub"))}</span>
-                  </button>` : (() => {
-                  const ch = (councilDraft.analyst_c || []).filter(x => x !== SKIP_SENTINEL);
-                  return renderSeatCard({
-                    label: seatLabel("analyst_c"),
-                    routeObj: _resolveRouteEntry(ch[0], byRouteId, usableRoutes) || usableRoutes[0],
-                    isSelected: eg && eg.group === "council_chains" && eg.seat === "analyst_c",
-                    onClick: `window._openGlobalSeat('council_chains','analyst_c')`,
+                    isSelected: eg && eg.group === "council_chains" && eg.seat === "decision",
+                    onClick: `window._openGlobalSeat('council_chains','decision')`,
+                    isSynthesis: true,
                     fallbackCount: Math.max(0, ch.length - 1),
                   });
                 })()}
-              </div>
 
-              <div class="fanin-connector">${esc(skipC ? t("faninGlobal2") : t("faninGlobal3"))}</div>
+                ${eg && eg.group === "council_chains" ? renderGlobalSeatEditor(d, "council_chains", eg.seat) : ""}
+              ` : `
+                <div class="pipeline-grid">
+                  ${roleKeys.map((k, idx) => {
+                    const ch = roleDraft[k] || [];
+                    const card = renderSeatCard({
+                      label: seatLabel(k),
+                      routeObj: _resolveRouteEntry(ch[0], byRouteId, usableRoutes),
+                      isSelected: eg && eg.group === "role_chains" && eg.seat === k,
+                      onClick: `window._openGlobalSeat('role_chains','${k}')`,
+                      fallbackCount: Math.max(0, ch.length - 1),
+                    });
+                    return idx < roleKeys.length - 1 ? card + `<div class="pipe-arrow">→</div>` : card;
+                  }).join("")}
+                </div>
 
-              ${(() => {
-                const ch = councilDraft.decision || [];
-                return renderSeatCard({
-                  label: seatLabel("decision"),
-                  routeObj: _resolveRouteEntry(ch[0], byRouteId, usableRoutes),
-                  isSelected: eg && eg.group === "council_chains" && eg.seat === "decision",
-                  onClick: `window._openGlobalSeat('council_chains','decision')`,
-                  isSynthesis: true,
-                  fallbackCount: Math.max(0, ch.length - 1),
-                });
-              })()}
-
-              ${eg && eg.group === "council_chains" ? renderGlobalSeatEditor(d, "council_chains", eg.seat) : ""}
-            </div>
-
-            <div class="card pad" style="margin-bottom:16px;">
-              <div class="section-hdr">
-                <div class="section-title">${esc(t("devFlowTitle"))} <span class="mono" style="font-size:11.5px;color:var(--text-muted);font-weight:500;">code_strict · app_builder · research_ops</span></div>
-                <span class="section-sub">${esc(t("clickStageHint"))}</span>
-              </div>
-
-              <div class="pipeline-grid">
-                ${roleKeys.map((k, idx) => {
-                  const ch = roleDraft[k] || [];
-                  const card = renderSeatCard({
-                    label: seatLabel(k),
-                    routeObj: _resolveRouteEntry(ch[0], byRouteId, usableRoutes),
-                    isSelected: eg && eg.group === "role_chains" && eg.seat === k,
-                    onClick: `window._openGlobalSeat('role_chains','${k}')`,
-                    fallbackCount: Math.max(0, ch.length - 1),
-                  });
-                  return idx < roleKeys.length - 1 ? card + `<div class="pipe-arrow">→</div>` : card;
-                }).join("")}
-              </div>
-
-              ${eg && eg.group === "role_chains" ? renderGlobalSeatEditor(d, "role_chains", eg.seat) : ""}
+                ${eg && eg.group === "role_chains" ? renderGlobalSeatEditor(d, "role_chains", eg.seat) : ""}
+              `}
             </div>
 
             <div style="font-size:12px;font-weight:600;color:var(--text-secondary);margin:0 0 8px 4px;">${esc(t("guardrailsTitle"))}</div>
@@ -2089,6 +2095,7 @@
 
     // --- Global Console Handlers ---
     window._setTab = (tname) => { state.consoleTab = tname; render(); };
+    window._setRosterTab = (sub) => { state.rosterSubTab = sub; state.editingGlobal = null; render(); };
     window._toggleExpert = () => { state.expertOpen = !state.expertOpen; render(); };
     window._toggleFamOrder = () => { state.famOrderOpen = !state.famOrderOpen; render(); };
     window._moveFam = (idx, delta) => {

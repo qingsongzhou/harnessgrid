@@ -268,3 +268,7 @@ class WorkflowCardTest(unittest.TestCase):
         self.assertIn('localText("渠道","Channel")', html)
         self.assertIn("const routes = () => (state.data.available_models || []);", html)
         self.assertIn("已包含按量计费渠道", html)
+        self.assertIn('councilTitle: "并行决策"', html)
+        self.assertIn('devFlowTitle: "接力实现"', html)
+        self.assertIn("window._setRosterTab('council')", html)
+        self.assertIn("window._setRosterTab('relay')", html)
