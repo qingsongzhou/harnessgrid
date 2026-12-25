@@ -127,3 +127,116 @@ class WorkflowCardTest(unittest.TestCase):
         self.assertIn("fact_check: [\"事实核查\", \"Fact-Check\"]", html)
         self.assertIn("function stageTitle(", html)
         self.assertIn("probe_issue === \"broken_symlink\"", html)
+
+    def test_run_smoke_parallel_and_reports_skipped_accounts(self):
+        from unittest.mock import patch
+        from harnessgrid.config import AccountConfig, GridConfig, RoutingConfig
+        from harnessgrid.control import ControlService
+        from harnessgrid.contracts import HarnessResponse
+        from harnessgrid.router.state_db import StateDB
+        from harnessgrid.workflow.engine import WorkflowEngine
+
+        class _SlowAdapter:
+            def __init__(self, harness_name: str, delay_s: float = 0.25):
+                self.harness_name = harness_name
+                self.delay_s = delay_s
+
+            def invoke(self, req):
+                time.sleep(self.delay_s)
+                return HarnessResponse(
+                    exit_code=0,
+                    stdout="OK",
+                    stderr="",
+                    requested_model=req.route.model,
+                    duration_ms=int(self.delay_s * 1000),
+                )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = GridConfig(
+                accounts={
+                    "gemini_sub": AccountConfig(
+                        account_id="gemini_sub",
+                        kind="subscription_oauth",
+                        family="gemini",
+                        harness="antigravity",
+                        models=("gemini-4-carbon",),
+                        enabled=True,
+                    ),
+                    "codex_plus": AccountConfig(
+                        account_id="codex_plus",
+                        kind="subscription_oauth",
+                        family="openai",
+                        harness="codex",
+                        models=("gpt-6.2-astra",),
+                        enabled=True,
+                    ),
+                    "grok_build": AccountConfig(
+                        account_id="grok_build",
+                        kind="subscription_oauth",
+                        family="xai",
+                        harness="grok",
+                        models=("grok-4.7", "claude-opus-5-5"),
+                        enabled=True,
+                    ),
+                    "deepseek_direct": AccountConfig(
+                        account_id="deepseek_direct",
+                        kind="metered_api",
+                        family="deepseek",
+                        harness="dsh",
+                        models=("deepseek-v4-flash",),
+                        enabled=True,
+                    ),
+                },
+                routing=RoutingConfig(auto_discover_harnesses=True),
+            )
+            db = StateDB(root / "state.db")
+            eng = WorkflowEngine(
+                cfg,
+                db,
+                adapters={
+                    "antigravity": _SlowAdapter("antigravity", 0.25),
+                    "codex": _SlowAdapter("codex", 0.25),
+                },
+            )
+            svc = ControlService(cfg, db, engine=eng, config_path=root / "config.toml")
+            fake_probe = {
+                "antigravity": {"installed": True, "binary": "/usr/bin/agy", "version": "1.0", "harness": "antigravity", "models": ["gemini-4-carbon"]},
+                "codex": {"installed": True, "binary": "/usr/bin/codex", "version": "1.0", "harness": "codex", "models": ["gpt-6.2-astra"]},
+                "grok": {
+                    "installed": False,
+                    "binary": None,
+                    "version": "",
+                    "issue": "broken_symlink",
+                    "broken_path": "~/.local/bin/grok",
+                    "broken_target": "~/.grok/downloads/agent-host",
+                    "harness": "grok",
+                    "models": [],
+                },
+                "dsh": {"installed": True, "binary": "/usr/bin/dsh", "version": "0.2", "harness": "dsh", "models": ["deepseek-v4-flash"]},
+            }
+            t0 = time.monotonic()
+            with patch("harnessgrid.control.probe_local_harnesses", return_value=fake_probe):
+                res = svc.run_smoke(scope="subscription_only")
+            elapsed = time.monotonic() - t0
+
+        self.assertTrue(res["ok"])
+        self.assertLess(elapsed, 0.45, f"expected parallel smoke execution, took {elapsed:.2f}s")
+        by_acc = {item["account_id"]: item for item in res["results"]}
+        self.assertEqual(set(by_acc.keys()), {"gemini_sub", "codex_plus", "grok_build", "deepseek_direct"})
+        self.assertTrue(by_acc["gemini_sub"]["ok"])
+        self.assertTrue(by_acc["codex_plus"]["ok"])
+        self.assertTrue(by_acc["grok_build"]["skipped"])
+        self.assertEqual(by_acc["grok_build"]["reason"], "broken_symlink")
+        self.assertEqual(by_acc["grok_build"]["broken_path"], "~/.local/bin/grok")
+        self.assertTrue(by_acc["deepseek_direct"]["skipped"])
+        self.assertEqual(by_acc["deepseek_direct"]["reason"], "metered_api_skipped")
+
+    def test_ui_smoke_timeout_and_skip_rendering(self):
+        from harnessgrid.ui_assets import load_app_html
+
+        html = load_app_html()
+        self.assertIn("request(method, params = {}, timeoutMs = 20000)", html)
+        self.assertIn('{ timeoutMs: 65000 }', html)
+        self.assertIn('r.reason === "broken_symlink"', html)
+        self.assertIn('r.reason === "metered_api_skipped"', html)

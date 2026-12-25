@@ -11,6 +11,7 @@ import tempfile
 import time
 import tomllib
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -737,24 +738,59 @@ class ControlService:
         self._reload_config_if_present()
         probed = probe_local_harnesses()
         synced = sync_discovered_routes(self.config, self.state_db, probe_report=probed)
-        results: list[dict[str, Any]] = []
+        to_probe: list[tuple[Any, Any]] = []
+        skipped_results: list[dict[str, Any]] = []
         seen_harnesses: set[str] = set()
+        seen_skipped_accounts: set[str] = set()
         for r in synced:
-            if not r.usable:
-                continue
             if route_ids and r.route_id not in route_ids:
                 continue
-            if scope == "subscription_only" and r.cost_mode != CostMode.SUBSCRIPTION_QUOTA:
+            if not r.usable:
+                if not route_ids and r.account_id in seen_skipped_accounts:
+                    continue
+                seen_skipped_accounts.add(r.account_id)
+                harness_info = probed.get(r.harness, {})
+                reason = (
+                    "broken_symlink"
+                    if harness_info.get("issue") == "broken_symlink"
+                    else "cli_not_installed"
+                )
+                entry: dict[str, Any] = {
+                    "route_id": r.route_id,
+                    "account_id": r.account_id,
+                    "harness": r.harness,
+                    "cost_mode": r.cost_mode.value,
+                    "ok": False,
+                    "skipped": True,
+                    "reason": reason,
+                }
+                if harness_info.get("broken_path"):
+                    entry["broken_path"] = harness_info["broken_path"]
+                if harness_info.get("broken_target"):
+                    entry["broken_target"] = harness_info["broken_target"]
+                skipped_results.append(entry)
                 continue
-            if r.cost_mode == CostMode.METERED_API and not allow_metered_cost:
-                results.append(
+            if r.cost_mode == CostMode.METERED_API and (scope == "subscription_only" or not allow_metered_cost):
+                if not route_ids and r.account_id in seen_skipped_accounts:
+                    continue
+                seen_skipped_accounts.add(r.account_id)
+                skipped_results.append(
                     {
                         "route_id": r.route_id,
+                        "account_id": r.account_id,
+                        "harness": r.harness,
+                        "cost_mode": r.cost_mode.value,
                         "ok": False,
                         "skipped": True,
-                        "reason": "metered_cost_confirmation_required",
+                        "reason": (
+                            "metered_api_skipped"
+                            if scope == "subscription_only"
+                            else "metered_cost_confirmation_required"
+                        ),
                     }
                 )
+                continue
+            if scope == "subscription_only" and r.cost_mode != CostMode.SUBSCRIPTION_QUOTA:
                 continue
             if not route_ids and r.harness in seen_harnesses:
                 continue
@@ -762,6 +798,10 @@ class ControlService:
             if adapter is None:
                 continue
             seen_harnesses.add(r.harness)
+            to_probe.append((r, adapter))
+
+        def _invoke_one(item: tuple[Any, Any]) -> dict[str, Any]:
+            r, adapter = item
             req = HarnessRequest(
                 task_id=f"smoke_{uuid.uuid4().hex[:6]}",
                 stage_id="ui_smoke",
@@ -773,22 +813,29 @@ class ControlService:
                 extra_env=self.engine._build_env_for_account(r.account_id),
             )
             resp = adapter.invoke(req)
-            results.append(
-                {
-                    "route_id": r.route_id,
-                    "harness": r.harness,
-                    "cost_mode": r.cost_mode.value,
-                    "ok": resp.exit_code == 0,
-                    "latency_ms": resp.duration_ms,
-                    "error_code": None if resp.exit_code == 0 else f"exit_{resp.exit_code}",
-                }
-            )
+            return {
+                "route_id": r.route_id,
+                "account_id": r.account_id,
+                "harness": r.harness,
+                "cost_mode": r.cost_mode.value,
+                "ok": resp.exit_code == 0,
+                "latency_ms": resp.duration_ms,
+                "error_code": None if resp.exit_code == 0 else f"exit_{resp.exit_code}",
+            }
+
+        probed_results: list[dict[str, Any]] = []
+        if len(to_probe) == 1:
+            probed_results.append(_invoke_one(to_probe[0]))
+        elif len(to_probe) > 1:
+            with ThreadPoolExecutor(max_workers=min(len(to_probe), 4)) as pool:
+                probed_results = list(pool.map(_invoke_one, to_probe))
+
         return enforce_response_size_guard(
             {
                 "ok": True,
                 "schema": CONTROL_SCHEMA_VERSION,
                 "scope": scope,
-                "results": results,
+                "results": probed_results + skipped_results,
             }
         )
 
