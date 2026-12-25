@@ -83,7 +83,7 @@ def classify_failure(
             reset_at=reset_at,
         )
 
-    if any(k in lower for k in ("401 unauthorized", "invalid_api_key", "authentication failed", "not logged in", "auth_failed", "token expired")):
+    if any(k in lower for k in ("401 unauthorized", "invalid_api_key", "authentication failed", "not logged in", "not authenticated", "auth_failed", "token expired")):
         return ClassifiedFailure(
             bucket=FailureBucket.FAILOVER_ROUTE,
             code="auth_invalid",
@@ -117,11 +117,38 @@ def classify_failure(
             reset_at=reset_at,
         )
 
-    if exit_code == 127 or "command not found" in lower or "no such file or directory" in lower and "binary" in lower:
+    if any(
+        k in lower
+        for k in (
+            "unknown model",
+            "model not found",
+            "model_not_found",
+            "invalid model",
+            "unsupported model",
+            "couldn't set model",
+            "model is not available",
+            "no access to model",
+            "not found for api version",
+        )
+    ):
+        return ClassifiedFailure(
+            bucket=FailureBucket.FAILOVER_ROUTE,
+            code="model_unavailable",
+            reason="Requested model is unavailable or unsupported by this channel",
+            scope="route",
+            reset_at=reset_at,
+        )
+
+    if (
+        exit_code in (126, 127)
+        or "command not found" in lower
+        or "binary launch failed" in lower
+        or ("no such file or directory" in lower and "binary" in lower)
+    ):
         return ClassifiedFailure(
             bucket=FailureBucket.FAILOVER_ROUTE,
             code="binary_missing",
-            reason="Harness executable binary not available",
+            reason="Harness executable binary not available or not executable",
             scope="route",
         )
 

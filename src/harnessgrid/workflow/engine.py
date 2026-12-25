@@ -19,6 +19,7 @@ from ..contracts import (
     FailureBucket,
     HarnessAdapter,
     HarnessRequest,
+    HarnessResponse,
     SandboxInfo,
     StageRequirement,
     WorkspaceDriver,
@@ -475,6 +476,13 @@ class WorkflowEngine:
                 raise
             try:
                 resp = adapter.invoke(req)
+            except OSError as exc:
+                resp = HarnessResponse(
+                    exit_code=126,
+                    stdout="",
+                    stderr=f"binary launch failed: {exc}",
+                    requested_model=route.model,
+                )
             except Exception:
                 if reservation is not None:
                     # Unknown billing outcome. Keep the conservative charge.
@@ -553,7 +561,15 @@ class WorkflowEngine:
                 stdout=resp.stdout or "",
             )
 
-            if classified.bucket == FailureBucket.FAILOVER_ROUTE:
+            remaining = ranked[idx + 1:]
+            if stage.confirmed_route_ids is not None:
+                remaining = [item for item in remaining if self.selector._is_eligible(item.route)[0]]
+            next_id = remaining[0].route.route_id if remaining else None
+
+            can_failover = classified.bucket == FailureBucket.FAILOVER_ROUTE or (
+                classified.code == "stage_execution_failed" and next_id is not None
+            )
+            if can_failover:
                 if writer and writer.capture_and_verify(sandbox).patch_sha256 != before:
                     self._emit_event(
                         task_id=task_id, stage_id=stage.stage_id, event_type="task_failed_closed",
@@ -563,23 +579,22 @@ class WorkflowEngine:
                         tech_detail={"code": "partial_write", "route_id": route.route_id},
                     )
                     return False, resp, candidate, "partial_write"
-                scope_key = (
-                    f"account:{route.account_id}" if classified.scope == "account" else f"route:{route.route_id}"
-                )
-                self.state_db.set_cooldown(
-                    scope_key,
-                    failure_class=classified.code,
-                    reason=classified.reason,
-                    reset_at=classified.reset_at,
-                )
-                self.state_db.record_route_outcome(route.route_id, outcome="rate_limit", duration_ms=resp.duration_ms)
+                if classified.bucket == FailureBucket.FAILOVER_ROUTE:
+                    scope_key = (
+                        f"account:{route.account_id}" if classified.scope == "account" else f"route:{route.route_id}"
+                    )
+                    self.state_db.set_cooldown(
+                        scope_key,
+                        failure_class=classified.code,
+                        reason=classified.reason,
+                        reset_at=classified.reset_at,
+                    )
+                    self.state_db.record_route_outcome(route.route_id, outcome="rate_limit", duration_ms=resp.duration_ms)
+                else:
+                    self.state_db.record_route_outcome(route.route_id, outcome="repair_needed", duration_ms=resp.duration_ms)
                 failovers.append(
                     {"stage": stage.stage_id, "skipped_route": route.route_id, "reason": classified.code}
                 )
-                remaining = ranked[idx + 1:]
-                if stage.confirmed_route_ids is not None:
-                    remaining = [item for item in remaining if self.selector._is_eligible(item.route)[0]]
-                next_id = remaining[0].route.route_id if remaining else None
                 self._emit_event(
                     task_id=task_id,
                     stage_id=stage.stage_id,

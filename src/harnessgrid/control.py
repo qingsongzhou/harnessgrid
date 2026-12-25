@@ -1105,7 +1105,15 @@ class ControlService:
             return {"ok": False, "schema": CONTROL_SCHEMA_VERSION, "error": f"account_not_found:{account_id}"}
         live = discover_live_models(acc.harness)
         configured = list(acc.models)
-        discovered = list(dict.fromkeys(list(live.get("models") or []) + configured))
+        live_models = list(live.get("models") or [])
+        authoritative_live = bool(live.get("supported")) and bool(live.get("ok"))
+        if authoritative_live:
+            discovered = list(dict.fromkeys(live_models))
+            discovered_set = set(discovered)
+            removed_models = [m for m in configured if m not in discovered_set]
+        else:
+            discovered = list(dict.fromkeys(live_models + configured))
+            removed_models = []
         configured_set = set(configured)
         new_models = [m for m in discovered if m not in configured_set]
         return enforce_response_size_guard(
@@ -1120,6 +1128,7 @@ class ControlService:
                 "configured_models": configured,
                 "discovered_models": discovered,
                 "new_models": new_models,
+                "removed_models": removed_models,
                 "error": live.get("error"),
             }
         )

@@ -1960,6 +1960,10 @@
                         <div style="font-size:11.5px;color:var(--text-secondary);margin-bottom:6px;">
                           ${esc(sp.supported ? t("syncLiveHint", { total: sp.discovered_models.length, n: sp.new_models.length }) : t("syncFallbackHint"))}
                         </div>
+                        ${sp.removed_models && sp.removed_models.length ? `
+                          <div style="font-size:11px;color:var(--dot-amber);margin-bottom:6px;">
+                            ⚠ ${esc(localText("已自动剔除 " + sp.removed_models.length + " 个当前 CLI 不支持的旧模型：" + sp.removed_models.join(" · "), "Filtered " + sp.removed_models.length + " stale/unsupported models: " + sp.removed_models.join(" · ")))}
+                          </div>` : ""}
                         <div class="model-grid">
                           ${sp.discovered_models.map(m => {
                             const checked = sp.selected.has(m);
@@ -2257,14 +2261,18 @@
       try {
         const res = await bridge.callTool("hgrid_ui_sync_models", { account_id: accId }, { timeoutMs: 30000 });
         if (res && (res.discovered_models || res.ok)) {
+          const discovered = res.discovered_models || [];
+          const discoveredSet = new Set(discovered);
+          const kept = (res.configured_models || []).filter(m => discoveredSet.has(m));
           state.syncPanel = {
             account_id: accId,
             loading: false,
             supported: Boolean(res.supported),
             source: res.source || "builtin_fallback",
-            discovered_models: res.discovered_models || [],
+            discovered_models: discovered,
             new_models: res.new_models || [],
-            selected: new Set(res.configured_models || []),
+            removed_models: res.removed_models || [],
+            selected: new Set(kept.length ? kept : discovered),
           };
         } else {
           state.syncPanel = null;

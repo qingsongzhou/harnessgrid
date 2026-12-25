@@ -53,6 +53,9 @@ def run_subprocess_isolated(
     except FileNotFoundError as exc:
         elapsed = int((time.monotonic() - start) * 1000)
         return 127, "", f"binary not found: {exc}", elapsed, False
+    except OSError as exc:
+        elapsed = int((time.monotonic() - start) * 1000)
+        return 126, "", f"binary launch failed: {exc}", elapsed, False
 
     try:
         stdout, stderr = proc.communicate(input=stdin_text, timeout=timeout_seconds)

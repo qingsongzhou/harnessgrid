@@ -272,3 +272,128 @@ class WorkflowCardTest(unittest.TestCase):
         self.assertIn('devFlowTitle: "接力实现"', html)
         self.assertIn("window._setRosterTab('council')", html)
         self.assertIn("window._setRosterTab('relay')", html)
+
+    def test_unknown_model_and_generic_cli_failure_failover_to_backup(self):
+        from harnessgrid.contracts import FailureBucket
+        from harnessgrid.router.classifier import classify_failure
+
+        c_model = classify_failure(
+            exit_code=1,
+            stderr='Error: Couldn\'t set model \'claude-opus-5-5\': Invalid params: "unknown model id".',
+        )
+        self.assertEqual(c_model.bucket, FailureBucket.FAILOVER_ROUTE)
+        self.assertEqual(c_model.code, "model_unavailable")
+
+        c_auth = classify_failure(exit_code=1, stderr="You are not authenticated.")
+        self.assertEqual(c_auth.bucket, FailureBucket.FAILOVER_ROUTE)
+        self.assertEqual(c_auth.code, "auth_invalid")
+
+        from harnessgrid.harnesses.base import run_subprocess_isolated
+        rc, _, err, _, timed_out = run_subprocess_isolated(["/dev/null"], cwd=self.work, env={})
+        self.assertEqual(rc, 126)
+        self.assertFalse(timed_out)
+        c_launch = classify_failure(exit_code=rc, stderr=err)
+        self.assertEqual(c_launch.bucket, FailureBucket.FAILOVER_ROUTE)
+        self.assertEqual(c_launch.code, "binary_missing")
+
+        # End-to-end failover: primary fails with unknown error, backup succeeds
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work = root / "work"
+            work.mkdir()
+            cfg_path = root / "config.toml"
+            cfg_path.write_text("version = 1\n[routing]\nauto_discover_harnesses = false\n")
+            cfg = load_config(cfg_path)
+            db = StateDB(root / "state")
+            primary = RouteSpec("local", "mock", "acc_a", "xai", "bad-model", cost_mode=CostMode.SUBSCRIPTION_QUOTA,
+                                capabilities=("reasoning", "architecture", "backend_code", "verification"))
+            backup = RouteSpec("local", "mock", "acc_b", "gemini", "good-model", cost_mode=CostMode.SUBSCRIPTION_QUOTA,
+                               capabilities=("reasoning", "architecture", "backend_code", "verification"))
+            db.upsert_route(primary)
+            db.upsert_route(backup)
+            seen = []
+
+            def invoke(req, attempt):
+                seen.append((req.stage_id, req.route.route_id))
+                if req.route.route_id == primary.route_id:
+                    if req.stage_id == "analyst_b":
+                        raise PermissionError("not executable")
+                    return HarnessResponse(exit_code=1, stdout="", stderr="unexpected CLI crash", requested_model=req.route.model)
+                return HarnessResponse(exit_code=0, stdout="Detailed recommendation and plan.\nVERDICT:PASS", stderr="", requested_model=req.route.model)
+
+            eng = WorkflowEngine(cfg, db, adapters={"mock": MockHarnessAdapter(invoke)})
+            call = HarnessGridMCPServer(cfg, db, engine=eng, config_path=cfg_path, ui_enabled=True)._call_tool
+            plan = call("hgrid_plan", dict(goal="评估方案", workspace_path=str(work), workflow_mode="council"))
+            res = call("hgrid_ui_execute_plan", dict(
+                plan_id=plan["plan_id"],
+                pinned_routes={"analyst_a": primary.route_id, "analyst_b": primary.route_id, "analyst_c": "__skip__", "decision": backup.route_id},
+                fallback_routes={"analyst_a": [backup.route_id], "analyst_b": [backup.route_id], "analyst_c": [], "decision": []},
+            ))
+            self.assertIn("task_id", res, res)
+            for _ in range(200):
+                st = call("hgrid_status", {"task_id": res["task_id"]})
+                if st.get("status") in {"completed", "ready_to_apply", "failed"}:
+                    break
+                time.sleep(0.025)
+            self.assertIn(st.get("status"), {"completed", "ready_to_apply"}, str(st)[:400])
+            self.assertIn(("analyst_a", primary.route_id), seen)
+            self.assertIn(("analyst_a", backup.route_id), seen)
+            self.assertIn(("analyst_b", primary.route_id), seen)
+            self.assertIn(("analyst_b", backup.route_id), seen)
+
+    def test_sync_channel_models_filters_stale_models_on_authoritative_live_probe(self):
+        from unittest.mock import patch
+        from harnessgrid.config import AccountConfig, GridConfig, RoutingConfig
+        from harnessgrid.control import ControlService
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = GridConfig(
+                accounts={
+                    "grok_build": AccountConfig(
+                        account_id="grok_build",
+                        kind="subscription_oauth",
+                        family="xai",
+                        harness="grok",
+                        models=("grok-4.7", "claude-opus-5-5", "gemini-4-carbon"),
+                        enabled=True,
+                    ),
+                    "gemini_sub": AccountConfig(
+                        account_id="gemini_sub",
+                        kind="subscription_oauth",
+                        family="gemini",
+                        harness="antigravity",
+                        models=("gemini-4-carbon", "custom-model"),
+                        enabled=True,
+                    ),
+                },
+                routing=RoutingConfig(auto_discover_harnesses=False),
+            )
+            db = StateDB(root / "state.db")
+            svc = ControlService(cfg, db, engine=WorkflowEngine(cfg, db), config_path=root / "config.toml")
+
+            with patch(
+                "harnessgrid.control.discover_live_models",
+                return_value={"supported": True, "ok": True, "source": "cli_live", "models": ["grok-4.7", "grok-4.6"], "error": None},
+            ):
+                res = svc.sync_channel_models(account_id="grok_build")
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["discovered_models"], ["grok-4.7", "grok-4.6"])
+            self.assertEqual(res["new_models"], ["grok-4.6"])
+            self.assertEqual(res["removed_models"], ["claude-opus-5-5", "gemini-4-carbon"])
+
+            with patch(
+                "harnessgrid.control.discover_live_models",
+                return_value={"supported": True, "ok": True, "source": "cli_live", "models": [], "error": None},
+            ):
+                res_empty = svc.sync_channel_models(account_id="grok_build")
+            self.assertEqual(res_empty["discovered_models"], [])
+            self.assertEqual(res_empty["removed_models"], ["grok-4.7", "claude-opus-5-5", "gemini-4-carbon"])
+
+            with patch(
+                "harnessgrid.control.discover_live_models",
+                return_value={"supported": False, "ok": True, "source": "builtin_fallback", "models": ["gemini-4-carbon", "gemini-4-neon"], "error": None},
+            ):
+                res_fb = svc.sync_channel_models(account_id="gemini_sub")
+            self.assertEqual(res_fb["discovered_models"], ["gemini-4-carbon", "gemini-4-neon", "custom-model"])
+            self.assertEqual(res_fb["removed_models"], [])
