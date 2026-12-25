@@ -111,7 +111,25 @@ def profile_model(
     return recognized_fam or account_family or "generic", ModelTier.BALANCED, DEFAULT_FALLBACK_CAPABILITIES
 
 
+def _sanitize_home(path_str: str) -> str:
+    home = str(Path.home())
+    if path_str == home or path_str.startswith(home + os.sep):
+        return "~" + path_str[len(home):]
+    return path_str
+
+
+def _find_broken_symlink(name: str) -> tuple[str, str] | None:
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        if not entry:
+            continue
+        candidate = os.path.join(entry, name)
+        if os.path.islink(candidate) and not os.path.exists(candidate):
+            return _sanitize_home(candidate), _sanitize_home(os.path.realpath(candidate))
+    return None
+
+
 def _probe_binary(names: Sequence[str], *, versions: bool = True) -> dict[str, Any]:
+    broken: tuple[str, str] | None = None
     for name in names:
         located = shutil.which(name)
         if located:
@@ -131,6 +149,17 @@ def _probe_binary(names: Sequence[str], *, versions: bool = True) -> dict[str, A
             except (OSError, subprocess.SubprocessError):
                 version_text = ""
             return {"installed": True, "binary": located, "version": version_text}
+        if broken is None:
+            broken = _find_broken_symlink(name)
+    if broken is not None:
+        return {
+            "installed": False,
+            "binary": None,
+            "version": "",
+            "issue": "broken_symlink",
+            "broken_path": broken[0],
+            "broken_target": broken[1],
+        }
     return {"installed": False, "binary": None, "version": ""}
 
 

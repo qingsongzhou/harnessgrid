@@ -16,5 +16,5 @@ Ask D to weigh conflicting evidence, unique findings and common omissions before
 | :--- | :--- | :--- |
 | `code_strict` | Design -> Sandbox Impl <-> Auto-Repair -> Cross-Family Verify | Existing Git repos, bug fixes, feature iterations |
 | `app_builder` | Spec -> UI/Backend Build <-> Smoke Repair -> Verify | Building a new app/prototype (silent Git time-machine if no `.git`) |
-| `research_ops` | Outline -> Draft (Folder Sandbox) -> Fact-Check | Non-code folders, reports, PM/ops documents |
-| `council_decision` | **Parallel blind `analyst_a`, `analyst_b`, `analyst_c` -> Synthesizer `decision` (D)** | Architecture trade-offs, product/strategy decisions needing 3 independent perspectives before D decides |
+| `research_ops` | Outline -> Draft (Folder Sandbox) -> Fact-Check | Non-code folders, direct drafting of reports or PM/ops documents |
+| `council_decision` | **Parallel blind `analyst_a`, `analyst_b`, `analyst_c` -> Synthesizer `decision` (D)** | Architecture trade-offs, evaluations, comparisons, diagnostics, copy/description/README optimization proposals, and product/strategy decisions needing independent perspectives before D decides |

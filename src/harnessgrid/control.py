@@ -448,6 +448,7 @@ class ControlService:
         accounts_view: list[dict[str, Any]] = []
         budgets_view: list[dict[str, Any]] = []
         for acc_id, acc in sorted(self.config.accounts.items()):
+            probe_info = probed.get(acc.harness)
             accounts_view.append(
                 {
                     "account_id": acc_id,
@@ -457,6 +458,9 @@ class ControlService:
                     "family": acc.family,
                     "harness": acc.harness,
                     "enabled": acc.enabled,
+                    "harness_installed": bool(probe_info.get("installed", False)) if isinstance(probe_info, Mapping) else True,
+                    "probe_issue": probe_info.get("issue") if isinstance(probe_info, Mapping) else None,
+                    "broken_path": probe_info.get("broken_path") if isinstance(probe_info, Mapping) else None,
                     "credential_type": _credential_type_for_account(acc.kind, acc.secret_uri),
                     "is_configured": bool(acc.kind == "subscription_oauth" or acc.secret_uri),
                     "models": list(acc.models),

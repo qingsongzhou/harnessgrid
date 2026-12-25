@@ -6,6 +6,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -55,9 +56,29 @@ WORKFLOW_FIELDS = {
 }
 
 
+_COUNCIL_INTENT_RE = re.compile(
+    r"并行决策|路评审|独立评审|多视角|多模型.{0,4}(?:评审|对比|分析|建议|优化)"
+    r"|(?:优化|改进|润色|重构|升级).{0,12}(?:描述|简介|文案|方案|建议|文档|说明|介绍|README|About)"
+    r"|给出.{0,8}(?:优化|改进|对比|评审|设计|选型)?方案"
+    r"|评估|评测|对比|比较|评审|诊断|选型|决策|利弊|权衡"
+    r"|\b(?:council|compare|comparison|evaluat\w*|assess\w*|review|audit|propos\w*|recommend\w*|optimi[sz]\w*)\b",
+    re.IGNORECASE,
+)
+_RELAY_OVERRIDE_RE = re.compile(
+    r"接力实现|串行实现|按顺序实现|直接修改代码|直接写代码|动手实现|修\s*bug|修复\s*bug",
+    re.IGNORECASE,
+)
+
+
+def _looks_like_council_goal(goal: str) -> bool:
+    if not goal or _RELAY_OVERRIDE_RE.search(goal):
+        return False
+    return bool(_COUNCIL_INTENT_RE.search(goal))
+
+
 def workflow_options(args):
     options = {key: args[key] for key in WORKFLOW_FIELDS if key in args}
-    goal = args.get("goal", "")
+    goal = str(args.get("goal", ""))
     if "workflow_mode" not in options:
         if args.get("playbook") == "council_decision":
             options["workflow_mode"] = "council"
@@ -65,8 +86,9 @@ def workflow_options(args):
             options["workflow_mode"] = "custom"
             options.setdefault("parallel", "并行" in goal or "同时进行" in goal)
         elif not args.get("playbook"):
-            council = any(word in goal for word in ("并行决策", "路评审", "独立评审"))
-            options["workflow_mode"] = "council" if council else "relay"
+            options["workflow_mode"] = "council" if _looks_like_council_goal(goal) else "relay"
+        elif args.get("playbook") == "research_ops" and not args.get("check_command") and _looks_like_council_goal(goal):
+            options["workflow_mode"] = "council"
     return options if options.get("workflow_mode") else None
 
 
@@ -86,7 +108,7 @@ TOOLS_MANIFEST: list[dict[str, Any]] = [
     },
     {
         "name": "hgrid_plan",
-        "description": "FIRST action for explicit @HarnessGrid tasks including evaluation, comparison and diagnostics. Show picker before work. Keep constraints in goal. Never substitute chat answers or host subagents. Wait for confirmation unless user explicitly requests execution with defaults.",
+        "description": "FIRST action for explicit @HarnessGrid tasks including evaluation, comparison, copy/description optimization, proposals and diagnostics. Use council_decision for evaluations, comparisons, reviews, diagnostics, optimization proposals and recommendations. Show picker before work. Keep constraints in goal. Never substitute chat answers or host subagents. Wait for confirmation unless user explicitly requests execution with defaults.",
         "inputSchema": {
             "type": "object",
             "required": ["goal", "workspace_path"],

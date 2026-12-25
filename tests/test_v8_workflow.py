@@ -83,3 +83,47 @@ class WorkflowCardTest(unittest.TestCase):
                               custom_stages=[dict(stage_id=k, title=k) for k in ("first", "second")])
         self.assertEqual(status["status"], "completed", str(status)[:500])
         self.assertCountEqual([r.stage_id for r in self.calls], ["first", "second"])
+
+    def test_council_intent_inference(self):
+        from harnessgrid.mcp_server import workflow_options, workflow_template
+
+        opt = workflow_options({"goal": "优化一下github现在的描述，对新人更友好，给出优化方案"})
+        self.assertEqual(opt, {"workflow_mode": "council"})
+        self.assertEqual(workflow_template(opt, {}), "council_decision")
+
+        opt_from_research = workflow_options({
+            "goal": "优化一下github现在的描述，结合最新进展给出优化方案",
+            "playbook": "research_ops",
+        })
+        self.assertEqual(opt_from_research, {"workflow_mode": "council"})
+
+        self.assertIsNone(workflow_options({"goal": "起草一份季度运营报告", "playbook": "research_ops"}))
+        self.assertEqual(workflow_options({"goal": "接力实现登录功能"}), {"workflow_mode": "relay"})
+        self.assertEqual(workflow_options({"goal": "优化描述", "workflow_mode": "relay"}), {"workflow_mode": "relay"})
+
+    def test_broken_symlink_probe_diagnostic(self):
+        import os
+        from unittest.mock import patch
+        from harnessgrid.router.discovery import _probe_binary
+
+        with tempfile.TemporaryDirectory() as tmp:
+            link = Path(tmp) / "fake_grok_cli"
+            link.symlink_to(Path(tmp) / "missing_target_bin")
+            with patch.dict(os.environ, {"PATH": tmp}):
+                info = _probe_binary(("fake_grok_cli",))
+        self.assertFalse(info["installed"])
+        self.assertIsNone(info["binary"])
+        self.assertEqual(info.get("issue"), "broken_symlink")
+        self.assertIn("fake_grok_cli", info.get("broken_path", ""))
+        self.assertIn("missing_target_bin", info.get("broken_target", ""))
+
+    def test_ui_nowrap_and_localized_relay_stage_titles(self):
+        from harnessgrid.ui_assets import load_app_html
+
+        html = load_app_html()
+        self.assertIn(".v8 button,#settingsBtn {white-space:nowrap;flex-shrink:0}", html)
+        self.assertIn("outline: [\"大纲规划\", \"Outline\"]", html)
+        self.assertIn("draft: [\"撰写初稿\", \"Draft\"]", html)
+        self.assertIn("fact_check: [\"事实核查\", \"Fact-Check\"]", html)
+        self.assertIn("function stageTitle(", html)
+        self.assertIn("probe_issue === \"broken_symlink\"", html)

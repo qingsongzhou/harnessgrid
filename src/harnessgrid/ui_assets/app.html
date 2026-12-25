@@ -89,46 +89,47 @@
     .btn-primary {
       height: 31px; padding: 0 13px; border-radius: 8px; border: 0; background: var(--accent); color: #fff;
       font-size: 12.5px; font-weight: 500; cursor: pointer; display: inline-flex; align-items: center; gap: 6px;
-      transition: background .14s;
+      white-space: nowrap; flex-shrink: 0; transition: background .14s;
     }
     .btn-primary:hover { background: var(--accent-hover); }
     .btn-primary:disabled { opacity: .45; cursor: not-allowed; }
     .btn-secondary {
       height: 30px; padding: 0 10px; border-radius: 7px; border: 1px solid var(--border-hairline);
       background: var(--bg-surface); color: var(--text-primary); font-size: 12px; font-weight: 500;
-      cursor: pointer; display: inline-flex; align-items: center; gap: 5px;
+      cursor: pointer; display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; flex-shrink: 0;
     }
     .btn-secondary:hover { background: var(--bg-subtle); }
     .btn-secondary:disabled { opacity: .4; cursor: not-allowed; }
     .btn-tertiary {
       height: 28px; padding: 0 9px; border-radius: 6px; border: 0; background: transparent;
       color: var(--text-secondary); font-size: 12px; font-weight: 500; cursor: pointer;
-      display: inline-flex; align-items: center; gap: 4px;
+      display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; flex-shrink: 0;
     }
     .btn-tertiary:hover { background: var(--bg-subtle); color: var(--text-primary); }
     .btn-danger-ghost {
       height: 26px; padding: 0 9px; border-radius: 6px; border: 1px solid rgba(220, 38, 38, 0.25);
       background: rgba(220, 38, 38, 0.06); color: #DC2626; font-size: 11.5px; font-weight: 500;
-      cursor: pointer; display: inline-flex; align-items: center; gap: 4px;
+      cursor: pointer; display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; flex-shrink: 0;
     }
     .btn-danger-ghost:hover { background: rgba(220, 38, 38, 0.14); }
     .icon-btn {
       width: 24px; height: 24px; border-radius: 5px; border: 0; background: transparent;
       color: var(--text-secondary); cursor: pointer; display: inline-grid; place-items: center; font-size: 12px;
+      flex-shrink: 0;
     }
     .icon-btn:hover:not(:disabled) { background: var(--bg-subtle); color: var(--text-primary); }
     .icon-btn:disabled { opacity: .3; cursor: not-allowed; }
 
-    .seg { display: inline-flex; background: var(--bg-subtle); padding: 3px; border-radius: 8px; gap: 2px; }
+    .seg { display: inline-flex; background: var(--bg-subtle); padding: 3px; border-radius: 8px; gap: 2px; flex-shrink: 0; }
     .seg button {
       border: 0; background: transparent; color: var(--text-secondary); padding: 4px 11px; border-radius: 6px;
-      font-size: 12px; font-weight: 500; cursor: pointer;
+      font-size: 12px; font-weight: 500; cursor: pointer; white-space: nowrap;
     }
     .seg button.active { background: var(--bg-surface); color: var(--text-primary); box-shadow: var(--shadow-sm); }
-    .mini-seg { display: inline-flex; background: var(--bg-subtle); padding: 2px; border-radius: 7px; gap: 2px; }
+    .mini-seg { display: inline-flex; background: var(--bg-subtle); padding: 2px; border-radius: 7px; gap: 2px; flex-shrink: 0; }
     .mini-seg button {
       border: 0; background: transparent; color: var(--text-muted); padding: 3px 8px;
-      border-radius: 5px; font-size: 11px; font-weight: 500; cursor: pointer;
+      border-radius: 5px; font-size: 11px; font-weight: 500; cursor: pointer; white-space: nowrap;
     }
     .mini-seg button.active { background: var(--bg-surface); color: var(--text-primary); box-shadow: var(--shadow-sm); }
 
@@ -345,6 +346,7 @@
     .v8 .line,.positions,.grid {display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin:9px 0}
     .line b,.line small {margin-right:auto}
     .v8 button,.v8 select,.v8 input,#settingsBtn {border:1px solid var(--border-strong);border-radius:9px;background:var(--bg-surface);color:var(--text-primary);padding:6px 9px;min-height:32px;max-width:100%;font:inherit}
+    .v8 button,#settingsBtn {white-space:nowrap;flex-shrink:0}
     .v8 button:not(:disabled):hover,.v8 [aria-pressed=true],.v8 [aria-expanded=true] {color:var(--accent);border-color:var(--accent);background:var(--accent-soft)}
     .v8 .btn-primary {background:var(--accent);color:white;padding:8px 16px}
     .v8 input,.v8 select,.v8 .grid label,.modes button {min-width:0;flex:1}
@@ -1189,7 +1191,31 @@
     const routeFor = id => routes().find(m => m.route_id === id);
     const decisionIds = ["analyst_a","analyst_b","analyst_c","decision"];
     const relayIds = ["ui_design","arch_design","implement","verify"];
-    const relayTitles = ["UI 交互设计","架构设计","研发实现","测试"];
+    const STAGE_LABELS = {
+      ui_design: ["UI 交互设计", "UI Design"],
+      arch_design: ["架构设计", "Architecture"],
+      implement: ["研发实现", "Implement"],
+      verify: ["测试验收", "Verify"],
+      architect: ["架构设计", "Architecture"],
+      implementer: ["编码实现", "Implement"],
+      verifier: ["跨家族验收", "Cross-Family Verify"],
+      design: ["架构设计", "Design"],
+      spec: ["需求规格", "Spec"],
+      build: ["应用构建", "Build"],
+      outline: ["大纲规划", "Outline"],
+      draft: ["撰写初稿", "Draft"],
+      fact_check: ["事实核查", "Fact-Check"],
+      analyst_a: ["独立决策", "Independent Review"],
+      analyst_b: ["独立决策", "Independent Review"],
+      analyst_c: ["独立决策", "Independent Review"],
+      decision: ["审核汇总", "Synthesis"],
+    };
+    function stageTitle(id, rawTitle, fallback) {
+      const pair = STAGE_LABELS[id];
+      if (rawTitle && rawTitle !== id && (!pair || !pair.includes(rawTitle))) return rawTitle;
+      if (pair) return localText(pair[0], pair[1]);
+      return fallback || id;
+    }
     function makeStep(id,title,index,source) {
       const model = source ? routeFor(source.route_id) : routes()[index % routes().length];
       return {id,title,role:source?.role_type, ids:[model?.route_id || "",
@@ -1201,8 +1227,8 @@
       const rows = source?.roster || ids.map(stage_id=>({stage_id}));
       const items = rows.filter(row=>!row.skipped).map((row,i)=>{
         const id = row.stage_id;
-        const title = council ? (id === "decision" ? "审核汇总" : "独立决策") :
-          row.title && row.title !== id ? row.title : parallel ? "独立输出 "+(i+1) : relayTitles[relayIds.indexOf(id)] || id;
+        const title = council ? stageTitle(id, null) :
+          stageTitle(id, row.title, parallel ? localText("独立输出 ", "Output ") + (i + 1) : id);
         return makeStep(id,title,i,source && row);
       });
       return {mode,parallel,items,title:source?.workflow_title || ""};
@@ -1357,8 +1383,9 @@
         <div id="flow">${p.items.map((s,i)=>{
           const m=routeFor(s.ids[0]), backup=routeFor(s.ids[1]);
           const label=m?_channelFull(m):L("请选择订阅","Select subscription");
+          const displayTitle=stageTitle(s.id,s.title);
           return `<button class="node" aria-expanded="${editing?.index===i}" onclick="_editStep(${i})">
-            <b title="${esc(s.title)}">${council?String.fromCharCode(65+i):i+1} · ${esc(s.title)}</b>
+            <b title="${esc(displayTitle)}">${council?String.fromCharCode(65+i):i+1} · ${esc(displayTitle)}</b>
             <span title="${esc(label)}">● ${esc(label)}</span><strong title="${esc(m?.model)}">${esc(m?.model || "—")}</strong>
             <small class="seat-backup">${backup?L("候补","Backup")+" "+(s.ids.length-1)+" · "+esc(backup.model):L("仅用主模型","Primary only")} ⌄</small></button>`;
         }).join("")}</div>
@@ -1415,7 +1442,7 @@
       const seats = progress.seats?.length ? progress.seats :
         planned.map(item => ({ stage_id: item.stage_id, state: "pending" }));
       const stageName=id=>council ? (id==="decision"?localText("审核汇总","Synthesis"):localText("独立决策","Review")) :
-        planned.find(r=>r.stage_id===id)?.title || id;
+        stageTitle(id, planned.find(r=>r.stage_id===id)?.title);
       const subscription = (id,a) => {
         const account=progress.subscriptions?.[id];
         return account && a?.channel===account
@@ -1745,19 +1772,21 @@
 
       return `
         <div class="shell">
-          <div class="hdr" style="margin-bottom:16px;">
-            <strong style="font-size:16.5px;">HarnessGrid <span style="font-size:11.5px;color:var(--text-muted);font-weight:400;">v${esc(d.version || "0.2.2rc1")}</span></strong>
+          <div class="hdr" style="margin-bottom:8px;">
+            <strong style="font-size:16.5px;white-space:nowrap;">HarnessGrid <span style="font-size:11.5px;color:var(--text-muted);font-weight:400;">v${esc(d.version || "0.2.2rc1")}</span></strong>
             <div class="seg">
               <button class="${state.consoleTab === "rosters" ? "active" : ""}" onclick="window._setTab('rosters')">${esc(t("tabRosters"))}</button>
               <button class="${state.consoleTab === "pool" ? "active" : ""}" onclick="window._setTab('pool')">${esc(t("tabPool"))}</button>
             </div>
-            <div style="display:flex;align-items:center;gap:6px;">
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
               ${renderLangButton()}
               <button class="btn-secondary" onclick="window._refreshConsole()">${esc(t("refreshCfg"))}</button>
               <button class="btn-secondary" onclick="_monitor()">${localText("任务监控","Monitor")}</button>
-              <small>${localText("仅用订阅额度，保存默认不会修改当前草稿。探活可能消耗少量订阅额度。免确认直启","Subscription only. Probes may consume quota. Direct start")} · ${d.direct_council_enabled?t("on"):t("off")}</small>
               <button class="btn-secondary" onclick="window._smokeSub()">${esc(t("smokeBtn"))}</button>
             </div>
+          </div>
+          <div style="font-size:11.5px;color:var(--text-secondary);margin:0 0 14px;">
+            ${localText("仅用订阅额度，保存默认不会修改当前草稿。探活可能消耗少量订阅额度。免确认直启","Subscription only. Probes may consume quota. Direct start")} · ${d.direct_council_enabled?t("on"):t("off")}
           </div>
           ${state.smokeText ? `<div class="card pad" style="margin-bottom:14px;font-size:12px;">${esc(state.smokeText)}</div>` : ""}
 
@@ -1899,6 +1928,7 @@
                             <span style="font-size:11px;font-weight:400;color:var(--text-muted);">${esc(a.account_id)} · ${esc(a.harness)}</span>
                           </div>
                           <div style="font-size:11.5px;color:var(--text-secondary);margin-top:2px;">${esc((a.models || []).join(" · ") || t("noModelsCfg"))}</div>
+                          ${a.enabled && a.harness_installed === false ? `<div style="font-size:11.5px;color:var(--dot-amber);margin-top:3px;">⚠ ${esc(a.probe_issue === "broken_symlink" ? localText("CLI 软链损坏（目标文件缺失）：" + (a.broken_path || a.harness), "Broken CLI symlink (missing target): " + (a.broken_path || a.harness)) : localText("未检测到本地 CLI（" + a.harness + "），当前不可用", "Local CLI not detected (" + a.harness + "); currently unavailable"))}</div>` : ""}
                         </div>
                       </div>
                       <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
