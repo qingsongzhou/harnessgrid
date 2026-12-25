@@ -951,7 +951,8 @@ class ControlService:
             probed = probe_local_harnesses(versions=False)
             sync_discovered_routes(self.config, self.state_db, probe_report=probed)
         synced = [r for r in self.state_db.list_routes(only_usable=True)
-                  if r.cost_mode == CostMode.SUBSCRIPTION_QUOTA and self.engine.selector._is_eligible(r)[0]]
+                  if self.engine.selector._is_eligible(r)[0]]
+        synced.sort(key=lambda r: (0 if r.cost_mode == CostMode.SUBSCRIPTION_QUOTA else 1, r.route_id))
         playbook = build_effective_playbook(playbook_id, **(workflow or {}))
         if pinned_routes is None:
             pinned_routes = {}
@@ -1087,14 +1088,11 @@ class ControlService:
                 route_id not in visible or route_id not in routes for route_id in ordered_ids
             ):
                 raise ValueError(f"Select an available model and distinct backups for {stage_id}.")
-            if any(routes[route_id].cost_mode != CostMode.SUBSCRIPTION_QUOTA for route_id in chain):
-                raise ValueError(f"Backups for {stage_id} must use subscription routes.")
             costs = plan.get("route_cost_modes", {})
-            if primary in costs and routes[primary].cost_mode.value != costs[primary]:
+            if any(rid in costs and routes[rid].cost_mode.value != costs[rid] for rid in ordered_ids):
                 raise ValueError(f"The billing mode for {stage_id} changed. Preview a new plan.")
-            if any(routes[rid].cost_mode != CostMode.SUBSCRIPTION_QUOTA
-                   or not self.engine.selector._is_eligible(routes[rid])[0] for rid in ordered_ids):
-                raise ValueError(f"Select currently available subscriptions for {stage_id}.")
+            if any(not self.engine.selector._is_eligible(routes[rid])[0] for rid in ordered_ids):
+                raise ValueError(f"Select currently available routes for {stage_id}.")
             primary_routes[stage_id] = primary
             confirmed[stage_id] = ordered_ids
         return primary_routes, confirmed

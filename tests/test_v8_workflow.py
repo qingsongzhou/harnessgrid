@@ -42,7 +42,8 @@ class WorkflowCardTest(unittest.TestCase):
 
     def execute(self, **options):
         plan = self.call("hgrid_plan", dict(goal="接力实现", workspace_path=str(self.work), **options))
-        self.assertEqual([m["route_id"] for m in plan["available_models"]], self.ids[:1])
+        self.assertEqual([m["route_id"] for m in plan["available_models"]], self.ids)
+        self.assertTrue(all(r["route_id"] == self.ids[0] for r in plan["roster"] if not r.get("skipped")))
         stages = [r["stage_id"] for r in plan["roster"]]
         self.assertFalse(self.calls)
         args = dict(plan_id=plan["plan_id"], pinned_routes=dict.fromkeys(stages, self.ids[0]),
@@ -240,3 +241,30 @@ class WorkflowCardTest(unittest.TestCase):
         self.assertIn('{ timeoutMs: 65000 }', html)
         self.assertIn('r.reason === "broken_symlink"', html)
         self.assertIn('r.reason === "metered_api_skipped"', html)
+
+    def test_plan_allows_explicit_metered_channel_selection(self):
+        from harnessgrid.ui_assets import load_app_html
+
+        plan = self.call("hgrid_plan", dict(goal="并行评估方案", workspace_path=str(self.work), workflow_mode="council"))
+        self.assertEqual([m["route_id"] for m in plan["available_models"]], self.ids)
+        stages = [r["stage_id"] for r in plan["roster"] if not r.get("skipped")]
+        # Default roster stays on subscription routes; explicit metered selection is accepted on confirm
+        self.assertTrue(all(r["route_id"] == self.ids[0] for r in plan["roster"] if not r.get("skipped")))
+        pins = {s: (self.ids[1] if s == stages[0] else self.ids[0]) for s in stages}
+        result = self.call("hgrid_ui_execute_plan", dict(
+            plan_id=plan["plan_id"],
+            pinned_routes=pins,
+            fallback_routes={s: [] for s in stages},
+        ))
+        self.assertIn("task_id", result, result)
+        for _ in range(200):
+            status = self.call("hgrid_status", {"task_id": result["task_id"]})
+            if status.get("status") in {"ready_to_apply", "completed", "failed"}:
+                break
+            time.sleep(0.025)
+        self.assertIn(status.get("status"), {"completed", "ready_to_apply"}, str(status)[:300])
+
+        html = load_app_html()
+        self.assertIn('localText("渠道","Channel")', html)
+        self.assertIn("const routes = () => (state.data.available_models || []);", html)
+        self.assertIn("已包含按量计费渠道", html)

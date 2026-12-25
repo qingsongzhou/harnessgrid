@@ -1188,7 +1188,11 @@
     let flowPlan, editing, historyStack = [], launchedPlan;
     const cloneFlow = value => JSON.parse(JSON.stringify(value));
     const localText = (zh,en) => state.lang === "zh" ? zh : en;
-    const routes = () => (state.data.available_models || []).filter(m => m.cost_mode === "subscription_quota");
+    const routes = () => (state.data.available_models || []);
+    const subRoutes = () => {
+      const subs = routes().filter(m => !_isMetered(m));
+      return subs.length ? subs : routes();
+    };
     const routeFor = id => routes().find(m => m.route_id === id);
     const decisionIds = ["analyst_a","analyst_b","analyst_c","decision"];
     const relayIds = ["ui_design","arch_design","implement","verify"];
@@ -1218,7 +1222,8 @@
       return fallback || id;
     }
     function makeStep(id,title,index,source) {
-      const model = source ? routeFor(source.route_id) : routes()[index % routes().length];
+      const pool = subRoutes();
+      const model = source ? routeFor(source.route_id) : pool[index % pool.length];
       return {id,title,role:source?.role_type, ids:[model?.route_id || "",
         ...(source?.fallback_route_ids || []).filter(x => routeFor(x) && x !== model?.route_id)]};
     }
@@ -1261,7 +1266,7 @@
       p.items.forEach(s=>{
         const score=m=>Number(used.has(m.account_id))*10 +
           (s.id==="decision" ? Number(m.tier!=="flagship") : ["economy_fast","balanced","flagship"].indexOf(m.tier));
-        const best=routes().sort((a,b)=>score(a)-score(b))[0];
+        const best=subRoutes().slice().sort((a,b)=>score(a)-score(b))[0];
         if(best){used.add(best.account_id); s.ids=[best.route_id];}
       });
       state.planPins=Object.fromEntries(p.items.map(s=>[s.id,s.ids[0]]));
@@ -1284,10 +1289,10 @@
       const saved=library()[i];
       flowPlan={...saved,items:saved.items.map((item,n)=>{
         const ids=item.ids.filter(routeFor);
-        if(!routeFor(item.ids[0])) ids.unshift(routes()[0]?.route_id || "");
+        if(!routeFor(item.ids[0])) ids.unshift(subRoutes()[0]?.route_id || "");
         return {...item,id:"step_"+(n+1),ids:[...new Set(ids)]};
       })};
-      showToast(localText("请核对订阅与候补，不可用路线已调整","Review subscriptions and backups"));
+      showToast(localText("请核对渠道与候补，不可用路线已调整","Review channels and backups"));
     });
     window._editStep = i=>{
       const items=flowPlan.items;
@@ -1328,13 +1333,20 @@
       else [ids[i],ids[i+dir]]=[ids[i+dir],ids[i]];
       render();
     };
+    function _planChannelOptionText(m) {
+      const full = _channelFull(m);
+      if (_isMetered(m) && !/按量|metered/i.test(full)) {
+        return full + " (" + t("metered") + ")";
+      }
+      return full;
+    }
     function routePicker(id,i) {
       const current=routeFor(id), key=_channelKey(current);
       const channels=[...new Map(routes().map(m=>[_channelKey(m),m])).values()];
       const option=(v,text,selected)=>`<option value="${esc(v)}" ${selected?"selected":""}>${esc(text)}</option>`;
-      return `<div class="grid"><label>${localText("订阅","Subscription")}
+      return `<div class="grid"><label>${localText("渠道","Channel")}
         <select onchange="_pickChannel(${i},this.value)">${current?"":option("","—",true)}
-        ${channels.map(m=>option(_channelKey(m),_channelFull(m),_channelKey(m)===key)).join("")}</select></label>
+        ${channels.map(m=>option(_channelKey(m),_planChannelOptionText(m),_channelKey(m)===key)).join("")}</select></label>
         <label>${localText("模型","Model")}<select onchange="_pickRoute(${i},this.value)">
         ${routes().filter(m=>_channelKey(m)===key).map(m=>option(m.route_id,m.model,m.route_id===id)).join("")}</select></label></div>`;
     }
@@ -1383,17 +1395,17 @@
         <small>${council?L("独立判断后集中审核 · 只读","Independent reviews · Read only"):p.parallel?L("分别输出结果 · 只读","Separate outputs · Read only"):L("按顺序交接，每一步都能看到上一步的成果。","Each stage receives prior outputs.")}</small>
         <div id="flow">${p.items.map((s,i)=>{
           const m=routeFor(s.ids[0]), backup=routeFor(s.ids[1]);
-          const label=m?_channelFull(m):L("请选择订阅","Select subscription");
+          const label=m?_channelFull(m):L("请选择渠道","Select channel");
           const displayTitle=stageTitle(s.id,s.title);
           return `<button class="node" aria-expanded="${editing?.index===i}" onclick="_editStep(${i})">
             <b title="${esc(displayTitle)}">${council?String.fromCharCode(65+i):i+1} · ${esc(displayTitle)}</b>
-            <span title="${esc(label)}">● ${esc(label)}</span><strong title="${esc(m?.model)}">${esc(m?.model || "—")}</strong>
+            <span title="${esc(label)}">● ${esc(label)}${_isMetered(m) && !/按量|metered/i.test(label) ? ` <span class="billing-chip">${esc(t("metered"))}</span>` : ""}</span><strong title="${esc(m?.model)}">${esc(m?.model || "—")}</strong>
             <small class="seat-backup">${backup?L("候补","Backup")+" "+(s.ids.length-1)+" · "+esc(backup.model):L("仅用主模型","Primary only")} ⌄</small></button>`;
         }).join("")}</div>
         ${editing?flowEditor(p):""}
         ${!council?`<div class="line"><input id="flowName" maxlength="80" placeholder="${L("流程名称","Name")}" value="${esc(p.title)}" oninput="flowPlan.title=this.value">
           <button ${editing?"disabled":""} onclick="_saveFlow()">${L("另存为自定义流程","Save as custom")}</button></div>`:""}
-        <div class="line"><small>✓ ${L("仅用订阅额度 · 按候补顺序切换","Subscriptions only · Ordered backups")}</small>
+        <div class="line"><small>${p.items.some(s=>s.ids.some(id=>_isMetered(routeFor(id)))) ? `⚠ ${L("已包含按量计费渠道 · 按候补顺序切换","Includes metered API channel · Ordered backups")}` : `✓ ${L("仅用订阅额度 · 按候补顺序切换","Subscriptions only · Ordered backups")}`}</small>
         <button id="go" class="btn-primary" ${editing||invalid?"disabled":""} onclick="_planExecute(state.data.plan_id)">${L("确认并开始","Confirm and start")} →</button></div>
         </fieldset></div></div></div>`;
     }
@@ -2182,7 +2194,7 @@
             data.available_models=refreshed.available_models;
             data.plan_id=refreshed.plan_id;
           }
-        } catch {showToast(localText("刷新订阅失败","Refresh failed"));}
+        } catch {showToast(localText("刷新渠道失败","Refresh failed"));}
       }
       if(previousCard!==session) return;
       previousCard = null;
