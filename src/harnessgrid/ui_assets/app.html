@@ -1516,18 +1516,22 @@
       if(!flowPlan || (flowPlan.mode===mode && flowPlan.parallel===parallel)) return;
       if(state.planExecuting) return;
       const planId = state.data?.plan_id;
-      if(planId && bridge && typeof bridge.callTool === "function" && bridge.initialized) {
+      const original = state.data;
+      if(planId && (original.plan_revision || bridge?.initialized)) {
+        state.planExecuting = true;
         try {
           const recomputed = await bridge.callTool("hgrid_ui_open_console", {
             recompute_plan_id: planId,
             workflow_mode: mode,
             parallel: Boolean(parallel),
           });
-          if(recomputed && recomputed.ok && recomputed.plan_id === planId) {
-            historyStack.push(cloneFlow(flowPlan));
-            if(historyStack.length>60) historyStack.shift();
+          if(state.data !== original) return;
+          if(recomputed?.ok && recomputed.plan_id === planId && recomputed.workflow_mode === mode &&
+             (!original.plan_revision || (recomputed.plan_revision > original.plan_revision &&
+              recomputed.task_id === original.task_id && recomputed.goal_digest === original.goal_digest))) {
+            historyStack.length = 0;
             editing = null;
-            state.data = Object.assign({}, state.data, recomputed);
+            state.data = recomputed;
             flowPlan = preset(recomputed.workflow_mode || mode, Boolean(recomputed.parallel ?? parallel), recomputed);
             render();
             showToast(localText(
@@ -1537,7 +1541,14 @@
             return;
           }
         } catch (_) {
-          // Fall back to local preset if host bridge cannot recompute
+          // Preserve the confirmed preview if the bridge fails.
+        } finally {
+          state.planExecuting = false;
+          render();
+        }
+        if(original.plan_revision) {
+          showToast(localText("排班重算失败，已保留原模式，请重新预览。","Recompute failed. Refresh the preview."));
+          return;
         }
       }
       changeFlow(()=>flowPlan=preset(mode,parallel));
@@ -2412,7 +2423,7 @@
         if(state.data?.config_digest) execPayload.config_digest = state.data.config_digest;
         const res = await bridge.callTool("hgrid_ui_execute_plan", execPayload);
         state.planExecuting = false;
-        if (res && res.task_id) {
+        if (res && res.ok !== false && res.task_id && (!execPayload.task_id || res.task_id === execPayload.task_id)) {
           const avail = (state.data && state.data.available_models) || [];
           const byId = new Map(avail.map(m => [m.route_id, m]));
           launchedPlan={id:planId,flow:cloneFlow(flowPlan)};

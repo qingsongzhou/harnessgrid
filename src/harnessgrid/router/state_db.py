@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import threading
 import uuid
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -198,6 +199,7 @@ class StateDB:
         except OSError as exc:
             raise StateStoreUnavailableError(f"Cannot prepare state directory {state_dir}: {exc}") from exc
         self.db_path = self.state_dir / "state.sqlite3"
+        self._scope = threading.local()
         self._decisions_dir: Path | None = None
         self._initialize()
 
@@ -247,8 +249,23 @@ class StateDB:
             conn.close()
 
     @contextmanager
-    def write_tx(self) -> Iterator[sqlite3.Connection]:
+    def planning_session(self) -> Iterator[None]:
+        """Share one handle within this synchronous plan, retaining per-operation transactions."""
+        if getattr(self._scope, "conn", None) is not None:
+            yield
+            return
         conn = self._connect()
+        self._scope.conn = conn
+        try:
+            yield
+        finally:
+            del self._scope.conn
+            conn.close()
+
+    @contextmanager
+    def write_tx(self) -> Iterator[sqlite3.Connection]:
+        shared = getattr(self._scope, "conn", None)
+        conn = shared or self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE;")
             yield conn
@@ -266,11 +283,13 @@ class StateDB:
             self._safe_rollback(conn)
             raise
         finally:
-            conn.close()
+            if shared is None:
+                conn.close()
 
     @contextmanager
     def read_conn(self) -> Iterator[sqlite3.Connection]:
-        conn = self._connect()
+        shared = getattr(self._scope, "conn", None)
+        conn = shared or self._connect()
         try:
             # Verify header integrity on read so mid-flight file corruption is caught immediately.
             row = conn.execute("PRAGMA quick_check(1);").fetchone()
@@ -282,7 +301,8 @@ class StateDB:
         except (sqlite3.Error, OSError) as exc:
             raise StateStoreUnavailableError(f"Ledger read failed: {exc}") from exc
         finally:
-            conn.close()
+            if shared is None:
+                conn.close()
 
     @staticmethod
     def _safe_rollback(conn: sqlite3.Connection) -> None:

@@ -67,7 +67,10 @@ def workflow_options(args):
             options["workflow_mode"] = "custom"
             options.setdefault("parallel", "并行" in goal or "同时进行" in goal)
         elif not args.get("playbook"):
-            options["workflow_mode"] = "council" if _looks_like_council_goal(goal) else "relay"
+            from .workflow.planner import safe_plan_workflow
+            options["workflow_mode"] = safe_plan_workflow(
+                goal, check_command=args.get("check_command"), host_mode_hint=args.get("host_mode_hint")
+            )["mode"]
         elif args.get("playbook") == "research_ops" and not args.get("check_command") and _looks_like_council_goal(goal):
             options["workflow_mode"] = "council"
     return options if options.get("workflow_mode") else None
@@ -103,9 +106,10 @@ TOOLS_MANIFEST: list[dict[str, Any]] = [
                                    "Assign different subquestions only if the user explicitly requests division of work.",
                 },
                 "workspace_path": {"type": "string"},
+                "host_mode_hint": {"enum": ["council", "relay"], "type": "string"},
+                "host_profile_hint": {"enum": ["fast_impl", "ui_impl", "arch_impl", "full_relay"], "type": "string"},
                 "playbook": {
                     "type": "string",
-                    "default": "code_strict",
                     "enum": ["code_strict", "app_builder", "research_ops", "council_decision"],
                 },
                 "design_context": {"type": "string"},
@@ -560,6 +564,8 @@ class HarnessGridMCPServer:
                 workspace_path=str(arguments["workspace_path"]),
                 playbook_id=workflow_template(options, arguments),
                 workflow=options,
+                host_mode_hint=arguments.get("host_mode_hint"),
+                host_profile_hint=arguments.get("host_profile_hint"),
                 fallback_routes=arguments.get("fallback_routes"),
                 design_context=arguments.get("design_context"),
                 strategy_override=arguments.get("strategy"),
@@ -602,6 +608,21 @@ class HarnessGridMCPServer:
                     "tech_detail": {"plan_id": plan_id, "expected_goal_digest": req_goal_digest, "actual_goal_digest": plan_goal_digest},
                 }
 
+            identity = ("task_id", "goal_digest", "config_digest", "plan_revision")
+            if "plan_revision" in arguments and str(arguments["plan_revision"]) != str(plan_rev):
+                return {"ok": False, "error": "stale_plan_revision", "user_message": "排班版本已变化，请重新预览。"}
+            if plan_rev > 1 or any(k in arguments for k in identity):
+                if not all(arguments.get(k) for k in identity):
+                    return {"ok": False, "error": "incomplete_identity", "user_message": "卡片信息不完整，请重新预览。"}
+            mode = plan_rec.get("workflow_mode")
+            parallel = bool((plan_rec.get("workflow") or {}).get("parallel"))
+            if arguments.get("workflow_mode", mode) != mode or (
+                mode == "custom" and bool(arguments.get("parallel", parallel)) != parallel
+            ):
+                return {"ok": False, "error": "workflow_mode_mismatch", "user_message": "执行模式已变化，请重新计算排班。",
+                        "tech_detail": {"plan_id": plan_id, "expected_mode": mode}}
+            if self.control._compute_goal_digest(str(plan_rec.get("goal") or "")) != plan_goal_digest:
+                return {"ok": False, "error": "goal_mismatch", "user_message": "任务目标已变化，请重新预览。"}
             effective_plan = dict(plan_rec)
             if "workflow_mode" in arguments:
                 from .workflow.playbooks import build_effective_playbook
@@ -648,6 +669,8 @@ class HarnessGridMCPServer:
 
             with (plans_dir / f"{plan_id}.lock").open("a") as lock:
                 fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+                if self.control.load_plan(plan_id) != plan_rec:
+                    return {"ok": False, "error": "stale_plan_revision", "user_message": "排班已更新，请重新预览。"}
                 previous = None
                 if receipt_path.is_file():
                     previous = json.loads(receipt_path.read_text(encoding="utf-8"))
@@ -723,7 +746,14 @@ class HarnessGridMCPServer:
                         "tech_detail": valid_detail,
                     }
 
-                primaries, confirmed = self.control.confirm_plan_routes(effective_plan, merged_pins, backups)
+                try:
+                    primaries, confirmed = self.control.confirm_plan_routes(effective_plan, merged_pins, backups)
+                except ValueError as exc:
+                    if req_rev is None:
+                        raise
+                    return {"ok": False, "error": "invalid_model_selection",
+                            "user_message": "主选或替补不可用、重复或计费方式已变化，请重新预览并核对模型。",
+                            "tech_detail": {"plan_id": plan_id, "reason": str(exc)}}
                 receipt = {
                     "confirmed_routes": confirmed,
                     "pinned_routes": primaries,

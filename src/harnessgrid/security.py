@@ -148,10 +148,14 @@ def sanitize_text(text: str, extra_secrets: Iterable[str] = ()) -> str:
 
 def sanitize_mapping(payload: Mapping[str, Any], extra_secrets: Iterable[str] = ()) -> dict[str, Any]:
     """Recursively sanitize strings inside a JSON-compatible mapping."""
+    secrets = tuple(extra_secrets)
+    masked: dict[str, str] = {}
 
     def _walk(node: Any) -> Any:
         if isinstance(node, str):
-            return sanitize_text(node, extra_secrets=extra_secrets)
+            if node not in masked:
+                masked[node] = sanitize_text(node, extra_secrets=secrets)
+            return masked[node]
         if isinstance(node, Mapping):
             return {str(k): _walk(v) for k, v in node.items()}
         if isinstance(node, (list, tuple)):

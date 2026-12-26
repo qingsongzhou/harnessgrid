@@ -264,6 +264,10 @@ class P0P1AcceptanceTests(IsolatedEnvTestCase):
         ro_override = plan_workflow("不要修改代码，评估架构", host_mode_hint="relay")
         self.assertEqual(ro_override["mode"], "council")
         self.assertTrue(ro_override["read_only_enforced"])
+        from harnessgrid.mcp_server import workflow_options
+        self.assertEqual(workflow_options({"goal": "看看这个"})["workflow_mode"], "council")
+        self.assertEqual(workflow_options({"goal": "只读评估", "host_mode_hint": "relay"})["workflow_mode"], "council")
+        self.assertEqual(plan_workflow("微调深色主题配色")["profile"], "ui_impl")
 
         # Conflict sets conflict_detected & fallback_to_manual
         conf = plan_workflow("不要修改代码，顺便把这个 bug 直接修复了")
@@ -660,6 +664,16 @@ class P0P1AcceptanceTests(IsolatedEnvTestCase):
             self.assertEqual(routes[0].quota_tier, QuotaTier.STANDARD)
             self.assertEqual(routes[0].quota_source, "user_override")
 
+            # A missing cache schedules a background refresh without probing inline.
+            with tempfile.TemporaryDirectory() as isolated:
+                cfg = parse_config_mapping({"version": 1, "routing": {"auto_discover_harnesses": True}})
+                db = StateDB(Path(isolated))
+                ctl = ControlService(cfg, db, config_path=Path(isolated) / "config.toml")
+                with patch("harnessgrid.control.probe_local_harnesses", return_value={"antigravity": {"installed": True}}), \
+                     patch("harnessgrid.router.discovery.GLOBAL_QUOTA_PROBE_MANAGER.schedule_probe") as schedule:
+                    ctl.plan_task(goal="评估方案", workspace_path=isolated, playbook_id="council_decision")
+                    schedule.assert_called_once_with("antigravity", db.state_dir)
+
             # 5. AsyncQuotaProbeManager: concurrent dedup + failure exponential backoff
             mgr = AsyncQuotaProbeManager(base_backoff_seconds=5.0, max_backoff_seconds=60.0)
             calls = {"count": 0}
@@ -702,17 +716,29 @@ class P0P1AcceptanceTests(IsolatedEnvTestCase):
             cfg = load_config(cfg_path)
             db = StateDB(root / "state")
             launches = {"count": 0}
+            actual = []
 
             def handler(req: HarnessRequest, _attempt: int) -> HarnessResponse:
                 launches["count"] += 1
+                actual.append((req.stage_id, req.route.route_id))
                 return HarnessResponse(exit_code=0, stdout="Detailed finding.\nVERDICT:PASS", stderr="", requested_model=req.route.model)
 
             engine = WorkflowEngine(cfg, db, adapters={"mock": MockHarnessAdapter(handler)})
             srv = HarnessGridMCPServer(cfg, db, engine=engine, config_path=cfg_path, ui_enabled=True)
 
             # 1. Initial plan (v1) in council mode
-            p1 = srv._call_tool("hgrid_plan", {
+            readonly = srv._call_tool("hgrid_plan", {
                 "goal": "并行评估这套新方案，不要修改代码",
+                "workspace_path": str(work),
+                "workflow_mode": "council",
+            })
+            denied = srv._call_tool("hgrid_ui_open_console", {
+                "recompute_plan_id": readonly["plan_id"], "workflow_mode": "relay",
+            })
+            self.assertEqual(denied["error"], "read_only_conflict")
+            self.assertEqual(launches["count"], 0)
+            p1 = srv._call_tool("hgrid_plan", {
+                "goal": "评估并实现缓存优化方案",
                 "workspace_path": str(work),
                 "workflow_mode": "council",
             })
@@ -808,8 +834,22 @@ class P0P1AcceptanceTests(IsolatedEnvTestCase):
                 "pinned_routes": pins,
                 "fallback_routes": {s: [] for s in stages},
             }
+            wrong_mode = {**confirm_args, "workflow_mode": "council"}
+            self.assertEqual(srv._call_tool("hgrid_ui_execute_plan", wrong_mode)["error"], "workflow_mode_mismatch")
+            incomplete = dict(confirm_args)
+            incomplete.pop("plan_revision")
+            self.assertEqual(srv._call_tool("hgrid_ui_execute_plan", incomplete)["error"], "incomplete_identity")
+            for invalid in (pins[stages[0]], "route-not-in-preview"):
+                backups = {**confirm_args["fallback_routes"], stages[0]: [invalid]}
+                rejected = srv._call_tool("hgrid_ui_execute_plan", {**confirm_args, "fallback_routes": backups})
+                self.assertEqual(rejected["error"], "invalid_model_selection")
+            self.assertEqual(launches["count"], 0)
             with ThreadPoolExecutor(max_workers=8) as pool:
                 results = list(pool.map(lambda _: srv._call_tool("hgrid_ui_execute_plan", confirm_args), range(8)))
+            worker = srv._launches[p2["task_id"]]
+            worker.join(timeout=5)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(actual, list(pins.items()))
             tids = {r.get("task_id") for r in results}
             self.assertEqual(tids, {p2["task_id"]})
             replayed_count = sum(1 for r in results if r.get("replayed"))
@@ -822,8 +862,6 @@ class P0P1AcceptanceTests(IsolatedEnvTestCase):
             self.assertFalse(conflict_res["ok"])
             self.assertEqual(conflict_res["error"], "plan_already_confirmed")
 
-            # Wait for background mock thread to settle before temp dir cleanup
-            srv._call_tool("hgrid_wait", {"task_id": p2["task_id"], "timeout_seconds": 5, "poll_interval_ms": 20})
 
     # ------------------------------------------------------------------
     # A13: Pre-Exec Revalidation, Auth Boundary Pause, Partial-Write Resume,

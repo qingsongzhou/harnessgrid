@@ -11,6 +11,7 @@ import tempfile
 import time
 import tomllib
 import uuid
+from functools import wraps
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -1101,6 +1102,14 @@ class ControlService:
         except ValueError:
             return None
 
+    def _with_planning_session(method):
+        @wraps(method)
+        def wrapped(self, **kwargs):
+            with self.state_db.planning_session():
+                return method(self, **kwargs)
+        return wrapped
+
+    @_with_planning_session
     def plan_task(
         self,
         *,
@@ -1126,6 +1135,7 @@ class ControlService:
             PLANNER_RULE_VERSION,
             build_council_recommendation,
             recommend_relay_stages,
+            requires_read_only,
             safe_plan_workflow,
         )
         from .workflow.playbooks import build_effective_playbook
@@ -1146,7 +1156,7 @@ class ControlService:
                 self.state_db,
                 probe_report=probed,
                 allow_live_exec=False,
-                trigger_async_probe=False,
+                trigger_async_probe=bool(probed.get("antigravity", {}).get("installed")),
                 now_dt=ref_dt,
                 out_snapshot=routing_snap,
             )
@@ -1171,6 +1181,10 @@ class ControlService:
         recommendation: dict[str, Any] | None = None
         full_relay_playbook = None
         wf_mode = (effective_workflow or {}).get("workflow_mode")
+        if requires_read_only(goal) and (wf_mode or ("council" if playbook_id == "council_decision" else "relay")) != "council":
+            return {"ok": False, "error": "read_only_conflict",
+                    "user_message": "目标要求只读，无法使用写入流程。请使用议会或先修订任务目标。",
+                    "tech_detail": {"workflow_mode": wf_mode, "playbook_id": playbook_id}}
         planner_auto_applied = False
 
         if wf_mode == "relay" and not (effective_workflow or {}).get("custom_stages"):
@@ -1504,7 +1518,15 @@ class ControlService:
             }
         )
 
-    def recompute_plan(
+    def recompute_plan(self, plan_id: str, **options: Any) -> dict[str, Any]:
+        plans = self.engine.runs_dir / "_plans"
+        if not re.fullmatch(r"pln_[0-9a-f]{10}", plan_id) or not plans.is_dir():
+            return {"ok": False, "error": "invalid_plan_id"}
+        with (plans / f"{plan_id}.lock").open("a") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            return self._recompute_plan_locked(plan_id, **options)
+
+    def _recompute_plan_locked(
         self,
         plan_id: str,
         *,

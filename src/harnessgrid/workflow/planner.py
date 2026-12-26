@@ -34,6 +34,7 @@ _READ_ONLY_NOUN_RE = re.compile(
 )
 
 _READ_ONLY_CONSTRAINT_RE = re.compile(
+    r"(?:不要|禁止|暂不|先不|别)(?:实现|开发|执行|重构|写入)|不动源码|只给方案|再决定是否|仅给出.{0,24}(?:建议|思路|方案)|"
     r"只读|仅读|不要修改(?:任何)?(?:代码|文件|仓库)?|不修改(?:任何)?(?:代码|文件)?|不改(?:任何)?(?:代码|文件)"
     r"|不要改(?:代码|文件)|禁止修改|禁止写入|不要写(?:代码|文件)|勿改代码|只做(?:评估|评审|分析|调研|诊断)"
     r"|仅(?:做)?(?:评估|评审|分析|调研|诊断|建议|对比)|先不改(?:代码)?|先别(?:急着)?改|不要直接修改"
@@ -56,7 +57,7 @@ _EXPLICIT_RELAY_RE = re.compile(
 
 # Sequential mixed phrasing: compare/evaluate THEN directly implement
 _EVAL_THEN_IMPL_RE = re.compile(
-    r"(?:先|在)?(?:评估|比较|对比|评审|调研).{0,24}(?:后|再|然后).{0,10}(?:直接)?(?:实施|实现|落地|开发|重构|改代码|改造)"
+    r"(?:先|在)?(?:评估|比较|对比|评审|调研).{0,24}(?:后(?!端|台)|再|然后)[，, ]*(?:请|立即|直接)?(?:实施|实现|落地|开发|重构|改代码|改造)"
     r"|\b(?:compare|evaluat\w*|assess\w*|review)\b.{0,40}\b(?:then|and\s+then|before)\b.{0,20}\b(?:implement|build|refactor|fix|apply|code)\b",
     re.IGNORECASE,
 )
@@ -68,6 +69,7 @@ _UNCERTAIN_FIX_PHRASE_RE = re.compile(
 )
 
 _WRITE_ACTION_RE = re.compile(
+    r"^(?:请)?(?:改正|修正|修改版本|搭建|补.{0,6}单测|把.{1,24}改[为到成])|"
     r"(?:^|[^不勿禁别未])(?:修复|修\s*bug|改\s*bug|解决.{0,8}(?:bug|报错|异常|崩溃|超时|死锁|问题)|实现|开发|编写|新增|添加|补充|构建|重构|改造|迁移|接入|落地|集成|补齐|修改代码|改代码|写单测|补单测|补测试|修复测试|调优样式|优化布局|改一下|改个|微调|升级.{0,10}(?:协议|接口|组件|引擎|架构|样式|布局))"
     r"|\b(?:implement|build|develop|create|add|refactor|migrate|integrate|fix|bugfix|hotfix|patch|write\s+(?:code|tests?)|update\s+(?:ui|css|layout|code|schema|api)|refine)\b",
     re.IGNORECASE,
@@ -163,8 +165,12 @@ def looks_like_council_goal(goal: str) -> bool:
     """Determine whether an untagged goal asks for multi-model council decision vs implementation."""
     if not goal or not goal.strip():
         return False
-    decision = plan_workflow(goal)
+    decision = safe_plan_workflow(goal)
     return decision["mode"] == "council" and decision.get("matched_rule") != "ambiguous_conservative_readonly"
+
+
+def requires_read_only(goal: str) -> bool:
+    return bool(_READ_ONLY_CONSTRAINT_RE.search(_READ_ONLY_NOUN_RE.sub(" ", goal)))
 
 
 def _detect_mode_and_constraints(
@@ -179,7 +185,7 @@ def _detect_mode_and_constraints(
 
     text_without_ro_nouns = _READ_ONLY_NOUN_RE.sub(" ", text)
     text_for_write = _UNCERTAIN_FIX_PHRASE_RE.sub(" ", text)
-    read_only = bool(_READ_ONLY_CONSTRAINT_RE.search(text_without_ro_nouns))
+    read_only = requires_read_only(text)
     explicit_council = bool(_EXPLICIT_COUNCIL_RE.search(text))
     explicit_relay = bool(_EXPLICIT_RELAY_RE.search(text))
     eval_then_impl = bool(_EVAL_THEN_IMPL_RE.search(text))
@@ -187,6 +193,18 @@ def _detect_mode_and_constraints(
     is_diagnostic = bool(_DIAGNOSTIC_ONLY_RE.search(text))
     has_council_intent = bool(_COUNCIL_INTENT_RE.search(text))
     is_vague = (not text) or bool(_VAGUE_GOAL_RE.match(text))
+    # Review requests often describe a proposed implementation or a failed build.
+    review_subject = re.search(
+        r"^(?:请)?(?:讨论|对比|比较|读一下|评审|评估|分析|审查|review\b|diagnose\b|compare\b)",
+        text, re.I,
+    )
+    additional_action = re.search(
+        r"(?:并|然后|再|同时|[，,。；;])\s*(?:请|直接|立即)?(?:实现|修复|开发|改|重构|执行|落地)"
+        r"|\b(?:then|and)\s+(?:implement|fix|build|refactor)\b", text, re.I,
+    )
+    if review_subject and not (additional_action or eval_then_impl or explicit_relay or has_check):
+        has_council_intent = True
+        has_write_action = False
 
     # Strip negated write clauses when checking whether a read-only goal also asks to write
     non_negated_text = _READ_ONLY_CONSTRAINT_RE.sub(" ", _UNCERTAIN_FIX_PHRASE_RE.sub(" ", text_without_ro_nouns))
@@ -441,11 +459,13 @@ def recommend_relay_stages(
     has_frozen = bool(design_context and str(design_context).strip())
     valid_profile_hint = host_profile_hint if host_profile_hint in VALID_RELAY_PROFILES else None
 
-    has_ui = bool(_UI_SIGNAL_RE.search(text))
-    has_arch = bool(_ARCH_BACKEND_SIGNAL_RE.search(text))
+    full_stack = bool(re.search(r"前后端|全栈|\bfull[- ]?stack\b", text, re.I))
+    has_ui = full_stack or bool(_UI_SIGNAL_RE.search(text))
+    has_arch = full_stack or bool(_ARCH_BACKEND_SIGNAL_RE.search(text))
     is_complex = bool(_COMPLEX_TASK_RE.search(text)) or (has_ui and has_arch) or preserve_design
     is_fast_fix = (
         bool(_FAST_FIX_RE.search(text))
+        and not (has_ui and re.search(r"配色|主题|视觉设计|\b(?:theme|color scheme)\b", text, re.I))
         and not bool(_EXPLICIT_DESIGN_REQUEST_RE.search(text))
         and not is_complex
     )

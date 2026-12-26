@@ -716,6 +716,12 @@ test("plan card displays bound goal, revision, quota explainability, recomputes 
   assert.match(htmlV1, /主力充沛 · 实时探针 · 新鲜 · 68%/);
   assert.match(htmlV1, /低置信度测试提示/);
 
+  const workingBridge = bridge.callTool;
+  bridge.callTool = async () => ({ok:false});
+  await context.window._mode("relay");
+  assert.equal(state.data.plan_revision, 1);
+  assert.equal(state.planExecuting, false);
+  bridge.callTool = workingBridge;
   // Switching mode calls server recompute, bumps revision to v2, recomputes seats & backups, and keeps goal displayed!
   await context.window._mode("relay");
   assert.equal(state.data.plan_revision, 2);
