@@ -68,7 +68,9 @@ class WorkflowCardTest(IsolatedEnvTestCase):
         self.assertEqual(status["status"], "ready_to_apply", str(status)[:500])
         self.assertEqual([r.stage_id for r in self.calls], ["ui_design", "arch_design", "implement", "verify"])
         self.assertIn("result-implement", self.calls[-1].prompt)
-        self.assertEqual([r.timeout_seconds for r in self.calls], [600, 600, 1800, 600])
+        # Subtracting monotonic timestamps can leave a fractional rounding error.
+        for request, expected in zip(self.calls, (600, 600, 1800, 600), strict=True):
+            self.assertAlmostEqual(request.timeout_seconds, expected, delta=1e-6)
         self.assertFalse((self.work / "output.txt").exists())
 
     def test_design_only_relay(self):
