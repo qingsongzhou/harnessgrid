@@ -60,6 +60,14 @@ def classify_failure(
             scope="route",
         )
 
+    if exit_code == 65 and stderr in ("verifier_read_denied", "missing_verdict"):
+        return ClassifiedFailure(bucket=FailureBucket.FAILOVER_ROUTE, code=stderr,
+                                 reason="Verifier could not read files in headless mode"
+                                 if stderr == "verifier_read_denied" else "Verifier returned no verdict",
+                                 scope="route")
+    if exit_code == 65 and stderr in ("empty_cli_output", "missing_final_message"):
+        return ClassifiedFailure(bucket=FailureBucket.REPAIR_STAGE, code=stderr,
+                                 reason="CLI returned no final answer", scope="route")
     combined = f"{stderr}\n{stdout}"
     lower = combined.lower()
     reset_at = extract_reset_at(combined)

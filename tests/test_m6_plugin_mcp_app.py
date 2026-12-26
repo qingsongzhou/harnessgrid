@@ -38,7 +38,7 @@ class TestM6PluginMCPApp(IsolatedEnvTestCase):
         from harnessgrid.workflow.engine import _cap_tail
 
         html = load_app_html()
-        self.assertNotIn('sendMessage(t("launchChat"', html)
+        self.assertIn('reportOnce(res.task_id + "/start"', html)
         self.assertIn('sendMessage(t("completeChat"', html)
         self.assertIn("state.notifyChatTaskId === taskId", html)
         self.assertIn("window._planApplyLightPreset =", html)

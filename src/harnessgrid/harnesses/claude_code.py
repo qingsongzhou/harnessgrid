@@ -48,9 +48,18 @@ class ClaudeCodeAdapter(HarnessAdapter):
             if isinstance(parsed, dict) and parsed.get("model"):
                 observed_model = str(parsed["model"])
                 evidence = "observed_metadata"
+            if not rc and isinstance(parsed, dict) and parsed.get("is_error"):
+                rc, stderr = 1, str(parsed.get("result") or "cli_error")
+            if not rc:
+                stdout = parsed.get("result") if isinstance(parsed, dict) else ""
+                if not isinstance(stdout, str):
+                    stdout = ""
         except json.JSONDecodeError:
-            pass
+            if not rc:
+                stdout = ""
 
+        if not rc and not stdout.strip():
+            rc, stderr = 65, "missing_final_message"
         return HarnessResponse(
             exit_code=rc,
             stdout=stdout,

@@ -82,6 +82,9 @@ class TestM1StateDB(IsolatedEnvTestCase):
 
             # Settle one at actual spend 0.20 -> frees 0.30
             db.settle_budget(admitted[1].reservation_id, 0.20)
+            db.settle_budget(admitted[1].reservation_id, 0.20)
+            with self.assertRaises(KeyError):
+                db.settle_budget(admitted[1].reservation_id, 0.21)
             summary2 = db.get_daily_spend_summary("deepseek_api", day_bucket="2026-12-06")
             self.assertAlmostEqual(summary2["settled"], 0.20)
             self.assertAlmostEqual(summary2["reserved"], 1.00)

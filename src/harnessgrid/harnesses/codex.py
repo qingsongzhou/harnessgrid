@@ -52,6 +52,7 @@ class CodexAdapter(HarnessAdapter):
         observed_model: str | None = None
         evidence = "cli_accepted"
         extracted_messages: list[str] = []
+        failed = False
         for line in stdout.splitlines():
             line = line.strip()
             if not line.startswith("{"):
@@ -60,6 +61,9 @@ class CodexAdapter(HarnessAdapter):
                 ev = json.loads(line)
                 if not isinstance(ev, dict):
                     continue
+                if ev.get("type") == "turn.failed":
+                    failed = True
+                    stderr = stderr or str(ev.get("error") or "turn_failed")
                 if ev.get("model"):
                     observed_model = str(ev["model"])
                     evidence = "observed_metadata"
@@ -75,7 +79,13 @@ class CodexAdapter(HarnessAdapter):
             except json.JSONDecodeError:
                 continue
 
-        clean_stdout = "\n\n".join(extracted_messages) if extracted_messages else stdout
+        clean_stdout = extracted_messages[-1] if extracted_messages else ""
+        if failed and not rc:
+            rc, clean_stdout = 1, ""
+        if not rc and not clean_stdout:
+            rc, stderr = 65, "missing_final_message"
+        if not clean_stdout and rc:
+            stderr = stderr or stdout
 
         return HarnessResponse(
             exit_code=rc,

@@ -341,11 +341,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0 if res["status"] in {"ready_to_apply", "completed", "waiting_quota"} else 1
 
     if args.command == "status":
-        task = db.get_task(args.task_id)
+        from .workflow.runtime import inspect_worker, timings
+        task = inspect_worker(db, args.task_id)
         if not task:
             print(json.dumps({"ok": False, "error": "task_not_found"}) if args.json else f"Task not found: {args.task_id}", file=sys.stderr)
             return 1
         events = db.list_events(args.task_id)
+        task["timings"] = timings(task, events)
         payload = {"ok": True, "task": task, "events": events}
         progress = None
         if task["playbook_id"] == "council_decision":

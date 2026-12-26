@@ -67,6 +67,16 @@ Once started, each AI completes its assigned stage with live progress tracking:
 - **Council runs**: get a structured summary of consensus, key disagreements, any missing seat notices, and recommended next steps—or click **Hand off to relay** to move straight into implementation.
 - **Relay runs**: code and file changes stay inside an isolated copy until checks pass; review the diff and click **Apply** to merge, or roll back anytime.
 
+### Recovery and timing
+
+`stages_ms` reports elapsed spans including waits. `stage_execution_ms` sums attempt durations per stage, excluding time between attempts. A failed task's original open card checks for resumption every 30 seconds.
+
+Task status includes `timings` in milliseconds. Total time covers parallel work once and includes quota waits. Stage spans can overlap. Missing boundaries produce null values. On POSIX systems, polling checks worker ownership. A stale heartbeat warrants inspection. A released lock on an interrupted run allows recovery after checking the last invocation and workspace. Unsettled reservations are charged at their reserved amount when billing is uncertain.
+
+Council runs all seats by default. Set `early_synthesis = true` under `[routing]` to defer C until A and B finish. If both reports pass validation and checksum checks and each contains at least 40 trimmed characters, synthesis proceeds without C and discloses its absence. Keep the default when C has a unique assignment.
+
+Keep the initiating card open for chat updates. Delivery depends on host support for `ui/message`.
+
 ## Who it's for
 
 - ✅ **Anyone using multiple AI tools or channels** (Codex, Antigravity, Claude, Grok Build, DeepSeek Harness, etc.) who wants them working together instead of tab-juggling

@@ -982,20 +982,74 @@
     let pollGeneration = 0;
     let notifyInFlightTaskId = null;
 
-    function readNotifyStore(key) {
-      try {
-        const raw = window.localStorage && window.localStorage.getItem(key);
-        const parsed = raw ? JSON.parse(raw) : [];
-        return Array.isArray(parsed) ? parsed : [];
-      } catch (_) {
-        return [];
+    // A status card in a different conversation must never inherit this card's consent.
+    // Restore only this frame's history entry, never shared origin storage.
+    const owned = new Map(), notices = new Set(), terminalRetries = new Map();
+    try {
+      const saved = window.history.state?.hgridNotifications;
+      for (const key of [NOTIFY_PENDING_KEY, NOTIFY_DONE_KEY, "events", "failures", "outbox"]) {
+        if (Array.isArray(saved?.[key])) owned.set(key, saved[key].filter(v => typeof v === "string"));
       }
-    }
+      for (const key of owned.get("events") || []) notices.add(key);
+    } catch (_) {}
+    function readNotifyStore(key) { return owned.get(key) || []; }
 
     function writeNotifyStore(key, list) {
+      owned.set(key, list.slice(-50));
       try {
-        if (window.localStorage) window.localStorage.setItem(key, JSON.stringify(list.slice(-50)));
+        const h = window.history;
+        h.replaceState({...h.state, hgridNotifications: Object.fromEntries(owned)}, "");
       } catch (_) {}
+    }
+
+    const inFlightNotices = new Set();
+    function restoreOutbox(id) {
+      for (const entry of readNotifyStore("outbox")) {
+        try {
+          const [owner, key, text] = JSON.parse(entry);
+          if (id && id === owner && typeof text === "string") reportOnce(key, text, 0, owner);
+        } catch (_) {}
+      }
+    }
+    async function reportOnce(key, text, retry = 0, owner = state.notifyChatTaskId) {
+      if (notices.has(key) || inFlightNotices.has(key)) return;
+      inFlightNotices.add(key);
+      const entry = JSON.stringify([owner, key, text]);
+      if (owner && !readNotifyStore("outbox").includes(entry))
+        writeNotifyStore("outbox", readNotifyStore("outbox").concat(entry));
+      try {
+        const late = owner && (hasNotifiedTask(owner) || state.data?.status === "failed");
+        if (await bridge.sendMessage(late ? "此前执行记录（以最新结果为准）：" + text : text)) {
+          notices.add(key);
+          writeNotifyStore("outbox", readNotifyStore("outbox").filter(item => item !== entry));
+          writeNotifyStore("events", readNotifyStore("events").concat(key));
+          return;
+        }
+      } catch (_) {} finally { inFlightNotices.delete(key); }
+      if (bridge.hostCapabilities?.message && retry < 2) {
+        setTimeout(() => {
+          if (owner ? state.data?.task_id === owner : !state.notifyChatTaskId)
+            return reportOnce(key, text, retry + 1, owner);
+        }, 2000 * (retry + 1));
+      }
+      showToast(localText("宿主未确认对话通知，请查看任务卡。","Chat delivery unconfirmed. Check the card."));
+    }
+
+    function reportEvents(id, res) {
+      if (state.notifyChatTaskId !== id) return;
+      for (const e of res.events || []) {
+        const d = e.tech_detail || {}, seat = e.stage_id;
+        const key = id + "/" + e.seq;
+        if (e.event_type === "stage_started" && d.priority > 0) {
+          const original = state.data.roster?.find(r => r.stage_id === seat) || {};
+          reportOnce(key, `HarnessGrid ${id} · ${seat} 原定 ${original.model || d.original_model || "未知"}（${original.channel_label || d.original_channel || original.harness || "未知"}），因 ${d.reason} 启用第 ${d.priority} 替补 ${d.model}（${d.channel}）。正在继续，请等待结果。`);
+        } else if (["worker_resumed","stage_invalid_report","repair_triggered","council_quorum_degraded","council_early_synthesis"].includes(e.event_type)) {
+          reportOnce(key, `HarnessGrid ${id} · ${seat || ""} ${e.user_message} ${d.code || d.reason || ""} 请留意后续状态。`);
+        }
+      }
+      if (res.status === "waiting_quota") {
+        reportOnce(id + "/wait/" + state.data.last_seq, `HarnessGrid ${id} waiting_quota，当前线路额度不足或不可用。请等待额度恢复后续跑，无需重新启动。`);
+      }
     }
 
     function hasNotifiedTask(taskId) {
@@ -1025,22 +1079,46 @@
         if (state.notifyChatTaskId === taskId) state.notifyChatTaskId = null;
         return true;
       }
+      const failure = status === "failed" ? taskId + "/" + (state.data?.last_seq || 0) : null;
+      const failureSent = () => failure && readNotifyStore("failures").includes(failure);
+      if (failureSent()) return true;
       if (notifyInFlightTaskId === taskId) return false;
       notifyInFlightTaskId = taskId;
       try {
-        const sent = await bridge.sendMessage(t("completeChat", { id: taskId, status }));
-        if (sent !== false) {
-          markTaskNotified(taskId);
+        const reason = state.data.failureCode || state.data.events?.at(-1)?.tech_detail?.code;
+        const note = status === "failed" ? " " + (reason || "执行失败") + "，请检查失败环节后从断点恢复。"
+          : " 请查看交付结果，核对缺席席位与验证结论。";
+        const sent = await bridge.sendMessage(t("completeChat", { id: taskId, status }) + note);
+        if (sent === true) {
+          terminalRetries.delete(taskId);
+          if (failure) writeNotifyStore("failures", readNotifyStore("failures").concat(failure));
+          else markTaskNotified(taskId);
           return true;
         }
       } catch (_) {} finally {
-        if (state.notifyChatTaskId === taskId) state.notifyChatTaskId = null;
+        if (!hasNotifiedTask(taskId) && !failureSent()) {
+          showToast(localText("宿主未确认通知，请查看任务卡。","Check the card for results."));
+          const retries = terminalRetries.get(taskId) || 0;
+          if (bridge.hostCapabilities?.message && retries < 2) {
+            terminalRetries.set(taskId, retries + 1);
+            setTimeout(() => {
+              if (state.notifyChatTaskId === taskId && state.data?.task_id === taskId &&
+                  state.data.status === status && isPendingNotify(taskId)) notifyTaskCompletion(taskId, status);
+            }, 2000 * (retries + 1));
+          }
+        }
+        if (hasNotifiedTask(taskId) && state.notifyChatTaskId === taskId) state.notifyChatTaskId = null;
         if (notifyInFlightTaskId === taskId) notifyInFlightTaskId = null;
       }
       return false;
     }
 
-    window._refreshProgress = () => startPolling(state.data.task_id, state.data.last_seq, true);
+    window._refreshProgress = async () => {
+      const id = state.data.task_id;
+      await startPolling(id, state.data.last_seq, true);
+      if (state.data?.task_id === id && state.notifyChatTaskId === id && !state.pollTimer &&
+          ["waiting_quota","running","starting","failed"].includes(state.data.status)) startPolling(id, state.data.last_seq);
+    };
     window._toggleLive = () => {
       if (state.pollTimer) stopPolling();
       else startPolling(state.data.task_id, state.data.last_seq);
@@ -1066,7 +1144,7 @@
 
       const poll = async () => {
         if (generation !== pollGeneration || state.data?.task_id !== taskId) return;
-        if (!once && (document.hidden || pending)) {
+        if (!once && ((document.hidden && state.notifyChatTaskId !== taskId) || pending)) {
           scheduleNext();
           return;
         }
@@ -1075,7 +1153,7 @@
         try {
           const res = await bridge.callTool("hgrid_ui_poll_events", { task_id: taskId, after_seq: seq, limit: 50 });
           if (generation !== pollGeneration || state.data?.task_id !== taskId) return;
-          if (res && res.ok) {
+          if (res && res.ok && (!res.task_id || res.task_id === taskId)) {
             failures = 0;
             seq = res.next_seq || seq;
             const inline =
@@ -1084,13 +1162,19 @@
             if (state.data) {
               state.data.last_seq = seq;
               state.data.status = res.status;
+              state.data.failureCode = res.error_code;
+              state.data.timings = res.timings;
+              reportEvents(taskId, res);
               state.data.events = (state.data.events || []).concat(res.events || []).slice(-8);
               state.data.artifacts_manifest = res.artifacts_manifest || state.data.artifacts_manifest;
               state.data.council_progress = res.council_progress || state.data.council_progress;
             }
-            if (!res.has_more && TERMINAL_OR_PAUSED_STATUSES.includes(res.status)) {
+            if (!res.has_more && TERMINAL_OR_PAUSED_STATUSES.includes(res.status) && res.status !== "waiting_quota") {
               shouldStop = true;
-              stopPolling();
+              if (res.status === "failed" && state.notifyChatTaskId === taskId) {
+                if (once) startPolling(taskId, seq);
+                else scheduleNext(30000);
+              } else stopPolling();
               if (state.notifyChatTaskId === taskId) {
                 notifyTaskCompletion(taskId, res.status);
               }
@@ -1430,7 +1514,7 @@
     }
 
     function councilSnapshot(d) {
-      return JSON.stringify([d.status, d.council_progress, d.council_decision_summary,
+      return JSON.stringify([d.status, d.timings?.total_ms, d.council_progress, d.council_decision_summary,
         state.detailsOpen && d.events, state.detailsOpen && d.artifacts_manifest]);
     }
 
@@ -1566,7 +1650,8 @@
                 <div data-part="progress">
                 <div class="council-pills columns">${seats.map(seatRow).join("")}</div>
                 <div class="council-count">${zh?"已完成":"Completed"} ${done} / ${seats.length}
-                  ${council?" · "+esc(t("councilProgress",{done:completed,total})):""}</div>
+                  ${council?" · "+esc(t("councilProgress",{done:completed,total})):""}
+                  ${Number.isFinite(d.timings?.total_ms) ? " · "+Math.floor(d.timings.total_ms/1000)+"s" : ""}</div>
                 <div class="council-bar"><div class="council-bar-fill ${barCls}" style="width:${pct}%"></div></div>
                 </div>
                 <div data-part="notices">
@@ -2103,15 +2188,19 @@
           }
           state.notifyChatTaskId = res.task_id;
           rememberPendingNotify(res.task_id);
+          reportOnce(res.task_id + "/start", `HarnessGrid ${res.task_id} 已启动 (started)，正在等待执行进度。请勿重复启动。`);
           startPolling(res.task_id, 0);
           if (state.data.playbook_id === "council_decision") updateCouncilCard(state.data);
           showToast(t("toastStarted", { id: res.task_id }));
         } else {
+          const reason = /^[a-z_]{1,60}$/.test(res?.error) ? res.error : "launch_failed";
+          reportOnce(planId + "/failed", `HarnessGrid ${planId} 启动失败 (${reason})，请检查配置与线路后重试。`);
           showToast(t("toastStartFail", { err: (res && res.error) || "unknown" }));
           render();
         }
       } catch (err) {
         state.planExecuting = false;
+        reportOnce(planId + "/unknown", `HarnessGrid ${planId} 未确认启动，请先查询任务状态再决定是否重试。`);
         showToast(t("toastStartFail", { err: err.message }));
         render();
       }
@@ -2388,10 +2477,14 @@
       }
       if (state.data?.task_id !== sc.task_id) state.detailsOpen = false;
       state.data = sc;
+      restoreOutbox(sc.task_id);
       state.view = sc.view || (sc.task_id ? "run" : "console");
       render();
-      if (sc.task_id && TERMINAL_OR_PAUSED_STATUSES.includes(sc.status) && state.notifyChatTaskId === sc.task_id) {
+      if (sc.status === "waiting_quota" && state.notifyChatTaskId === sc.task_id && sc.task_id) {
+        startPolling(sc.task_id, 0);
+      } else if (sc.task_id && TERMINAL_OR_PAUSED_STATUSES.includes(sc.status) && state.notifyChatTaskId === sc.task_id) {
         notifyTaskCompletion(sc.task_id, sc.status);
+        if (sc.status === "failed") startPolling(sc.task_id, sc.last_seq || 0);
       } else if (sc.task_id && sc.status === "running" &&
           (state.notifyChatTaskId === sc.task_id || sc.playbook_id !== "council_decision" || sc.view === "monitor")) {
         startPolling(sc.task_id, sc.last_seq || 0);
@@ -2402,7 +2495,9 @@
       document.addEventListener("visibilitychange", () => {
         if (document.hidden || !state.data?.task_id) return;
         const taskId = state.data.task_id;
-        if (TERMINAL_OR_PAUSED_STATUSES.includes(state.data.status)) {
+        if (state.data.status === "waiting_quota" && state.notifyChatTaskId === taskId) {
+          if (!state.pollTimer) startPolling(taskId, state.data.last_seq);
+        } else if (TERMINAL_OR_PAUSED_STATUSES.includes(state.data.status)) {
           if (state.notifyChatTaskId === taskId || isPendingNotify(taskId)) {
             state.notifyChatTaskId = taskId;
             notifyTaskCompletion(taskId, state.data.status);

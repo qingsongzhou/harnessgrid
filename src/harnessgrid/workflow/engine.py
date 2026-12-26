@@ -6,6 +6,9 @@ import json
 import re
 import threading
 import uuid
+import time
+from concurrent.futures import as_completed
+from .runtime import guarded
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -396,9 +399,20 @@ class WorkflowEngine:
         strategy_override: str | None,
         routes_used: list[dict[str, Any]],
         failovers: list[dict[str, Any]],
+        clock: dict[str, float] | None = None,
     ) -> tuple[bool, Any, RankedRoute | None, str | None]:
         """Attempt stage across ranked eligible routes; fail over ONLY on FAILOVER_ROUTE."""
+        limit = (self.config.routing.implementation_timeout_seconds
+                 if stage.write_mode == "sandbox_write" else self.config.routing.review_timeout_seconds)
+        if clock is None:
+            clock = {}
         ranked = self.selector.rank_routes(stage, strategy_override=strategy_override)
+        primary = None
+        reason = "selection"
+        if ranked and stage.confirmed_route_ids and ranked[0].route.route_id != stage.confirmed_route_ids[0]:
+            primary = next((r for r in self.state_db.list_routes(only_usable=False)
+                            if r.route_id == stage.confirmed_route_ids[0]), None)
+            reason = (self.selector._is_eligible(primary)[1] if primary else None) or "route_unavailable"
         if not ranked:
             return False, None, None, "all_routes_exhausted"
 
@@ -416,6 +430,11 @@ class WorkflowEngine:
             writer = self._driver_for_task(self.state_db.get_task(task_id)) if stage.write_mode == "sandbox_write" else None
             before = writer.capture_and_verify(sandbox).patch_sha256 if writer else None
             reservation: BudgetReservation | None = None
+            if idx and failovers and failovers[-1]["stage"] == stage.stage_id:
+                delay = min(0.1 * 2 ** min(idx, 4), 1.0, max(0, clock.get("end", float("inf")) - time.monotonic()))
+                self._emit_event(task_id=task_id, stage_id=stage.stage_id, event_type="retry_wait",
+                                 user_message="稍后尝试下一条可用线路。", tech_detail={"delay_ms": int(delay * 1000)})
+                time.sleep(delay)
             acc = self.config.accounts.get(route.account_id)
             if route.cost_mode == CostMode.METERED_API:
                 if not acc or not (acc.daily_budget and acc.daily_budget > 0 and acc.attempt_reserve and acc.attempt_reserve > 0):
@@ -437,8 +456,14 @@ class WorkflowEngine:
                     continue
 
             try:
-                timeout = (self.config.routing.implementation_timeout_seconds
-                           if stage.write_mode == "sandbox_write" else self.config.routing.review_timeout_seconds)
+                now = time.monotonic()
+                timeout = clock.setdefault("end", now + limit) - now
+                if timeout <= 0:
+                    if reservation:
+                        self.state_db.release_budget(reservation.reservation_id)
+                    return False, None, None, "stage_deadline"
+                original = primary or ranked[0].route
+                original_acc = self.config.accounts.get(original.account_id)
                 self._emit_event(
                     task_id=task_id,
                     stage_id=stage.stage_id,
@@ -448,6 +473,10 @@ class WorkflowEngine:
                                  "route_id": route.route_id, "model": route.model, "score": candidate.score,
                                  "channel": (acc.display_name if acc else None) or route.harness,
                                  "timeout_seconds": timeout,
+                                 "original_model": original.model,
+                                 "original_channel": (original_acc.display_name if original_acc else None) or original.harness,
+                                 "reason": next((f["reason"] for f in reversed(failovers)
+                                                 if f["stage"] == stage.stage_id), reason),
                                  "cost_mode": route.cost_mode.value,
                                  "priority": (stage.confirmed_route_ids.index(route.route_id)
                                               if stage.confirmed_route_ids is not None else idx)},
@@ -493,6 +522,28 @@ class WorkflowEngine:
             if reservation is not None:
                 actual = resp.actual_cost if resp.actual_cost is not None else reservation.reserved_amount
                 self.state_db.settle_budget(reservation.reservation_id, actual)
+            self._emit_event(task_id=task_id, stage_id=stage.stage_id, event_type="attempt_finished",
+                             user_message="本次调用已返回，正在检查结果。",
+                             tech_detail={"duration_ms": resp.duration_ms, "exit_code": resp.exit_code,
+                                          "route_id": route.route_id})
+            # Only retry unavailable reviewers. A negative review must never be shopped around.
+            if stage.role_type == "verifier":
+                output = resp.stdout or ""
+                denied = re.search(r"""required the ["']read_file["'] permission that headless mode cannot prompt for""",
+                                   resp.stderr or "", re.I)
+                verdicts = re.findall(r"(?m)^[ \t]*VERDICT:[ \t]*(PASS|FAIL)[ \t]*\r?$", output.upper())
+                if "FAIL" in verdicts:
+                    stages_dir = ensure_secure_dir(self.runs_dir / task_id / "stages")
+                    atomic_write_text(stages_dir / f"{stage.stage_id}.rejected.md", sanitize_text(output.strip()) + "\n")
+                    self.state_db.record_route_outcome(route.route_id, outcome="repair_needed", duration_ms=resp.duration_ms)
+                    return False, resp, candidate, "reviewer_rejected"
+                missing_final = resp.exit_code == 65 and resp.stderr == "missing_final_message"
+                if denied or missing_final or (resp.exit_code == 0 and not verdicts):
+                    resp = replace(resp, exit_code=65, stderr="verifier_read_denied" if denied else "missing_verdict")
+            if (resp.exit_code == 0 and not (resp.stdout or "").strip()
+                    and stage.write_mode != "sandbox_write" and stage.role_type != "verifier") and not (
+                    stage.parallel_group or stage.collect_from_group):
+                resp = replace(resp, exit_code=65, stderr="empty_cli_output")
             if resp.exit_code == 0:
                 if stage.parallel_group or stage.collect_from_group:
                     valid_review, invalid_code = validate_parallel_review(resp.stdout or "")
@@ -569,16 +620,29 @@ class WorkflowEngine:
             can_failover = classified.bucket == FailureBucket.FAILOVER_ROUTE or (
                 classified.code == "stage_execution_failed" and next_id is not None
             )
-            if can_failover:
+            if can_failover or classified.code in ("missing_final_message", "empty_cli_output"):
                 if writer and writer.capture_and_verify(sandbox).patch_sha256 != before:
                     self._emit_event(
                         task_id=task_id, stage_id=stage.stage_id, event_type="task_failed_closed",
-                        user_message=(f"执行达到 {timeout} 秒上限，已保留部分改动。请检查后从本环节继续。"
+                        user_message=(f"执行达到 {limit} 秒上限，已保留部分改动。请检查后从本环节继续。"
                                       if resp.exit_code == 124 else
                                       "Work stopped after a partial edit. Review the workspace before retrying."),
                         tech_detail={"code": "partial_write", "route_id": route.route_id},
                     )
                     return False, resp, candidate, "partial_write"
+            # A local tool permission or malformed review is not an account quota problem.
+            if classified.code in ("verifier_read_denied", "missing_verdict"):
+                self.state_db.record_route_outcome(route.route_id, outcome="repair_needed", duration_ms=resp.duration_ms)
+                failovers.append({"stage": stage.stage_id, "skipped_route": route.route_id, "reason": classified.code})
+                why = "验证工具无法在无交互模式读取文件" if classified.code == "verifier_read_denied" else "验证模型未返回明确结论"
+                self._emit_event(task_id=task_id, stage_id=stage.stage_id,
+                                 event_type="route_failover" if next_id else "stage_failed",
+                                 user_message=why + ("，将尝试已确认的替补。" if next_id else "，请检查验证配置后恢复。"),
+                                 tech_detail={"skipped_route": route.route_id, "next_route": next_id, "code": classified.code})
+                if next_id:
+                    continue
+                return False, resp, candidate, classified.code
+            if can_failover:
                 if classified.bucket == FailureBucket.FAILOVER_ROUTE:
                     scope_key = (
                         f"account:{route.account_id}" if classified.scope == "account" else f"route:{route.route_id}"
@@ -625,6 +689,7 @@ class WorkflowEngine:
 
         return False, None, None, "all_routes_exhausted"
 
+    @guarded
     def run_task(
         self,
         *,
@@ -685,6 +750,8 @@ class WorkflowEngine:
             status="running",
         )
         task_id = str(task_row["task_id"])
+        if task_id != plan_payload["task_id"]:
+            return {"task_id": task_id, "status": task_row["status"], "replayed": True}
         run_dir = ensure_secure_dir(self.runs_dir / task_id)
         atomic_write_json(run_dir / "plan.json", plan_payload)
 
@@ -721,17 +788,24 @@ class WorkflowEngine:
             stop_after_stage=stop_after_stage,
         )
 
+    @guarded
     def resume_task(self, task_id: str, *, stop_after_stage: str | None = None) -> dict[str, Any]:
         task_row = self.state_db.get_task(task_id)
         if not task_row:
             raise KeyError(f"Task not found: {task_id!r}")
         run_dir = self.runs_dir / task_id
         plan_payload = json.loads((run_dir / "plan.json").read_text(encoding="utf-8"))
+        if sha256_json(plan_payload) != task_row["plan_sha256"] or not task_row.get("sandbox_path"):
+            self._emit_event(task_id=task_id, event_type="task_failed_closed",
+                             user_message="执行计划或工作区不完整，请核对后重新准备。",
+                             tech_detail={"code": "invalid_resume_plan"})
+            self.state_db.update_task(task_id, status="failed")
+            return dict(task_id=task_id, status="failed", error_code="invalid_resume_plan")
         playbook = build_effective_playbook(plan_payload["playbook_id"], **plan_payload.get("workflow", {}))
         driver = self._driver_for_task(task_row)
         sandbox = self._sandbox_from_task(task_row)
         events = self.state_db.list_events(task_id)
-        last = events[-1] if events else {}
+        last = next((e for e in reversed(events) if e.get("stage_id")), {})
         partial = last.get("stage_id") if (last.get("tech_detail") or {}).get("code") == "partial_write" else None
         self.state_db.update_task(task_id, status="running")
         return self._execute_from_checkpoint(
@@ -775,6 +849,17 @@ class WorkflowEngine:
         run_dir = self.runs_dir / task_id
         checkpoint = self._load_checkpoint(run_dir)
         completed: list[str] = list(checkpoint["completed_stages"])
+        hashes = checkpoint.get("stage_hashes", {})
+        for stage_id in completed:
+            if stage_id not in hashes:
+                continue
+            saved = run_dir / "stages" / f"{stage_id}.md"
+            if not saved.is_file() or sha256_bytes(saved.read_bytes()) != hashes[stage_id]:
+                self._emit_event(task_id=task_id, stage_id=stage_id, event_type="task_failed_closed",
+                                 user_message="已保存的阶段结果缺失或已更改，请核对文件后恢复。",
+                                 tech_detail={"code": "invalid_stage_artifact"})
+                self.state_db.update_task(task_id, status="failed")
+                return dict(task_id=task_id, status="failed", error_code="invalid_stage_artifact")
         stage_outputs: dict[str, str] = dict(checkpoint["stage_outputs"])
         group_outputs: dict[str, dict[str, dict[str, Any]]] = dict(checkpoint.get("group_outputs") or {})
         group_absent: dict[str, list[dict[str, Any]]] = dict(checkpoint.get("group_absent") or {})
@@ -906,7 +991,8 @@ class WorkflowEngine:
                         "Independently answer the entire question using the same scope, materials and criteria "
                         "as every other analyst. Do not divide the work unless the user explicitly assigns "
                         "different subquestions to seats; in that case follow your assigned scope. "
-                        "Form your own conclusion and consider counterevidence. "
+                        "Lead with a short decision brief. Use headings for evidence, counterevidence, "
+                        "risks and action items. Avoid repeating the question. "
                         "Return only the completed independent report without progress updates. "
                         "Include concrete findings, supporting evidence, trade-offs, risks and a recommendation. "
                         "Keep the report concise and high-signal (target <= 1,800 words unless exhaustive length was requested)."
@@ -924,8 +1010,34 @@ class WorkflowEngine:
                     )
                     return st_req, ok_r, resp_r, chosen_r, err_r, local_routes, local_failovers
 
-                with ThreadPoolExecutor(max_workers=len(prepared_stages)) as pool:
-                    batch_results = list(pool.map(_run_analyst, prepared_stages))
+                def results():
+                    optional = []
+                    required = []
+                    for seat in prepared_stages:
+                        defer = (self.config.routing.early_synthesis and playbook.playbook_id == "council_decision"
+                                 and seat.stage_id in OPTIONAL_SKIPPABLE_ANALYSTS)
+                        (optional if defer else required).append(seat)
+                    with ThreadPoolExecutor(max_workers=len(prepared_stages)) as pool:
+                        futures = [pool.submit(_run_analyst, seat) for seat in required]
+                        error = None
+                        for future in as_completed(futures):
+                            if future.exception():
+                                error = error or future.exception()
+                            else:
+                                yield future.result()
+                        if error:
+                            raise error
+                        for seat in optional:
+                            if all(k in grp_bucket and validate_parallel_review(grp_bucket[k]["content"])[0]
+                                   and len(grp_bucket[k]["content"].strip()) >= 40
+                                   and sha256_bytes(grp_bucket[k]["content"].encode()) == grp_bucket[k]["sha256"]
+                                   for k in ("analyst_a", "analyst_b")):
+                                self._emit_event(task_id=task_id, stage_id=seat.stage_id, event_type="seat_skipped",
+                                                 user_message="必要席位报告已通过检查，提前汇总并披露未参与席位。",
+                                                 tech_detail={"code": "early_synthesis"})
+                                yield seat, False, None, None, "early_synthesis", [], []
+                            else:
+                                yield _run_analyst(seat)
 
                 council_dir = ensure_secure_dir(run_dir / "council")
                 grp_bucket = group_outputs.setdefault(group_name, {})
@@ -933,7 +1045,7 @@ class WorkflowEngine:
                 failed_analysts: list[dict[str, Any]] = []
 
                 # First pass: persist ALL succeeded analyst reports so partial results are never lost
-                for st_req, ok_r, resp_r, chosen_r, err_r, l_routes, l_failovers in batch_results:
+                for st_req, ok_r, resp_r, chosen_r, err_r, l_routes, l_failovers in results():
                     routes_used.extend(l_routes)
                     failovers.extend(l_failovers)
                     if not ok_r:
@@ -966,6 +1078,10 @@ class WorkflowEngine:
                     if chosen_r and chosen_r.route.account_id and chosen_r.route.account_id not in used_accounts:
                         used_accounts.append(chosen_r.route.account_id)
                     completed.append(st_req.stage_id)
+                    self._save_checkpoint(run_dir, dict(completed_stages=completed, stage_outputs=stage_outputs,
+                        stage_hashes=hashes,
+                        group_outputs=group_outputs, group_absent=group_absent, implementer_families=impl_families,
+                        routes_used=routes_used, failovers=failovers))
 
                 if failed_analysts:
                     group_absent[group_name] = failed_analysts
@@ -979,6 +1095,7 @@ class WorkflowEngine:
                         "stage_outputs": stage_outputs,
                         "group_outputs": group_outputs,
                         "group_absent": group_absent,
+                        "stage_hashes": hashes,
                         "implementer_families": impl_families,
                         "routes_used": routes_used,
                         "failovers": failovers,
@@ -989,10 +1106,12 @@ class WorkflowEngine:
                     # Quorum degradation: if >= 2 independent analysts succeeded, proceed to synthesis transparently
                     min_quorum = 2 if len(active_batch) >= 3 else len(active_batch)
                     if len(grp_bucket) >= min_quorum:
+                        early = all(a["error_code"] == "early_synthesis" for a in failed_analysts)
                         self._emit_event(
                             task_id=task_id,
-                            event_type="council_quorum_degraded",
-                            user_message=humanize_quorum_degraded(sorted(grp_bucket.keys()), failed_analysts),
+                            event_type="council_early_synthesis" if early else "council_quorum_degraded",
+                            user_message=("必要席位已提交有效报告，跳过可选席位并开始汇总。" if early
+                                          else humanize_quorum_degraded(sorted(grp_bucket.keys()), failed_analysts)),
                             tech_detail={
                                 "parallel_group": group_name,
                                 "succeeded": sorted(grp_bucket.keys()),
@@ -1062,6 +1181,7 @@ class WorkflowEngine:
             max_attempts = (stage.max_repairs + 1) if stage.write_mode == "sandbox_write" else 1
             repair_feedback = ""
             stage_passed = False
+            clock: dict[str, float] = {}
 
             for attempt in range(1, max_attempts + 1):
                 goal_line = (council_prompt_goal(plan_payload["goal"]) if stage.collect_from_group
@@ -1099,7 +1219,7 @@ class WorkflowEngine:
                     sections = [
                         "\n\n=== INDEPENDENT ANALYST REPORTS (FAN-IN SYNTHESIS INPUT) ==="
                     ]
-                    for a_id, info in collected.items():
+                    for a_id, info in sorted(collected.items()):
                         # Older checkpoints contained only the first 4000 characters.
                         report = info["content"]
                         if sha256_bytes(report.encode("utf-8")) != info["sha256"]:
@@ -1121,9 +1241,11 @@ class WorkflowEngine:
                             f"{item['stage_id']} ({item.get('model')}: {item.get('error_code')})"
                             for item in absent_list
                         )
+                        absence_kind = ("EARLY SYNTHESIS" if all(item.get("error_code") == "early_synthesis"
+                                                               for item in absent_list) else "QUORUM DEGRADED")
                         sections.append(
-                            f"\n--- ABSENT ANALYSTS (QUORUM DEGRADED) ---\n"
-                            f"The following seats failed and are absent: {absent_desc}. "
+                            f"\n--- ABSENT ANALYSTS ({absence_kind}) ---\n"
+                            f"The following seats are absent: {absent_desc}. "
                             "Note this transparently in your final decision."
                         )
                     sections.append(
@@ -1131,7 +1253,7 @@ class WorkflowEngine:
                         "Use only the seats supplied below by name, regardless of the original roster: "
                         + ", ".join(sorted(collected)) + ".\n"
                         "Synthesize directly from the independent analyst reports above—do NOT spend time re-scanning the repository.\n"
-                        "Compare consensus and divergences across all analysts. Do not count yourself as a vote. "
+                        "Present shared evidence once, then list divergences by impact. Do not count yourself as a vote. "
                         "Shared sources are not independent corroboration. For explicitly divided work, combine "
                         "complementary findings without claiming consensus. Silence is not disagreement. "
                         "Check unique evidence and shared blind spots. Resolve conflicts by evidence quality, "
@@ -1145,6 +1267,7 @@ class WorkflowEngine:
 
                 try:
                     ok, resp, chosen, err_code = self._invoke_stage_with_failover(
+                        clock=clock,
                         task_id=task_id,
                         stage=stage,
                         prompt=prompt,
@@ -1169,6 +1292,8 @@ class WorkflowEngine:
                                 "completed_stages": completed,
                                 "stage_outputs": stage_outputs,
                                 "group_outputs": group_outputs,
+                                "group_absent": group_absent,
+                                "stage_hashes": hashes,
                                 "implementer_families": impl_families,
                                 "routes_used": routes_used,
                                 "failovers": failovers,
@@ -1182,12 +1307,15 @@ class WorkflowEngine:
                             tech_detail={"next_wakeup_at": wakeup},
                         )
                         return {"task_id": task_id, "status": "waiting_quota", "next_wakeup_at": wakeup}
+                    self._emit_event(task_id=task_id, stage_id=stage.stage_id, event_type="task_failed_closed",
+                                     user_message="没有可用线路，请检查额度和渠道后恢复。",
+                                     tech_detail={"code": "all_routes_exhausted"})
                     self.state_db.update_task(task_id, status="failed")
                     return {"task_id": task_id, "status": "failed", "error_code": "all_routes_exhausted"}
 
                 if not ok:
                     repair_feedback = _cap_tail(sanitize_text((resp.stderr or resp.stdout) if resp else str(err_code)))
-                    if attempt < max_attempts:
+                    if attempt < max_attempts and err_code != "stage_deadline":
                         self.state_db.append_event(
                             task_id=task_id,
                             stage_id=stage.stage_id,
@@ -1196,6 +1324,9 @@ class WorkflowEngine:
                             tech_detail={"attempt": attempt, "reason": str(err_code)},
                         )
                         continue
+                    self._emit_event(task_id=task_id, stage_id=stage.stage_id, event_type="task_failed_closed",
+                                     user_message="阶段未能完成，请检查最后一次尝试后恢复。",
+                                     tech_detail={"code": str(err_code)})
                     self.state_db.update_task(task_id, status="failed")
                     return {"task_id": task_id, "status": "failed", "error_code": str(err_code)}
 
@@ -1204,6 +1335,10 @@ class WorkflowEngine:
                 if stage.collect_from_group and resp and (resp.stdout or "").strip():
                     council_dir = ensure_secure_dir(run_dir / "council")
                     decision_text = sanitize_text(resp.stdout.strip()) + "\n"
+                    absent = group_absent.get(stage.collect_from_group, [])
+                    if absent:
+                        decision_text += "\n缺席席位 / Absent: " + ", ".join(
+                            f"{item['stage_id']} ({item['error_code']})" for item in absent) + "\n"
                     atomic_write_text(council_dir / "decision.md", decision_text)
                     if sandbox.driver_name != "read_only_ref":
                         sandbox_decision = sandbox.sandbox_path / "decision.md"
@@ -1214,9 +1349,14 @@ class WorkflowEngine:
                 if stage.write_mode == "sandbox_write":
                     if chosen and chosen.route.family not in impl_families:
                         impl_families.append(chosen.route.family)
+                    started = time.monotonic()
                     try:
                         last_artifact = driver.capture_and_verify(sandbox, check_command=check_cmd)
                     except WorkspaceViolationError as exc:
+                        self._emit_event(task_id=task_id, stage_id=stage.stage_id, event_type="check_finished",
+                                         user_message="阶段验收因工作区违规中止。",
+                                         tech_detail={"duration_ms": round((time.monotonic() - started) * 1000),
+                                                      "attempt": attempt, "verdict": "FAIL", "code": exc.code})
                         failure = classify_failure(exit_code=1, security_violation=exc.code)
                         self.state_db.update_task(task_id, status="failed")
                         self.state_db.append_event(
@@ -1228,6 +1368,10 @@ class WorkflowEngine:
                         )
                         return {"task_id": task_id, "status": "failed", "error_code": exc.code}
 
+                    self._emit_event(task_id=task_id, stage_id=stage.stage_id, event_type="check_finished",
+                                     user_message="阶段验收通过。" if last_artifact.verdict == "PASS" else "阶段验收失败。",
+                                     tech_detail={"duration_ms": round((time.monotonic()-started)*1000),
+                                                  "attempt": attempt, "verdict": last_artifact.verdict})
                     if last_artifact.verdict != "PASS":
                         repair_feedback = _cap_tail(sanitize_text(last_artifact.check_output or "Deterministic check failed"))
                         if attempt < max_attempts:
@@ -1241,30 +1385,18 @@ class WorkflowEngine:
                                 tech_detail={"attempt": attempt, "code": "acceptance_test_failed"},
                             )
                             continue
+                        self._emit_event(task_id=task_id, stage_id=stage.stage_id, event_type="task_failed_closed",
+                                         user_message="验收命令失败，修复次数已用尽。请检查测试输出后恢复。",
+                                         tech_detail={"code": "acceptance_test_failed"})
                         self.state_db.update_task(task_id, status="failed")
                         return {"task_id": task_id, "status": "failed", "error_code": "acceptance_test_failed"}
 
-                # A successful process exit is not a positive review.
-                if stage.role_type == "verifier" and resp:
-                    ver_upper = resp.stdout.upper()
-                    if (not re.search(r"(?m)^\s*VERDICT:\s*PASS\s*$", ver_upper)
-                            or re.search(r"VERDICT:\s*FAIL", ver_upper) or "不通过" in resp.stdout or "未通过" in resp.stdout):
-                        stages_dir = ensure_secure_dir(run_dir / "stages")
-                        atomic_write_text(stages_dir / f"{stage.stage_id}.rejected.md",
-                                          sanitize_text(resp.stdout.strip() or
-                                                        "No verdict received. " + (resp.stderr or "")[-1500:]) + "\n")
-                        self._emit_event(
-                            task_id=task_id, stage_id=stage.stage_id, event_type="task_failed_closed",
-                            user_message="The reviewer did not approve the changes.",
-                            tech_detail={"code": "reviewer_rejected"},
-                        )
-                        self.state_db.update_task(task_id, status="failed")
-                        return {"task_id": task_id, "status": "failed", "error_code": "reviewer_rejected"}
 
                 # Persist full sanitized stage output to runs/<task_id>/stages/<stage_id>.md (never truncated)
                 if resp and (resp.stdout or "").strip():
                     stages_dir = ensure_secure_dir(run_dir / "stages")
                     atomic_write_text(stages_dir / f"{stage.stage_id}.md", sanitize_text(resp.stdout.strip()) + "\n")
+                    hashes[stage.stage_id] = sha256_bytes((stages_dir / f"{stage.stage_id}.md").read_bytes())
 
                 stage_outputs[stage.stage_id] = sanitize_text(resp.stdout[:500] if resp else "OK")
                 if chosen and chosen.route.account_id and chosen.route.account_id not in used_accounts:
@@ -1277,6 +1409,8 @@ class WorkflowEngine:
                         "completed_stages": completed,
                         "stage_outputs": stage_outputs,
                         "group_outputs": group_outputs,
+                        "group_absent": group_absent,
+                        "stage_hashes": hashes,
                         "implementer_families": impl_families,
                         "routes_used": routes_used,
                         "failovers": failovers,
@@ -1292,6 +1426,8 @@ class WorkflowEngine:
                 return {"task_id": task_id, "status": "running", "stopped_after": stage.stage_id}
 
         # Finalize deliverables.json & proof.md
+        self._emit_event(task_id=task_id, event_type="verification_started", user_message="正在核验交付内容。",
+                         tech_detail={})
         if last_artifact is None:
             last_artifact = driver.capture_and_verify(sandbox, check_command=check_cmd)
 
@@ -1308,6 +1444,8 @@ class WorkflowEngine:
             and sandbox.driver_name == "read_only_ref"
         )
         final_status = "completed" if readonly_flow else "ready_to_apply"
+        self._emit_event(task_id=task_id, event_type="delivery_started", user_message="正在生成交付文件。",
+                         tech_detail={"status": final_status})
         deliv_path, proof_path = write_deliverables_and_proof(
             run_dir,
             task_id=task_id,

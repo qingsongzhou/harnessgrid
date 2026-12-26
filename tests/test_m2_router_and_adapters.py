@@ -28,6 +28,27 @@ from harnessgrid.router.state_db import StateDB
 
 
 class TestM2RouterAndAdapters(IsolatedEnvTestCase):
+    def test_native_cli_needs_final_message(self):
+        from harnessgrid.harnesses.codex import CodexAdapter
+        from harnessgrid.harnesses.claude_code import ClaudeCodeAdapter
+        route = RouteSpec("local", "mock", "fake", "test", "test-model",
+                          cost_mode=CostMode.SUBSCRIPTION_QUOTA)
+        req = HarnessRequest("example", "review", route, "test", Path.cwd())
+        for adapter, payload, expected in [
+            (CodexAdapter(), '{"type":"thread.started"}', 65),
+            (CodexAdapter(), '{"type":"turn.failed","error":"failed"}', 1),
+            (CodexAdapter(), '{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}', 0),
+            (ClaudeCodeAdapter(), 'invalid', 65),
+            (ClaudeCodeAdapter(), '{"result":"error","is_error":true}', 1),
+            (ClaudeCodeAdapter(), '{"result":"ok"}', 0),
+        ]:
+            with patch(type(adapter).__module__ + ".run_subprocess_isolated",
+                       return_value=(0, payload, "", 5, False)):
+                reply = adapter.invoke(req)
+                self.assertEqual(reply.exit_code, expected)
+                if not expected:
+                    self.assertEqual(reply.stdout, "ok")
+
     def test_codex_cache_filters_hidden_and_recovers_from_invalid_json(self):
         with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {"CODEX_HOME": home}):
             cache = Path(home) / "models_cache.json"

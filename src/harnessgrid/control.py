@@ -574,7 +574,8 @@ class ControlService:
         return manifest
 
     def poll_events(self, *, task_id: str, after_seq: int = 0, limit: int = 100) -> dict[str, Any]:
-        task = self.state_db.get_task(task_id)
+        from .workflow.runtime import inspect_worker, timings
+        task = inspect_worker(self.state_db, task_id)
         if not task:
             return {"ok": False, "error": f"task_not_found:{task_id}"}
         limit = max(1, min(int(limit), 100))
@@ -589,6 +590,7 @@ class ControlService:
                 "task_id": task_id,
                 "status": task["status"],
                 "events": sliced,
+                "timings": timings(task, events),
                 "next_seq": next_seq,
                 "has_more": len(all_events) > limit,
                 "artifacts_manifest": self._artifacts_manifest(task_id),
@@ -626,6 +628,7 @@ class ControlService:
                 "stage_started": "running",
                 "stage_completed": "complete",
                 "stage_invalid_report": "invalid",
+                "seat_skipped": "skipped",
                 "stage_failed": "failed",
                 "stage_timeout": "failed",
                 "task_failed_closed": "failed",
@@ -634,7 +637,7 @@ class ControlService:
             }.get(ev["event_type"])
             if state and ev.get("stage_id"):
                 states[ev["stage_id"]] = state
-        active = list(planned)
+        active = [seat for seat in planned if states.get(seat) != "skipped"]
         reviews = [seat for seat in active if seat.startswith("analyst_")]
         summary = None
         files = []

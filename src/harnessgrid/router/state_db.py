@@ -399,7 +399,19 @@ class StateDB:
                 (settled_amount, now_utc_iso(), reservation_id),
             )
             if cur.rowcount != 1:
+                if conn.execute(
+                    "SELECT 1 FROM budget_ledger WHERE reservation_id=? AND status='settled' AND settled_amount=?",
+                    (reservation_id, settled_amount),
+                ).fetchone():
+                    return
                 raise KeyError(f"Active reservation not found: {reservation_id!r}")
+
+    def settle_interrupted(self, task_id: str) -> None:
+        """Called only under exclusive worker ownership. Unknown charges stay fully counted."""
+        with self.write_tx() as conn:
+            conn.execute("""UPDATE budget_ledger SET settled_amount=reserved_amount,
+                         status='settled', updated_at=? WHERE task_id=? AND status='reserved'""",
+                         (now_utc_iso(), task_id))
 
     def release_budget(self, reservation_id: str) -> None:
         with self.write_tx() as conn:

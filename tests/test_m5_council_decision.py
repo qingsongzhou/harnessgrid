@@ -60,6 +60,99 @@ def _seed_three_families(db: StateDB) -> tuple[RouteSpec, RouteSpec, RouteSpec]:
 
 
 class TestCouncilDecision(IsolatedEnvTestCase):
+    def test_timing_parallel_wall_and_recovery(self):
+        from harnessgrid.workflow.runtime import timings
+        def at(s):
+            return f"2026-01-01T00:00:{s:02d}+00:00"
+
+        row = dict(status="completed", created_at=at(0), updated_at=at(19))
+        events = [dict(at=at(s), event_type=kind, stage_id=seat) for s, kind, seat in [
+            (1, "stage_started", "a"), (2, "stage_started", "b"),
+            (5, "attempt_finished", "a"), (6, "attempt_finished", "b"),
+            (7, "waiting_quota", "d"), (12, "worker_resumed", None),
+            (13, "stage_started", "d"), (15, "attempt_finished", "d"),
+            (16, "verification_started", None), (17, "delivery_started", None)]]
+        stats = timings(row, events)
+        self.assertEqual(stats["total_ms"], 19000)
+        self.assertEqual(stats["stages_ms"], dict(a=4000, b=4000, d=2000))
+        self.assertEqual(stats["waits"], [{"quota_ms": 5000}])
+        self.assertEqual(stats["verification_ms"], 1000)
+        self.assertIsNone(timings(row, [])["preparation_ms"])
+        failed = timings(dict(row, status="failed", updated_at=at(9)), [
+            dict(at=at(3), event_type="verification_started"),
+            dict(at=at(9), event_type="task_failed_closed")])
+        self.assertEqual(failed["verification_ms"], 6000)
+        self.assertIsNone(failed["delivery_ms"])
+        resumed = timings(row, [dict(at=at(s), event_type=k) for s, k in [
+            (1, "verification_started"), (5, "task_failed_closed"), (8, "worker_resumed"),
+            (9, "verification_started"), (11, "delivery_started"), (12, "task_completed")]])
+        self.assertEqual(resumed["verification_ms"], 6000)
+        quota = timings(row, [dict(at=at(s), event_type=k, stage_id="verify") for s, k in [
+            (1, "stage_started"), (2, "attempt_finished"), (3, "waiting_quota"),
+            (40, "worker_resumed"), (41, "stage_started"), (42, "attempt_finished")]])
+        self.assertEqual(quota["stage_execution_ms"]["verify"], 2000)
+        self.assertEqual(quota["stages_ms"]["verify"], 41000)
+        checked = timings(row, [dict(at=at(s), event_type=k, stage_id="implement") for s, k in [
+            (1, "stage_started"), (2, "attempt_finished"), (8, "check_finished")]])
+        self.assertEqual(checked["stage_execution_ms"]["implement"], 1000)
+        self.assertEqual(checked["stages_ms"]["implement"], 7000)
+
+    def test_worker_loss_lock_and_early_synthesis(self):
+        from harnessgrid.workflow.runtime import acquire, marker, inspect_worker, timings
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = StateDB(root / "state")
+            _seed_three_families(db)
+            calls = []
+
+            def handler(req, attempt):
+                calls.append(req.stage_id)
+                if req.stage_id == "decision":
+                    self.assertIn("early_synthesis", req.prompt)
+                    self.assertIn("ABSENT ANALYSTS (EARLY SYNTHESIS)", req.prompt)
+                    self.assertEqual(engine.resume_task(req.task_id)["error_code"], "worker_busy")
+                return HarnessResponse(0, "Evidence supports option A. Risk is bounded by the rollback plan.",
+                                       "", req.route.model)
+
+            engine = WorkflowEngine(GridConfig(routing=RoutingConfig(early_synthesis=True)), db,
+                                    adapters={"mock": MockHarnessAdapter(handler)})
+            result = engine.run_task(goal="choose", workspace_path=root, playbook_id="council_decision")
+            key = result["task_id"]
+            self.assertCountEqual(calls, ["analyst_a", "analyst_b", "decision"])
+            self.assertIn("early_synthesis", (engine.runs_dir / key / "council/decision.md").read_text())
+            stats = timings(db.get_task(key), db.list_events(key))
+            self.assertEqual(len(stats["attempts"]), 3)
+            self.assertIsNotNone(stats["delivery_ms"])
+            db.update_task(key, status="running")
+            with acquire(marker(db, key)):
+                self.assertEqual(inspect_worker(db, key)["status"], "running")
+            self.assertEqual(inspect_worker(db, key)["status"], "failed")
+            self.assertEqual(db.list_events(key)[-1]["tech_detail"]["code"], "worker_lost")
+            self.assertEqual(engine.resume_task(key)["status"], "ready_to_apply")
+            self.assertEqual(len(calls), 3)
+
+    def test_parallel_exception_preserves_other_seats(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = StateDB(root / "state")
+            _seed_three_families(db)
+            calls = []
+
+            def handler(req, attempt):
+                calls.append(req.stage_id)
+                if req.stage_id == "analyst_a" and calls.count(req.stage_id) == 1:
+                    raise RuntimeError("simulated interruption")
+                return HarnessResponse(0, "OK_" + req.stage_id, "", req.route.model)
+
+            engine = WorkflowEngine(GridConfig(), db, adapters={"mock": MockHarnessAdapter(handler)})
+            key = "tsk_crash"
+            with self.assertRaises(RuntimeError):
+                engine.run_task(task_id=key, goal="choose", workspace_path=root, playbook_id="council_decision")
+            self.assertEqual(db.get_task(key)["status"], "failed")
+            self.assertEqual(engine.resume_task(key)["status"], "ready_to_apply")
+            self.assertEqual(calls.count("analyst_b"), 1)
+            self.assertEqual(calls.count("analyst_c"), 1)
+
     def test_parallel_blind_analysts_diverse_families_and_fanin_synthesis(self) -> None:
         """A/B/C run in parallel across 3 distinct families without seeing each other; D synthesizes all 3."""
         with tempfile.TemporaryDirectory() as tmp:

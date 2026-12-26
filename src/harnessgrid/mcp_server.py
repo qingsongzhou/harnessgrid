@@ -404,6 +404,7 @@ class HarnessGridMCPServer:
         self.config = config
         self.state_db = state_db
         self._starting: dict[str, tuple[float, str]] = {}
+        self._launches: dict[str, Any] = {}
         self.engine = engine or WorkflowEngine(config, state_db)
         self.control = ControlService(config, state_db, engine=self.engine, config_path=config_path)
         env_mode = os.environ.get("HGRID_MCP_UI", "auto").strip().lower()
@@ -601,7 +602,7 @@ class HarnessGridMCPServer:
                     if "result" in previous:
                         return {**previous["result"], "replayed": True}
                     if self.state_db.get_task(task_id):
-                        return self._call_tool("hgrid_status", {"task_id": task_id})
+                        return {**self._call_tool("hgrid_status", {"task_id": task_id}), "replayed": True}
                 elif arguments.get("save_as_global_default") and arguments.get("chains_patch"):
                     patch = self.control.patch_config(
                         expected_etag=str(arguments.get("expected_etag") or self.control.patcher.compute_etag()),
@@ -626,7 +627,8 @@ class HarnessGridMCPServer:
                     confirmed_routes=confirmed,
                     confirmed_task_id=task_id,
                 )
-                atomic_write_json(receipt_path, {**receipt, "result": result})
+                if result.get("task_id"):
+                    atomic_write_json(receipt_path, {**receipt, "result": result})
                 return result
 
         if name == "hgrid_run":
@@ -671,15 +673,18 @@ class HarnessGridMCPServer:
                     ]
                     if self.control.patcher.config_path.is_file():
                         cmd[3:3] = ["--config", str(self.control.patcher.config_path)]
-                    with log_path.open("ab") as log_fh:
-                        proc = subprocess.Popen(
-                            cmd,
-                            stdin=subprocess.DEVNULL,
-                            stdout=log_fh,
-                            stderr=subprocess.STDOUT,
-                            start_new_session=True,
-                            close_fds=True,
-                        )
+                    try:
+                        log_fh = log_path.open("ab")
+                    except OSError:
+                        return {"ok": False, "error": "worker_log_unavailable"}
+                    with log_fh:
+                        try:
+                            proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=log_fh,
+                                                    stderr=subprocess.STDOUT, start_new_session=True, close_fds=True)
+                        except OSError:
+                            self._starting.pop(task_id, None)
+                            return {"ok": False, "error": "worker_launch_failed"}
+                    self._launches[task_id] = proc
                     return enforce_response_size_guard(
                         {
                             "view": "run",
@@ -697,6 +702,7 @@ class HarnessGridMCPServer:
 
                 th = threading.Thread(target=_bg, daemon=True)
                 th.start()
+                self._launches[task_id] = th
                 return enforce_response_size_guard(
                     {
                         "view": "run",
@@ -714,7 +720,8 @@ class HarnessGridMCPServer:
             task_id = str(arguments["task_id"])
             if task_id.startswith("pln_"):
                 task_id = "tsk_" + task_id.removeprefix("pln_")
-            task = self.state_db.get_task(task_id)
+            from .workflow.runtime import inspect_worker, timings
+            task = inspect_worker(self.state_db, task_id)
             if not task:
                 pending = self._starting.get(task_id)
                 if pending and time.monotonic() < pending[0]:
@@ -748,6 +755,7 @@ class HarnessGridMCPServer:
                 "deliverables": deliverables,
                 "council_decision_summary": (council_decision_md[:1200] if council_decision_md else None),
                 "events": events,
+                "timings": timings(task, all_events),
                 "last_seq": events[-1]["seq"] if events else 0,
                 "council_progress": self.control.council_progress(task, all_events),
             }
@@ -772,7 +780,8 @@ class HarnessGridMCPServer:
             deadline = time.monotonic() + timeout_seconds
             terminal = {"ready_to_apply", "completed", "applied", "failed", "rolled_back", "waiting_quota"}
             while True:
-                task = self.state_db.get_task(task_id)
+                from .workflow.runtime import inspect_worker
+                task = inspect_worker(self.state_db, task_id)
                 if task is None and time.monotonic() >= self._starting.get(task_id, (0, ""))[0]:
                     return {"error": f"task not found: {task_id}"}
                 if task and task["status"] in terminal:
@@ -816,11 +825,21 @@ class HarnessGridMCPServer:
             return self.control.get_monitor_snapshot(task_id=arguments.get("task_id"))
 
         if name == "hgrid_ui_poll_events":
-            return self.control.poll_events(
+            result = self.control.poll_events(
                 task_id=str(arguments["task_id"]),
                 after_seq=int(arguments.get("after_seq", 0)),
                 limit=int(arguments.get("limit", 100)),
             )
+            key = str(arguments["task_id"])
+            worker = self._launches.get(key)
+            if result.get("ok"):
+                self._launches.pop(key, None)
+            elif worker is not None:
+                exited = not worker.is_alive() if isinstance(worker, threading.Thread) else worker.poll() is not None
+                if not self.state_db.get_task(key):
+                    return {"ok": True, "task_id": key, "status": "failed" if exited else "starting",
+                            "events": [], "error_code": "worker_launch_failed" if exited else None}
+            return result
 
         if name == "hgrid_ui_read_artifact":
             return self.control.read_artifact(

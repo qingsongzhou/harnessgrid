@@ -157,7 +157,10 @@ class HarnessGridRequestHandler(BaseHTTPRequestHandler):
             return
 
         if len(parts) == 3 and parts[0] == "v1" and parts[1] == "tasks":
-            task = self.server.state_db.get_task(parts[2])
+            from ..workflow.runtime import inspect_worker, timings
+            task = inspect_worker(self.server.state_db, parts[2])
+            if task:
+                task["timings"] = timings(task, self.server.state_db.list_events(parts[2]))
             if not task:
                 self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "task_not_found"})
                 return

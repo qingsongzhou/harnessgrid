@@ -120,8 +120,7 @@ def check_card(path: Path) -> None:
           seats[1].state = "waiting";
           await tick();
           check(card.querySelector(".council-notice"), "missing wait notice");
-          check(!state.pollTimer, "waiting_quota must stop polling");
-          window._toggleLive();
+          check(state.pollTimer, "waiting_quota must keep watching for recovery");
           status = "running";
           seats[0].state = seats[1].state = "complete";
           seats[2].state = "running";

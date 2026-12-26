@@ -324,6 +324,8 @@ class WorkflowCardTest(IsolatedEnvTestCase):
 
             def invoke(req, attempt):
                 seen.append((req.stage_id, req.route.route_id))
+                if req.route.route_id == backup.route_id and req.stage_id.startswith("analyst"):
+                    self.assertLess(req.timeout_seconds, cfg.routing.review_timeout_seconds)
                 if req.route.route_id == primary_a.route_id:
                     return HarnessResponse(exit_code=1, stdout="", stderr="unexpected CLI crash", requested_model=req.route.model)
                 if req.route.route_id == primary_b.route_id:
@@ -349,6 +351,8 @@ class WorkflowCardTest(IsolatedEnvTestCase):
             self.assertIn(("analyst_a", backup.route_id), seen)
             self.assertIn(("analyst_b", primary_b.route_id), seen)
             self.assertIn(("analyst_b", backup.route_id), seen)
+            self.assertEqual(len(st["timings"]["attempts"]), 5)
+            self.assertEqual(len(st["timings"]["waits"]), 2)
 
     def test_sync_channel_models_filters_stale_models_on_authoritative_live_probe(self):
         from unittest.mock import patch

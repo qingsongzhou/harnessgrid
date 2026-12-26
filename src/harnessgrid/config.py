@@ -46,6 +46,7 @@ class RoutingConfig:
     council_chains: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
     implementation_timeout_seconds: int = 1800
     review_timeout_seconds: int = 600
+    early_synthesis: bool = False
 
 
 @dataclass(frozen=True)
@@ -144,6 +145,7 @@ def parse_config_mapping(raw: Mapping[str, Any]) -> GridConfig:
     routing = RoutingConfig(
         implementation_timeout_seconds=timeout("implementation_timeout_seconds", 1800),
         review_timeout_seconds=timeout("review_timeout_seconds", 600),
+        early_synthesis=rt_raw.get("early_synthesis") is True,
         mode=mode,
         strategy=strategy,
         enforce_cross_family_review=bool(rt_raw.get("enforce_cross_family_review", True)),

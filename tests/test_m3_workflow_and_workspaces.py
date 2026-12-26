@@ -190,7 +190,7 @@ class TestM3WorkflowAndWorkspaces(IsolatedEnvTestCase):
             self.assertFalse((repo / "CHANGELOG.txt").exists())
 
     def test_no_delivery_on_missing_pass_or_partial_write_before_limit(self) -> None:
-        for reason in ("reviewer_rejected", "partial_write", "timeout"):
+        for reason in ("missing_verdict", "partial_write", "timeout"):
             with self.subTest(reason=reason), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 repo = root / "repo"
@@ -226,6 +226,59 @@ class TestM3WorkflowAndWorkspaces(IsolatedEnvTestCase):
                     engine.apply_task(result["task_id"])
                 self.assertFalse((repo / "draft").exists())
 
+    def test_verifier_permission_fallback_and_real_rejection(self):
+        for first in ("denied", "missing", "empty_cli", "reject", "no_backup", "check_failure"):
+            with self.subTest(first=first), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                repo = root / "repo"
+                _init_sample_git_repo(repo)
+                db = StateDB(root / "state")
+                a, b = _seed_dual_family_routes(db)
+                calls = []
+
+                def handler(req, _attempt):
+                    calls.append(req.stage_id)
+                    text, error = "design handoff", ""
+                    if req.stage_id == "implement":
+                        (req.cwd / "draft").write_text("done")
+                    if req.stage_id == "verify":
+                        text = "此前未通过的检查已修复\nVERDICT:PASS"
+                        if req.route == b:
+                            if first == "empty_cli":
+                                from unittest.mock import patch
+                                from harnessgrid.harnesses.codex import CodexAdapter
+                                with patch("harnessgrid.harnesses.codex.run_subprocess_isolated",
+                                           return_value=(0, '{"type":"turn.completed"}', "", 1, None)):
+                                    return CodexAdapter().invoke(req)
+                            text = "VERDICT:FAIL" if first == "reject" else "此前未通过的检查已修复"
+                            if first in ("denied", "no_backup"):
+                                error = 'a tool required the "read_file" permission that headless mode cannot prompt for'
+                    return HarnessResponse(exit_code=0, stdout=text, stderr=error, requested_model=req.route.model)
+
+                engine = WorkflowEngine(GridConfig(), db, adapters={"mock": MockHarnessAdapter(handler)})
+                result = engine.run_task(goal="test", workspace_path=repo, playbook_id="code_strict",
+                                         confirmed_routes={"verify": [b.route_id] + ([] if first == "no_backup" else [a.route_id])},
+                                         check_command=[sys.executable, "-B", "-c",
+                                                        "raise SystemExit(1)" if first == "check_failure" else "pass"])
+                if first == "check_failure":
+                    from harnessgrid.workflow.runtime import timings
+                    events = db.list_events(result["task_id"])
+                    self.assertEqual(events[-1]["tech_detail"]["code"], "acceptance_test_failed")
+                    stats = timings(db.get_task(result["task_id"]), events)
+                    self.assertEqual(len(stats["checks"]), calls.count("implement"))
+                    self.assertGreaterEqual(stats["verification_ms"], 0)
+                    self.assertNotIn("verify", calls)
+                    continue
+                self.assertEqual(calls.count("implement"), 1)
+                if first in ("reject", "no_backup"):
+                    self.assertEqual(calls.count("verify"), 1)
+                    self.assertEqual(result["error_code"], "reviewer_rejected" if first == "reject" else "verifier_read_denied")
+                else:
+                    self.assertEqual(result["status"], "ready_to_apply")
+                    self.assertEqual(calls.count("verify"), 2)
+                    event = next(e for e in db.list_events(result["task_id"]) if e["event_type"] == "route_failover")
+                    self.assertEqual(event["tech_detail"]["code"], "verifier_read_denied" if first == "denied" else "missing_verdict")
+
     def test_unauthorized_git_commit_triggers_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -252,6 +305,9 @@ class TestM3WorkflowAndWorkspaces(IsolatedEnvTestCase):
             )
             self.assertEqual(res["status"], "failed")
             self.assertEqual(res["error_code"], "unauthorized_git_commit")
+            check = next(e for e in db.list_events(res["task_id"]) if e["event_type"] == "check_finished")
+            self.assertGreaterEqual(check["tech_detail"]["duration_ms"], 0)
+            self.assertEqual(check["tech_detail"]["verdict"], "FAIL")
 
     def test_folder_sandbox_research_ops_apply_and_rollback(self) -> None:
         """AC-07: Non-Git folder sandbox for research_ops playbook with 100% exact rollback."""
