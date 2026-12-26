@@ -397,6 +397,49 @@ class TestM3WorkflowAndWorkspaces(IsolatedEnvTestCase):
             # `outline` MUST NOT have been re-executed!
             self.assertEqual(call_stages, ["outline", "draft", "fact_check"])
 
+    def test_verifier_receives_host_captured_workspace_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = tmp_path / "repo"
+            repo.mkdir()
+            _init_sample_git_repo(repo)
+            state_dir = tmp_path / "state"
+            db = StateDB(state_dir)
+            cfg = GridConfig()
+
+            r_impl, r_ver = _seed_dual_family_routes(db)
+            verifier_prompts: list[str] = []
+
+            def handler(req: HarnessRequest, _attempt: int) -> HarnessResponse:
+                if req.stage_id == "implement":
+                    (req.cwd / "smoke.html").write_text("<h1>HGRID-RELAY-OK</h1>\n", encoding="utf-8")
+                    return HarnessResponse(exit_code=0, stdout="implemented", stderr="", requested_model=req.route.model)
+                if req.stage_id == "verify":
+                    verifier_prompts.append(req.prompt)
+                    return HarnessResponse(exit_code=0, stdout="VERDICT:PASS", stderr="", requested_model=req.route.model)
+                return HarnessResponse(exit_code=0, stdout="spec ok", stderr="", requested_model=req.route.model)
+
+            engine = WorkflowEngine(cfg, db, adapters={"mock": MockHarnessAdapter(handler)})
+            res = engine.run_task(
+                goal="Create smoke.html",
+                workspace_path=repo,
+                playbook_id="code_strict",
+                check_command=("python3", "-c", "from pathlib import Path; assert 'HGRID-RELAY-OK' in Path('smoke.html').read_text()"),
+                pinned_routes={
+                    "ui_design": r_impl.route_id,
+                    "arch_design": r_impl.route_id,
+                    "implement": r_impl.route_id,
+                    "verify": r_ver.route_id,
+                },
+            )
+            self.assertEqual(res["status"], "ready_to_apply")
+            self.assertEqual(len(verifier_prompts), 1)
+            vp = verifier_prompts[0]
+            self.assertIn("WORKSPACE CHANGE SNAPSHOT (HOST-CAPTURED)", vp)
+            self.assertIn("- smoke.html", vp)
+            self.assertIn("HGRID-RELAY-OK", vp)
+            self.assertIn("do not fail solely because `git` cannot access `.git` metadata", vp)
+
 
 if __name__ == "__main__":
     unittest.main()

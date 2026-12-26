@@ -389,6 +389,39 @@ class WorkflowEngine:
             env[env_key] = secret
         return env
 
+    @staticmethod
+    def _build_verifier_workspace_snapshot(
+        driver: Any,
+        sandbox: Any,
+        *,
+        max_diff_chars: int = 8000,
+    ) -> str:
+        try:
+            artifact = driver.capture_and_verify(sandbox)
+        except Exception as exc:
+            return f"\n\n=== WORKSPACE CHANGE SNAPSHOT (HOST-CAPTURED) ===\n(Snapshot unavailable: {exc})"
+        changed = list(artifact.files_changed or ())
+        lines = [
+            "",
+            "",
+            "=== WORKSPACE CHANGE SNAPSHOT (HOST-CAPTURED) ===",
+            f"Changed / untracked files ({len(changed)}):",
+        ]
+        if changed:
+            lines.extend(f"- {path}" for path in changed)
+        else:
+            lines.append("- (none)")
+        patch_bytes = getattr(artifact, "patch_bytes", b"") or b""
+        if patch_bytes:
+            diff_text = patch_bytes.decode("utf-8", errors="replace").strip()
+            if diff_text:
+                if len(diff_text) > max_diff_chars:
+                    diff_text = diff_text[:max_diff_chars] + "\n... (diff truncated)"
+                lines.append("")
+                lines.append("Unified diff (host-captured):")
+                lines.append(diff_text)
+        return "\n".join(lines)
+
     def _invoke_stage_with_failover(
         self,
         *,
@@ -1210,10 +1243,16 @@ class WorkflowEngine:
                 if stage.role_type == "verifier":
                     prompt += (
                         "\n\n=== VERIFICATION CONTRACT ===\n"
-                        "Inspect git diff HEAD and untracked files in the workspace against the goal/frozen design. "
+                        "Inspect the workspace changes and affected files against the goal/frozen design. "
+                        "An authoritative host-captured workspace change snapshot is provided below. "
+                        "In isolated git worktree sandboxes, running `git status` or `git diff` inside the sandbox "
+                        "may fail because the parent repository `.git` metadata lives outside the sandbox; if `git` "
+                        "is unavailable in the sandbox, rely on the host-captured change snapshot below and read the "
+                        "actual workspace files directly—do not fail solely because `git` cannot access `.git` metadata. "
                         "Report concrete evidence and, for each failure, file location and reproduction steps. "
                         "On its own line, write exactly VERDICT:PASS or VERDICT:FAIL."
                     )
+                    prompt += self._build_verifier_workspace_snapshot(driver, sandbox)
                 if stage.collect_from_group and stage.collect_from_group in group_outputs:
                     collected = group_outputs[stage.collect_from_group]
                     sections = [

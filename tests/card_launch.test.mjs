@@ -244,3 +244,56 @@ test("fallback feedback is scoped to the launching card and event", async () => 
   assert.equal(sent.length,1);
   assert.match(sent[0], /mine.*Alpha.*one.*rate_limit.*2.*Beta.*two/);
 });
+
+test("concurrent failover and terminal notifications serialize ui/message calls", async () => {
+  const events = [];
+  let inFlight = 0, maxInFlight = 0;
+  const context = vm.createContext({
+    window: { addEventListener() {} }, document: { documentElement: { dataset: {} } },
+    navigator: { language: "en" }, setTimeout() {}, clearTimeout() {},
+  });
+  vm.runInContext(script, context);
+  const { bridge, state, reportOnce, notifyTaskCompletion } = vm.runInContext(
+    "showToast = () => {}; ({bridge, state, reportOnce, notifyTaskCompletion})", context);
+  bridge.hostCapabilities = { message: true };
+  bridge.sendMessage = async text => {
+    inFlight++;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    events.push("start:" + text.slice(0, 12));
+    await new Promise(resolve => setTimeout(resolve, 10));
+    events.push("end:" + text.slice(0, 12));
+    inFlight--;
+    return true;
+  };
+  state.notifyChatTaskId = "tsk_serial";
+  state.data = { task_id: "tsk_serial", status: "failed", last_seq: 22 };
+  await Promise.all([
+    reportOnce("tsk_serial/20", "failover-20", 0, "tsk_serial"),
+    notifyTaskCompletion("tsk_serial", "failed"),
+  ]);
+  assert.equal(maxInFlight, 1, "ui/message requests must not overlap");
+  assert.equal(events.length, 4);
+  assert.match(events[0], /^start:此前执行记录|^start:failover-20/);
+  assert.match(events[1], /^end:/);
+});
+
+test("reloaded plan card recovers active run polling when task notify is pending", () => {
+  const polls = [];
+  const historyState = {
+    hgridNotifications: {
+      hgrid_pending_notify_tasks_v1: ["tsk_abcdef0123"],
+    },
+  };
+  const context = vm.createContext({
+    window: { addEventListener() {}, history: { state: historyState, replaceState(s) { this.state = s; } } },
+    document: { documentElement: { dataset: {} } },
+    navigator: { language: "en" }, setTimeout() {}, clearTimeout() {}, polls,
+  });
+  vm.runInContext(script, context);
+  const { bridge, state } = vm.runInContext(
+    "render = () => {}; startPolling = id => polls.push(id); ({bridge, state})", context);
+  bridge.onToolResult({ structuredContent: { view: "plan", plan_id: "pln_abcdef0123", playbook_id: "code_strict" } });
+  assert.equal(state.view, "run");
+  assert.equal(state.notifyChatTaskId, "tsk_abcdef0123");
+  assert.deepEqual(polls, ["tsk_abcdef0123"]);
+});

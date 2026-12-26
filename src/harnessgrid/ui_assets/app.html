@@ -1003,6 +1003,23 @@
     }
 
     const inFlightNotices = new Set();
+    const RETRY_DELAYS_MS = [2000, 4000, 8000, 15000, 30000];
+    let sendMessageTail = null;
+    async function sendMessage(text) {
+      const prev = sendMessageTail;
+      let release;
+      const gate = new Promise(resolve => { release = resolve; });
+      sendMessageTail = gate;
+      if (prev) {
+        try { await prev; } catch (_) {}
+      }
+      try {
+        return await bridge.sendMessage(text);
+      } finally {
+        if (sendMessageTail === gate) sendMessageTail = null;
+        release();
+      }
+    }
     function restoreOutbox(id) {
       for (const entry of readNotifyStore("outbox")) {
         try {
@@ -1019,18 +1036,18 @@
         writeNotifyStore("outbox", readNotifyStore("outbox").concat(entry));
       try {
         const late = owner && (hasNotifiedTask(owner) || state.data?.status === "failed");
-        if (await bridge.sendMessage(late ? "此前执行记录（以最新结果为准）：" + text : text)) {
+        if (await sendMessage(late ? "此前执行记录（以最新结果为准）：" + text : text)) {
           notices.add(key);
           writeNotifyStore("outbox", readNotifyStore("outbox").filter(item => item !== entry));
           writeNotifyStore("events", readNotifyStore("events").concat(key));
           return;
         }
       } catch (_) {} finally { inFlightNotices.delete(key); }
-      if (bridge.hostCapabilities?.message && retry < 2) {
+      if (bridge.hostCapabilities?.message && retry < RETRY_DELAYS_MS.length) {
         setTimeout(() => {
           if (owner ? state.data?.task_id === owner : !state.notifyChatTaskId)
             return reportOnce(key, text, retry + 1, owner);
-        }, 2000 * (retry + 1));
+        }, RETRY_DELAYS_MS[retry]);
       }
       showToast(localText("宿主未确认对话通知，请查看任务卡。","Chat delivery unconfirmed. Check the card."));
     }
@@ -1088,7 +1105,7 @@
         const reason = state.data.failureCode || state.data.events?.at(-1)?.tech_detail?.code;
         const note = status === "failed" ? " " + (reason || "执行失败") + "，请检查失败环节后从断点恢复。"
           : " 请查看交付结果，核对缺席席位与验证结论。";
-        const sent = await bridge.sendMessage(t("completeChat", { id: taskId, status }) + note);
+        const sent = await sendMessage(t("completeChat", { id: taskId, status }) + note);
         if (sent === true) {
           terminalRetries.delete(taskId);
           if (failure) writeNotifyStore("failures", readNotifyStore("failures").concat(failure));
@@ -1099,12 +1116,12 @@
         if (!hasNotifiedTask(taskId) && !failureSent()) {
           showToast(localText("宿主未确认通知，请查看任务卡。","Check the card for results."));
           const retries = terminalRetries.get(taskId) || 0;
-          if (bridge.hostCapabilities?.message && retries < 2) {
+          if (bridge.hostCapabilities?.message && retries < RETRY_DELAYS_MS.length) {
             terminalRetries.set(taskId, retries + 1);
             setTimeout(() => {
               if (state.notifyChatTaskId === taskId && state.data?.task_id === taskId &&
                   state.data.status === status && isPendingNotify(taskId)) notifyTaskCompletion(taskId, status);
-            }, 2000 * (retries + 1));
+            }, RETRY_DELAYS_MS[retries]);
           }
         }
         if (hasNotifiedTask(taskId) && state.notifyChatTaskId === taskId) state.notifyChatTaskId = null;
@@ -2458,6 +2475,20 @@
       previousCard = null;
       editing=flowPlan=launchedPlan=null; historyStack=[];
       stopPolling();
+      const recoveredTaskId = (sc.view === "plan" && typeof sc.plan_id === "string" && /^pln_[0-9a-f]{10}$/.test(sc.plan_id))
+        ? ("tsk_" + sc.plan_id.slice(4))
+        : null;
+      if (recoveredTaskId && isPendingNotify(recoveredTaskId)) {
+        state.notifyChatTaskId = recoveredTaskId;
+        state.lastPlanId = sc.plan_id;
+        state.detailsOpen = false;
+        state.data = Object.assign({}, sc, { task_id: recoveredTaskId, status: "running", last_seq: 0 });
+        state.view = "run";
+        restoreOutbox(recoveredTaskId);
+        render();
+        startPolling(recoveredTaskId, 0);
+        return;
+      }
       const freshDefault = sc.defaults_started && sc.status === "running" && !hasNotifiedTask(sc.task_id);
       if (freshDefault) rememberPendingNotify(sc.task_id);
       state.notifyChatTaskId = (sc.task_id && (freshDefault || isPendingNotify(sc.task_id))) ? sc.task_id : null;
@@ -2495,6 +2526,7 @@
       document.addEventListener("visibilitychange", () => {
         if (document.hidden || !state.data?.task_id) return;
         const taskId = state.data.task_id;
+        if (state.notifyChatTaskId === taskId || isPendingNotify(taskId)) restoreOutbox(taskId);
         if (state.data.status === "waiting_quota" && state.notifyChatTaskId === taskId) {
           if (!state.pollTimer) startPolling(taskId, state.data.last_seq);
         } else if (TERMINAL_OR_PAUSED_STATUSES.includes(state.data.status)) {
