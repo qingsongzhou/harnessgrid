@@ -57,14 +57,8 @@ class WorkflowCardTest(IsolatedEnvTestCase):
                     fallback_routes={k: [] for k in stages}, **options)
         result = self.call("hgrid_ui_execute_plan", args)
         self.assertIn("task_id", result, result)
-        worker = self.server._launches[result["task_id"]]
-        worker.join(timeout=5)
-        self.assertFalse(worker.is_alive(), "Worker still writing state after 5s")
-        for _ in range(200):
-            status = self.call("hgrid_status", {"task_id": result["task_id"]})
-            if status.get("status") in {"ready_to_apply", "completed", "failed"}:
-                break
-            time.sleep(.025)
+        self.join_mock_worker(self.server, result["task_id"])
+        status = self.call("hgrid_status", {"task_id": result["task_id"]})
         return status
 
     def test_relay(self):
@@ -269,11 +263,8 @@ class WorkflowCardTest(IsolatedEnvTestCase):
             fallback_routes={s: [] for s in stages},
         ))
         self.assertIn("task_id", result, result)
-        for _ in range(200):
-            status = self.call("hgrid_status", {"task_id": result["task_id"]})
-            if status.get("status") in {"ready_to_apply", "completed", "failed"}:
-                break
-            time.sleep(0.025)
+        self.join_mock_worker(self.server, result["task_id"])
+        status = self.call("hgrid_status", {"task_id": result["task_id"]})
         self.assertIn(status.get("status"), {"completed", "ready_to_apply"}, str(status)[:300])
 
         html = load_app_html()
@@ -339,7 +330,8 @@ class WorkflowCardTest(IsolatedEnvTestCase):
                 return HarnessResponse(exit_code=0, stdout="Detailed recommendation and plan.\nVERDICT:PASS", stderr="", requested_model=req.route.model)
 
             eng = WorkflowEngine(cfg, db, adapters={"mock": MockHarnessAdapter(invoke)})
-            call = HarnessGridMCPServer(cfg, db, engine=eng, config_path=cfg_path, ui_enabled=True)._call_tool
+            srv = HarnessGridMCPServer(cfg, db, engine=eng, config_path=cfg_path, ui_enabled=True)
+            call = srv._call_tool
             plan = call("hgrid_plan", dict(goal="评估方案", workspace_path=str(work), workflow_mode="council"))
             res = call("hgrid_ui_execute_plan", dict(
                 plan_id=plan["plan_id"],
@@ -347,11 +339,8 @@ class WorkflowCardTest(IsolatedEnvTestCase):
                 fallback_routes={"analyst_a": [backup.route_id], "analyst_b": [backup.route_id], "analyst_c": [], "decision": []},
             ))
             self.assertIn("task_id", res, res)
-            for _ in range(200):
-                st = call("hgrid_status", {"task_id": res["task_id"]})
-                if st.get("status") in {"completed", "ready_to_apply", "failed"}:
-                    break
-                time.sleep(0.025)
+            self.join_mock_worker(srv, res["task_id"])
+            st = call("hgrid_status", {"task_id": res["task_id"]})
             self.assertIn(st.get("status"), {"completed", "ready_to_apply"}, str(st)[:400])
             self.assertIn(("analyst_a", primary_a.route_id), seen)
             self.assertIn(("analyst_a", backup.route_id), seen)
@@ -441,11 +430,8 @@ class WorkflowCardTest(IsolatedEnvTestCase):
                 pinned_routes={"analyst_a": route.route_id, "analyst_b": route.route_id, "analyst_c": "__skip__", "decision": route.route_id},
                 fallback_routes={"analyst_a": [], "analyst_b": [], "analyst_c": [], "decision": []},
             ))
-            for _ in range(200):
-                st = srv._call_tool("hgrid_status", {"task_id": res["task_id"]})
-                if st.get("status") == "failed":
-                    break
-                time.sleep(0.025)
+            self.join_mock_worker(srv, res["task_id"])
+            st = srv._call_tool("hgrid_status", {"task_id": res["task_id"]})
             self.assertEqual(st.get("status"), "failed")
             llm_view = srv._project_llm_text_payload("hgrid_status", st)
             self.assertNotIn("events", llm_view)

@@ -635,12 +635,7 @@ class TestM6PluginMCPApp(IsolatedEnvTestCase):
             self.assertEqual(run_sc["view"], "run")
             task_id = run_sc["task_id"]
 
-            # Wait briefly for mock thread to complete
-            for _ in range(40):
-                t = db.get_task(task_id)
-                if t and t["status"] in ("ready_to_apply", "completed", "failed"):
-                    break
-                time.sleep(0.05)
+            self.join_mock_worker(srv, task_id)
             t = db.get_task(task_id)
             self.assertIsNotNone(t)
             self.assertEqual(t["status"], "ready_to_apply")
@@ -863,11 +858,7 @@ class TestM6PluginMCPApp(IsolatedEnvTestCase):
                 "fallback_routes": {"analyst_a": []},
             })
             task_id = started["task_id"]
-            for _ in range(100):
-                task = db.get_task(task_id)
-                if task and task["status"] in ("waiting_quota", "ready_to_apply", "failed"):
-                    break
-                time.sleep(0.02)
+            self.join_mock_worker(server, task_id)
             task = db.get_task(task_id)
             self.assertEqual(task["status"], "waiting_quota")
             # Outside-plan route must NEVER be invoked
@@ -1074,11 +1065,7 @@ class TestM6PluginMCPApp(IsolatedEnvTestCase):
                 }
             )["result"]["structuredContent"]
             task_id = ok_exec["task_id"]
-            for _ in range(40):
-                t = db.get_task(task_id)
-                if t and t["status"] in ("ready_to_apply", "completed", "failed"):
-                    break
-                time.sleep(0.05)
+            self.join_mock_worker(srv, task_id)
             t = db.get_task(task_id)
             self.assertEqual(t["status"], "ready_to_apply")
             self.assertIn("analyst_a", invoked_stages)
@@ -1099,11 +1086,8 @@ class TestM6PluginMCPApp(IsolatedEnvTestCase):
             launched = srv._call_tool("hgrid_ui_execute_plan", {
                 "plan_id": plan["plan_id"], "pinned_routes": {"analyst_c": "__skip__"},
             })
-            for _ in range(60):
-                status = srv._call_tool("hgrid_status", {"task_id": launched["task_id"]})
-                if status.get("status") == "failed":
-                    break
-                time.sleep(0.05)
+            self.join_mock_worker(srv, launched["task_id"])
+            status = srv._call_tool("hgrid_status", {"task_id": launched["task_id"]})
             self.assertEqual(status["status"], "failed")
             self.assertCountEqual(invoked_stages, ["analyst_a", "analyst_b"])
             self.assertIn("stage_invalid_report", [e["event_type"] for e in status["events"]])
@@ -1114,11 +1098,8 @@ class TestM6PluginMCPApp(IsolatedEnvTestCase):
             launched = srv._call_tool("hgrid_ui_execute_plan", {
                 "plan_id": plan["plan_id"], "pinned_routes": {"analyst_c": "__skip__"},
             })
-            for _ in range(60):
-                status = srv._call_tool("hgrid_status", {"task_id": launched["task_id"]})
-                if status.get("status") == "failed":
-                    break
-                time.sleep(0.05)
+            self.join_mock_worker(srv, launched["task_id"])
+            status = srv._call_tool("hgrid_status", {"task_id": launched["task_id"]})
             self.assertEqual(status["status"], "failed")
             self.assertFalse(status.get("council_decision_summary"))
             self.assertTrue(any(e["stage_id"] == "decision" and e["event_type"] == "stage_invalid_report"
@@ -1301,6 +1282,7 @@ class TestM6PluginMCPApp(IsolatedEnvTestCase):
             self.assertTrue(launched["chat_notify"]["notify_pending"])
 
             done = srv._call_tool("hgrid_wait", {"task_id": task_id, "timeout_seconds": 10})
+            self.join_mock_worker(srv, task_id)
             self.assertEqual(done["status"], "ready_to_apply")
 
             # 1. Monitor / foreign session without matching plan_id cannot read or mutate notification ownership

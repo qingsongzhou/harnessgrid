@@ -44,3 +44,9 @@ class IsolatedEnvTestCase(unittest.TestCase):
             os.environ.update(saved)
 
         self.addCleanup(_restore)
+
+    def join_mock_worker(self, server, task_id):
+        # A terminal status may precede the last event and SQLite cleanup.
+        worker = server._launches[task_id]
+        worker.join(timeout=10)
+        self.assertFalse(worker.is_alive(), "Mock worker still writing state")
