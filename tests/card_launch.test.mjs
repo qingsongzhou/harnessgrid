@@ -344,3 +344,281 @@ test("relay card displays auto-pruned stages and allows one-click stage toggle r
   assert.equal(vm.runInContext("flowPlan.items.map(s => s.id).join(',')", context), "ui_design,arch_design,implement,verify");
   assert.equal(vm.runInContext("flowPlan.items[0].ids[0]", context), "r_gem");
 });
+
+test("primary-only (priority=0) council and relay runs emit milestone progress notifications without failover", async () => {
+  const sent = [];
+  const context = vm.createContext({
+    window: { addEventListener() {} }, document: { documentElement: { dataset: {} } },
+    navigator: { language: "zh-CN" }, setTimeout() {}, clearTimeout() {},
+  });
+  vm.runInContext(script, context);
+  const { bridge, state, reportEvents } = vm.runInContext(
+    "showToast = () => {}; ({bridge, state, reportEvents})", context);
+  bridge.hostCapabilities = { message: true };
+  bridge.sendMessage = async text => { sent.push(text); return true; };
+
+  // 1. Council run where analyst_a finishes first while analyst_b is still running, then decision starts (all priority=0)
+  const councilRoster = [
+    { stage_id: "analyst_a", model: "gemini-4-neon", skipped: false },
+    { stage_id: "analyst_b", model: "grok-4.7", skipped: false },
+    { stage_id: "analyst_c", model: "skipped", skipped: true },
+    { stage_id: "decision", model: "gemini-4-carbon", skipped: false },
+  ];
+  state.notifyChatTaskId = "tsk_a998dbf415";
+  state.data = { task_id: "tsk_a998dbf415", playbook_id: "council_decision", status: "running", roster: councilRoster };
+
+  // Initial parallel launch (seq 2, 3) with priority=0 must NOT duplicate the /start notification
+  reportEvents("tsk_a998dbf415", {
+    status: "running",
+    has_more: false,
+    events: [
+      { seq: 2, stage_id: "analyst_a", event_type: "stage_started", tech_detail: { model: "gemini-4-neon", priority: 0 } },
+      { seq: 3, stage_id: "analyst_b", event_type: "stage_started", tech_detail: { model: "grok-4.7", priority: 0 } },
+    ],
+    council_progress: {
+      completed_reviews: 0, total_reviews: 2, models: { analyst_a: "gemini-4-neon", analyst_b: "grok-4.7" },
+      seats: [{ stage_id: "analyst_a", state: "running" }, { stage_id: "analyst_b", state: "running" }, { stage_id: "decision", state: "pending" }],
+    },
+  });
+  assert.equal(sent.length, 0, "initial stage_started must not spam duplicate launch notice");
+
+  // Analyst A finishes while Analyst B is still running -> partial progress update
+  reportEvents("tsk_a998dbf415", {
+    status: "running",
+    has_more: false,
+    events: [{ seq: 6, stage_id: "analyst_a", event_type: "stage_completed", tech_detail: { duration_ms: 144562 } }],
+    council_progress: {
+      completed_reviews: 1, total_reviews: 2, models: { analyst_a: "gemini-4-neon", analyst_b: "grok-4.7" },
+      seats: [{ stage_id: "analyst_a", state: "complete" }, { stage_id: "analyst_b", state: "running" }, { stage_id: "decision", state: "pending" }],
+    },
+  });
+  await new Promise(r => setImmediate(r));
+  assert.equal(sent.length, 1);
+  assert.match(sent[0], /阶段进展.*A · 独立决策.*1\/2/);
+
+  // Analyst B finishes AND Synthesis (decision) starts in the same poll batch -> coalesced into 1 synthesis milestone
+  reportEvents("tsk_a998dbf415", {
+    status: "running",
+    has_more: false,
+    events: [
+      { seq: 8, stage_id: "analyst_b", event_type: "stage_completed", tech_detail: { duration_ms: 151502 } },
+      { seq: 9, stage_id: "decision", event_type: "stage_started", tech_detail: { model: "gemini-4-carbon", channel: "Antigravity (Google AI Pro)", priority: 0 } },
+    ],
+    council_progress: {
+      completed_reviews: 2, total_reviews: 2,
+      models: { analyst_a: "gemini-4-neon", analyst_b: "grok-4.7", decision: "gemini-4-carbon" },
+      seats: [{ stage_id: "analyst_a", state: "complete" }, { stage_id: "analyst_b", state: "complete" }, { stage_id: "decision", state: "running" }],
+    },
+  });
+  await new Promise(r => setImmediate(r));
+  assert.equal(sent.length, 2, "must coalesce completion + synthesis start into a single milestone notice");
+  assert.match(sent[1], /独立评审已完成（2\/2）.*gemini-4-carbon.*审核汇总/);
+
+  // 2. Sequential Relay run with priority=0 emits handoff milestone on stage 2
+  sent.length = 0;
+  const relayRoster = [
+    { stage_id: "arch_design", title: "架构设计", skipped: false },
+    { stage_id: "implement", title: "研发实现", skipped: false },
+    { stage_id: "verify", title: "跨家族验收", skipped: false },
+  ];
+  state.notifyChatTaskId = "tsk_relay00001";
+  state.data = { task_id: "tsk_relay00001", playbook_id: "code_strict", status: "running", roster: relayRoster };
+  reportEvents("tsk_relay00001", {
+    status: "running",
+    has_more: false,
+    events: [
+      { seq: 4, stage_id: "arch_design", event_type: "stage_completed", tech_detail: {} },
+      { seq: 5, stage_id: "implement", event_type: "stage_started", tech_detail: { model: "gpt-6.3-astra", channel: "Codex Plus", priority: 0 } },
+    ],
+    council_progress: {
+      seats: [{ stage_id: "arch_design", state: "complete" }, { stage_id: "implement", state: "running" }, { stage_id: "verify", state: "pending" }],
+    },
+  });
+  await new Promise(r => setImmediate(r));
+  assert.equal(sent.length, 1);
+  assert.match(sent[0], /阶段进展（2\/3）.*gpt-6\.3-astra.*研发实现/);
+});
+
+test("freshly remounted opaque-origin iframe (null history.state + SecurityError replaceState) reconciles server ledger and delivers missed completion once", async () => {
+  const chatMessages = [];
+  // Authoritative server-side SQLite notification ledger simulation
+  const serverLedger = {
+    plan_id: "pln_a998dbf415",
+    task_id: "tsk_a998dbf415",
+    status: "running",
+    playbook_id: "council_decision",
+    acked_keys: new Set(),
+    outbox: new Map(),
+    terminal_acked_status: null,
+    notify_pending: true,
+    events: [
+      { seq: 1, event_type: "execution_plan_announced", tech_detail: { roster: [
+        { stage_id: "analyst_a", model: "gemini-4-neon", skipped: false },
+        { stage_id: "analyst_b", model: "grok-4.7", skipped: false },
+        { stage_id: "decision", model: "gemini-4-carbon", skipped: false },
+      ] } },
+      { seq: 2, stage_id: "analyst_a", event_type: "stage_started", tech_detail: { model: "gemini-4-neon", priority: 0 } },
+      { seq: 3, stage_id: "analyst_b", event_type: "stage_started", tech_detail: { model: "grok-4.7", priority: 0 } },
+    ],
+  };
+
+  function handleServerTool(name, args) {
+    if (name === "hgrid_ui_execute_plan") {
+      return {
+        view: "run",
+        task_id: serverLedger.task_id,
+        plan_id: serverLedger.plan_id,
+        playbook_id: serverLedger.playbook_id,
+        status: "running",
+        last_seq: 0,
+        chat_notify: {
+          authorized: true,
+          plan_id: serverLedger.plan_id,
+          notify_pending: true,
+          acked_keys: [],
+          outbox: [],
+          terminal_acked_status: null,
+        },
+      };
+    }
+    if (name === "hgrid_ui_poll_events") {
+      const authorized = args.plan_id === serverLedger.plan_id;
+      if (authorized) {
+        for (const k of args.ack_keys || []) {
+          serverLedger.acked_keys.add(k);
+          serverLedger.outbox.delete(k);
+        }
+        for (const k of args.remove_outbox_keys || []) serverLedger.outbox.delete(k);
+        for (const item of args.add_outbox || []) {
+          if (!serverLedger.acked_keys.has(item[1])) serverLedger.outbox.set(item[1], item);
+        }
+        if (args.ack_terminal) {
+          serverLedger.terminal_acked_status = args.ack_terminal;
+          if (!args.ack_terminal.startsWith("failed:")) serverLedger.notify_pending = false;
+        }
+      }
+      const evs = serverLedger.events.filter(e => e.seq > (args.after_seq || 0));
+      const lastSeq = serverLedger.events.at(-1)?.seq || 0;
+      const effectivePending = authorized
+        ? (serverLedger.terminal_acked_status === serverLedger.status ? false : serverLedger.notify_pending)
+        : false;
+      return {
+        ok: true,
+        task_id: serverLedger.task_id,
+        playbook_id: serverLedger.playbook_id,
+        status: serverLedger.status,
+        events: evs,
+        next_seq: lastSeq,
+        has_more: false,
+        council_progress: {
+          roster: serverLedger.events[0].tech_detail.roster,
+          completed_reviews: 2,
+          total_reviews: 2,
+          seats: [
+            { stage_id: "analyst_a", state: serverLedger.status === "ready_to_apply" ? "complete" : "running" },
+            { stage_id: "analyst_b", state: serverLedger.status === "ready_to_apply" ? "complete" : "running" },
+            { stage_id: "decision", state: serverLedger.status === "ready_to_apply" ? "complete" : "pending" },
+          ],
+          summary: serverLedger.status === "ready_to_apply" ? "Final synthesis decision." : null,
+        },
+        chat_notify: {
+          authorized,
+          plan_id: authorized ? serverLedger.plan_id : null,
+          notify_pending: effectivePending,
+          acked_keys: authorized ? Array.from(serverLedger.acked_keys) : [],
+          outbox: authorized ? Array.from(serverLedger.outbox.values()) : [],
+          terminal_acked_status: authorized ? serverLedger.terminal_acked_status : null,
+        },
+      };
+    }
+    throw new Error("unexpected tool " + name);
+  }
+
+  function mountFreshOpaqueIframe() {
+    // Brand-new iframe with null history.state and opaque-origin SecurityError on replaceState
+    const opaqueHistory = {
+      state: null,
+      replaceState() {
+        throw new Error("SecurityError: Failed to execute 'replaceState' on 'History'");
+      },
+    };
+    const ctx = vm.createContext({
+      window: { addEventListener() {}, history: opaqueHistory },
+      document: { documentElement: { dataset: {} } },
+      navigator: { language: "zh-CN" },
+      setTimeout() {},
+      clearTimeout() {},
+    });
+    vm.runInContext(script, ctx);
+    const api = vm.runInContext("render = updateCouncilCard = showToast = () => {}; ({bridge, state})", ctx);
+    api.bridge.initialized = true;
+    api.bridge.hostCapabilities = { message: true };
+    api.bridge.callTool = async (name, args) => handleServerTool(name, args);
+    api.bridge.sendMessage = async text => { chatMessages.push(text); return true; };
+    return { ctx, ...api };
+  }
+
+  const cachedPlanPayload = {
+    view: "plan",
+    plan_id: "pln_a998dbf415",
+    playbook_id: "council_decision",
+    workflow_mode: "council",
+    available_models: [
+      { route_id: "r1", model: "gemini-4-neon", account_id: "g", harness: "antigravity", cost_mode: "subscription_quota" },
+      { route_id: "r2", model: "grok-4.7", account_id: "x", harness: "grok", cost_mode: "subscription_quota" },
+      { route_id: "r3", model: "gemini-4-carbon", account_id: "g", harness: "antigravity", cost_mode: "subscription_quota" },
+    ],
+    roster: [
+      { stage_id: "analyst_a", route_id: "r1", model: "gemini-4-neon", skipped: false },
+      { stage_id: "analyst_b", route_id: "r2", model: "grok-4.7", skipped: false },
+      { stage_id: "analyst_c", skipped: true },
+      { stage_id: "decision", route_id: "r3", model: "gemini-4-carbon", skipped: false },
+    ],
+  };
+
+  // Step 1: Frame 1 opens plan card and user clicks Confirm & Start
+  const frame1 = mountFreshOpaqueIframe();
+  frame1.bridge.onToolResult({ structuredContent: cachedPlanPayload });
+  await frame1.ctx.window._planExecute("pln_a998dbf415");
+  await new Promise(r => setImmediate(r));
+  assert.equal(chatMessages.length, 1);
+  assert.match(chatMessages[0], /tsk_a998dbf415 已启动 \(started\)/);
+  assert.ok(serverLedger.acked_keys.has("tsk_a998dbf415/start"), "start ack must persist to server ledger");
+
+  // Step 2: User switches to another conversation -> Frame 1 is destroyed; background worker finishes to ready_to_apply
+  serverLedger.status = "ready_to_apply";
+  serverLedger.events.push(
+    { seq: 6, stage_id: "analyst_a", event_type: "stage_completed", tech_detail: {} },
+    { seq: 8, stage_id: "analyst_b", event_type: "stage_completed", tech_detail: {} },
+    { seq: 9, stage_id: "decision", event_type: "stage_started", tech_detail: { model: "gemini-4-carbon", priority: 0 } },
+    { seq: 11, stage_id: "decision", event_type: "stage_completed", tech_detail: {} },
+    { seq: 14, event_type: "task_ready_to_apply", tech_detail: {} },
+  );
+
+  // Step 2b: Another conversation opens read-only monitor (no plan_id) -> must NEVER hijack or emit chat messages
+  const otherConvMonitor = mountFreshOpaqueIframe();
+  otherConvMonitor.bridge.onToolResult({ structuredContent: { view: "monitor", task_id: "tsk_a998dbf415", status: "ready_to_apply" } });
+  await new Promise(r => setImmediate(r));
+  assert.equal(chatMessages.length, 1, "read-only monitor in another conversation must never send chat notifications");
+
+  // Step 3: User switches back to original conversation -> Host mounts brand-new Frame 2 (history.state === null) and replays cached plan result
+  const frame2 = mountFreshOpaqueIframe();
+  frame2.bridge.onToolResult({ structuredContent: cachedPlanPayload });
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  assert.equal(frame2.state.view, "run", "remounted plan card must auto-recover to run/decision view");
+  assert.equal(frame2.state.data.status, "ready_to_apply");
+  assert.equal(chatMessages.length, 2, "remounted card must immediately deliver missed ready_to_apply notification");
+  assert.match(chatMessages[1], /tsk_a998dbf415.*ready_to_apply/);
+  assert.equal(serverLedger.terminal_acked_status, "ready_to_apply", "terminal ack must persist to server ledger");
+  assert.equal(serverLedger.notify_pending, false);
+
+  // Step 4: User switches away and back a 3rd time -> Host mounts Frame 3 (history.state === null) -> recovers view silently with 0 duplicate messages
+  const frame3 = mountFreshOpaqueIframe();
+  frame3.bridge.onToolResult({ structuredContent: cachedPlanPayload });
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  assert.equal(frame3.state.view, "run");
+  assert.equal(frame3.state.data.status, "ready_to_apply");
+  assert.equal(chatMessages.length, 2, "subsequent remounts must never re-send already acknowledged completion");
+});

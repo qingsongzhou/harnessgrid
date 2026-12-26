@@ -829,6 +829,7 @@
       planSkipC: false,
       planChannelOverride: {},
       lastPlanId: null,
+      activePlanId: null,
       planExecuting: false,
       detailsOpen: false,
       notifyChatTaskId: null,
@@ -1003,8 +1004,84 @@
     }
 
     const inFlightNotices = new Set();
-    const RETRY_DELAYS_MS = [2000, 4000, 8000, 15000, 30000];
+    const RETRY_DELAYS_MS = [2000, 4000, 8000, 15000, 30000, 30000, 30000, 30000, 30000];
+    let serverNotifySupported = false;
+    let pendingReconcilePlan = null;
+    let reconcileToken = 0;
+    const pendingServerAcks = new Set();
     let sendMessageTail = null;
+
+    function applyServerNotifyLedger(taskId, ledger) {
+      if (!ledger || typeof ledger !== "object") return;
+      serverNotifySupported = true;
+      if (!ledger.authorized || !taskId) return;
+      if (ledger.plan_id) state.activePlanId = ledger.plan_id;
+      const acked = Array.isArray(ledger.acked_keys) ? ledger.acked_keys : [];
+      if (acked.length) {
+        let evList = readNotifyStore("events");
+        let outboxList = readNotifyStore("outbox");
+        let changedEv = false, changedOutbox = false;
+        for (const k of acked) {
+          if (typeof k !== "string" || !k) continue;
+          notices.add(k);
+          pendingServerAcks.delete(k);
+          if (!evList.includes(k)) { evList = evList.concat(k); changedEv = true; }
+        }
+        const filteredOutbox = outboxList.filter(raw => {
+          try {
+            const [, key] = JSON.parse(raw);
+            return !notices.has(key);
+          } catch (_) { return false; }
+        });
+        if (filteredOutbox.length !== outboxList.length) changedOutbox = true;
+        if (changedEv) writeNotifyStore("events", evList);
+        if (changedOutbox) writeNotifyStore("outbox", filteredOutbox);
+      }
+      const term = typeof ledger.terminal_acked_status === "string" ? ledger.terminal_acked_status : null;
+      if (term) {
+        if (term.startsWith("failed:")) {
+          const failKey = taskId + "/" + term.slice(7);
+          const fails = readNotifyStore("failures");
+          if (!fails.includes(failKey)) writeNotifyStore("failures", fails.concat(failKey));
+        } else {
+          markTaskNotified(taskId);
+        }
+      }
+      if (ledger.notify_pending && !hasNotifiedTask(taskId)) {
+        rememberPendingNotify(taskId);
+        state.notifyChatTaskId = taskId;
+        if (Array.isArray(ledger.outbox) && ledger.outbox.length) {
+          let curOutbox = readNotifyStore("outbox");
+          let added = false;
+          for (const item of ledger.outbox) {
+            if (Array.isArray(item) && item.length === 3 && item[0] === taskId && !notices.has(item[1])) {
+              const serialized = JSON.stringify(item);
+              if (!curOutbox.includes(serialized)) { curOutbox = curOutbox.concat(serialized); added = true; }
+            }
+          }
+          if (added) writeNotifyStore("outbox", curOutbox);
+        }
+      } else if (ledger.notify_pending === false) {
+        markTaskNotified(taskId);
+        if (state.notifyChatTaskId === taskId) state.notifyChatTaskId = null;
+      }
+    }
+
+    function persistServerNotify(taskId, patch) {
+      if (!serverNotifySupported || !taskId || !state.activePlanId) return;
+      if (Array.isArray(patch.ack_keys)) {
+        for (const k of patch.ack_keys) if (k) pendingServerAcks.add(k);
+      }
+      bridge.callTool("hgrid_ui_poll_events", Object.assign({
+        task_id: taskId,
+        plan_id: state.activePlanId,
+        after_seq: state.data?.last_seq || 0,
+        limit: 1,
+      }, patch)).then(res => {
+        if (res && res.chat_notify) applyServerNotifyLedger(taskId, res.chat_notify);
+      }).catch(() => {});
+    }
+
     async function sendMessage(text) {
       const prev = sendMessageTail;
       let release;
@@ -1040,9 +1117,11 @@
           notices.add(key);
           writeNotifyStore("outbox", readNotifyStore("outbox").filter(item => item !== entry));
           writeNotifyStore("events", readNotifyStore("events").concat(key));
+          if (owner) persistServerNotify(owner, { ack_keys: [key], remove_outbox_keys: [key] });
           return;
         }
       } catch (_) {} finally { inFlightNotices.delete(key); }
+      if (owner && retry === 0) persistServerNotify(owner, { add_outbox: [[owner, key, text]] });
       if (bridge.hostCapabilities?.message && retry < RETRY_DELAYS_MS.length) {
         setTimeout(() => {
           if (owner ? state.data?.task_id === owner : !state.notifyChatTaskId)
@@ -1054,18 +1133,74 @@
 
     function reportEvents(id, res) {
       if (state.notifyChatTaskId !== id) return;
-      for (const e of res.events || []) {
+      const events = res.events || [];
+      for (const e of events) {
         const d = e.tech_detail || {}, seat = e.stage_id;
         const key = id + "/" + e.seq;
         if (e.event_type === "stage_started" && d.priority > 0) {
-          const original = state.data.roster?.find(r => r.stage_id === seat) || {};
+          const original = state.data?.roster?.find(r => r.stage_id === seat) || {};
           reportOnce(key, `HarnessGrid ${id} · ${seat} 原定 ${original.model || d.original_model || "未知"}（${original.channel_label || d.original_channel || original.harness || "未知"}），因 ${d.reason} 启用第 ${d.priority} 替补 ${d.model}（${d.channel}）。正在继续，请等待结果。`);
         } else if (["worker_resumed","stage_invalid_report","repair_triggered","council_quorum_degraded","council_early_synthesis"].includes(e.event_type)) {
           reportOnce(key, `HarnessGrid ${id} · ${seat || ""} ${e.user_message} ${d.code || d.reason || ""} 请留意后续状态。`);
         }
       }
       if (res.status === "waiting_quota") {
-        reportOnce(id + "/wait/" + state.data.last_seq, `HarnessGrid ${id} waiting_quota，当前线路额度不足或不可用。请等待额度恢复后续跑，无需重新启动。`);
+        reportOnce(id + "/wait/" + (state.data?.last_seq || 0), `HarnessGrid ${id} waiting_quota，当前线路额度不足或不可用。请等待额度恢复后续跑，无需重新启动。`);
+        return;
+      }
+      if (res.status === "running" && !res.has_more && events.length) {
+        const progress = res.council_progress || state.data?.council_progress || {};
+        const planned = ((state.data?.roster && state.data.roster.length ? state.data.roster : progress.roster) || []).filter(item => !item.skipped);
+        const playbookId = state.data?.playbook_id || res.playbook_id;
+        const isCouncil = playbookId === "council_decision";
+        const seats = progress.seats || [];
+        const hasCompletedPrior = seats.some(s => s.state === "complete") || events.some(e => e.event_type === "stage_completed");
+        const handoffStarts = events.filter(e => {
+          if (e.event_type !== "stage_started" || !e.stage_id || (e.tech_detail?.priority > 0)) return false;
+          if (isCouncil) return e.stage_id === "decision";
+          const idx = planned.findIndex(r => r.stage_id === e.stage_id);
+          return idx > 0 && hasCompletedPrior;
+        });
+        if (handoffStarts.length > 0) {
+          const latest = handoffStarts[handoffStarts.length - 1];
+          const d = latest.tech_detail || {}, seat = latest.stage_id;
+          const key = id + "/milestone/" + latest.seq;
+          if (isCouncil) {
+            const totalRev = progress.total_reviews || planned.filter(r => r.stage_id.startsWith("analyst_")).length || 1;
+            const doneRev = progress.completed_reviews ?? totalRev;
+            reportOnce(key, localText(
+              `HarnessGrid ${id} 阶段进展：独立评审已完成（${doneRev}/${totalRev}），正在由 ${d.model || "汇总模型"}（${d.channel || "默认渠道"}）进行审核汇总。无需调用工具，请简要告知用户当前进度并继续等待完成通知。`,
+              `HarnessGrid ${id} stage progress: independent reviews completed (${doneRev}/${totalRev}); ${d.model || "synthesizer"} (${d.channel || "default channel"}) is now running final synthesis. Acknowledge briefly without calling tools and wait for completion.`
+            ));
+          } else {
+            const idx = planned.findIndex(r => r.stage_id === seat);
+            const stepLabel = stageTitle(seat, d.title || planned[idx]?.title);
+            const pos = idx >= 0 ? `${idx + 1}/${planned.length}` : seat;
+            reportOnce(key, localText(
+              `HarnessGrid ${id} 阶段进展（${pos}）：前序环节已完成，正在由 ${d.model || "当前模型"}（${d.channel || "默认渠道"}）执行「${stepLabel}」。无需调用工具，请简要告知用户当前进度并继续等待完成通知。`,
+              `HarnessGrid ${id} stage progress (${pos}): prior stage completed; ${d.model || "active model"} (${d.channel || "default channel"}) is now running "${stepLabel}". Acknowledge briefly without calling tools and wait for completion.`
+            ));
+          }
+        } else {
+          const completedInBatch = events.filter(e => e.event_type === "stage_completed" && e.stage_id);
+          const doneSeats = seats.filter(s => s.state === "complete");
+          const stillRunning = seats.some(s => ["running", "pending", "switching"].includes(s.state));
+          if (completedInBatch.length > 0 && stillRunning) {
+            const lastComp = completedInBatch[completedInBatch.length - 1];
+            const names = completedInBatch.map(e => {
+              const idx = planned.findIndex(r => r.stage_id === e.stage_id);
+              const prefix = isCouncil && idx >= 0 ? String.fromCharCode(65 + idx) + " · " : "";
+              const m = progress.models?.[e.stage_id] || planned[idx]?.model || "";
+              return `${prefix}${stageTitle(e.stage_id, planned[idx]?.title)}${m ? " (" + m + ")" : ""}`;
+            }).join("、");
+            const totalCount = isCouncil ? (progress.total_reviews || Math.max(1, seats.length - 1)) : (seats.length || planned.length || 1);
+            const doneCount = isCouncil ? (progress.completed_reviews || doneSeats.length) : doneSeats.length;
+            reportOnce(id + "/progress/" + lastComp.seq, localText(
+              `HarnessGrid ${id} 阶段进展：已完成 ${names}（当前完成 ${doneCount}/${totalCount}），其余并行席位仍在执行中。无需调用工具，请简要告知用户当前进度并继续等待后续通知。`,
+              `HarnessGrid ${id} stage progress: completed ${names} (${doneCount}/${totalCount} done); remaining parallel seats are still running. Acknowledge briefly without calling tools and wait for further updates.`
+            ));
+          }
+        }
       }
     }
 
@@ -1108,11 +1243,14 @@
         const sent = await sendMessage(t("completeChat", { id: taskId, status }) + note);
         if (sent === true) {
           terminalRetries.delete(taskId);
+          const terminalToken = status === "failed" ? ("failed:" + (state.data?.last_seq || 0)) : status;
           if (failure) writeNotifyStore("failures", readNotifyStore("failures").concat(failure));
           else markTaskNotified(taskId);
+          persistServerNotify(taskId, { ack_terminal: terminalToken });
           return true;
         }
       } catch (_) {} finally {
+        if (notifyInFlightTaskId === taskId) notifyInFlightTaskId = null;
         if (!hasNotifiedTask(taskId) && !failureSent()) {
           showToast(localText("宿主未确认通知，请查看任务卡。","Check the card for results."));
           const retries = terminalRetries.get(taskId) || 0;
@@ -1125,7 +1263,6 @@
           }
         }
         if (hasNotifiedTask(taskId) && state.notifyChatTaskId === taskId) state.notifyChatTaskId = null;
-        if (notifyInFlightTaskId === taskId) notifyInFlightTaskId = null;
       }
       return false;
     }
@@ -1168,23 +1305,33 @@
         pending = true;
         let shouldStop = false;
         try {
-          const res = await bridge.callTool("hgrid_ui_poll_events", { task_id: taskId, after_seq: seq, limit: 50 });
+          const pollArgs = { task_id: taskId, after_seq: seq, limit: 50 };
+          if (state.activePlanId && ("tsk_" + state.activePlanId.slice(4) === taskId)) {
+            pollArgs.plan_id = state.activePlanId;
+            if (pendingServerAcks.size) pollArgs.ack_keys = Array.from(pendingServerAcks);
+          }
+          const res = await bridge.callTool("hgrid_ui_poll_events", pollArgs);
           if (generation !== pollGeneration || state.data?.task_id !== taskId) return;
           if (res && res.ok && (!res.task_id || res.task_id === taskId)) {
             failures = 0;
             seq = res.next_seq || seq;
+            if (res.chat_notify) applyServerNotifyLedger(taskId, res.chat_notify);
             const inline =
               ["run", "decision"].includes(state.view);
             const before = inline && councilSnapshot(state.data);
             if (state.data) {
               state.data.last_seq = seq;
               state.data.status = res.status;
+              if (res.playbook_id && !state.data.playbook_id) state.data.playbook_id = res.playbook_id;
               state.data.failureCode = res.error_code;
               state.data.timings = res.timings;
-              reportEvents(taskId, res);
-              state.data.events = (state.data.events || []).concat(res.events || []).slice(-8);
               state.data.artifacts_manifest = res.artifacts_manifest || state.data.artifacts_manifest;
               state.data.council_progress = res.council_progress || state.data.council_progress;
+              if ((!state.data.roster || !state.data.roster.length) && res.council_progress?.roster?.length) {
+                state.data.roster = res.council_progress.roster;
+              }
+              reportEvents(taskId, res);
+              state.data.events = (state.data.events || []).concat(res.events || []).slice(-8);
             }
             if (!res.has_more && TERMINAL_OR_PAUSED_STATUSES.includes(res.status) && res.status !== "waiting_quota") {
               shouldStop = true;
@@ -2234,6 +2381,8 @@
             await window._refreshProgress();
             return;
           }
+          state.activePlanId = planId;
+          if (res.chat_notify) applyServerNotifyLedger(res.task_id, res.chat_notify);
           state.notifyChatTaskId = res.task_id;
           rememberPendingNotify(res.task_id);
           reportOnce(res.task_id + "/start", `HarnessGrid ${res.task_id} 已启动 (started)，正在等待执行进度。请勿重复启动。`);
@@ -2500,16 +2649,81 @@
       showToast(ok ? t("toastSummaryOk") : t("toastSummaryNo"));
     };
 
+    async function reconcilePlanWithServer(sc) {
+      if (!sc || sc.view !== "plan" || typeof sc.plan_id !== "string" || !/^pln_[0-9a-f]{10}$/.test(sc.plan_id)) return;
+      const recoveredTaskId = "tsk_" + sc.plan_id.slice(4);
+      const token = ++reconcileToken;
+      try {
+        const res = await bridge.callTool("hgrid_ui_poll_events", {
+          task_id: recoveredTaskId,
+          plan_id: sc.plan_id,
+          after_seq: 0,
+          limit: 100,
+        });
+        if (token !== reconcileToken) return;
+        if (state.view !== "plan" || state.data?.plan_id !== sc.plan_id || state.planExecuting) return;
+        if (!res || !res.ok) return;
+
+        state.activePlanId = sc.plan_id;
+        state.lastPlanId = sc.plan_id;
+        state.detailsOpen = false;
+        const playbookId = res.playbook_id || sc.playbook_id || "code_strict";
+        state.activeArtifact = playbookId === "council_decision" ? "decision" : "proof";
+        const effectiveRoster = (res.council_progress?.roster && res.council_progress.roster.length)
+          ? res.council_progress.roster
+          : (sc.roster || []);
+        state.data = Object.assign({}, sc, {
+          view: "run",
+          task_id: recoveredTaskId,
+          plan_id: sc.plan_id,
+          playbook_id: playbookId,
+          roster: effectiveRoster,
+          status: res.status || "running",
+          failureCode: res.error_code,
+          timings: res.timings,
+          last_seq: res.next_seq || 0,
+          events: (res.events || []).slice(-8),
+          artifacts_manifest: res.artifacts_manifest || [],
+          council_progress: res.council_progress || null,
+        });
+        state.view = "run";
+        applyServerNotifyLedger(recoveredTaskId, res.chat_notify);
+        render();
+
+        if (state.notifyChatTaskId === recoveredTaskId) {
+          restoreOutbox(recoveredTaskId);
+          if (["starting", "running"].includes(res.status) && !notices.has(recoveredTaskId + "/start")) {
+            reportOnce(recoveredTaskId + "/start", `HarnessGrid ${recoveredTaskId} 已启动 (started)，正在等待执行进度。请勿重复启动。`);
+          }
+          reportEvents(recoveredTaskId, res);
+        }
+
+        const isTerminal = !res.has_more && TERMINAL_OR_PAUSED_STATUSES.includes(res.status) && res.status !== "waiting_quota";
+        if (isTerminal) {
+          if (state.notifyChatTaskId === recoveredTaskId) {
+            notifyTaskCompletion(recoveredTaskId, res.status);
+          }
+          if (res.status === "failed" && state.notifyChatTaskId === recoveredTaskId) {
+            startPolling(recoveredTaskId, res.next_seq || 0);
+          }
+        } else {
+          startPolling(recoveredTaskId, res.next_seq || 0, false, Boolean(res.has_more));
+        }
+      } catch (_) {}
+    }
+
     bridge.onToolResult = (res) => {
       const sc = readToolResult(res);
       if (sc.view === "plan" && sc.plan_id && sc.plan_id === state.lastPlanId) return;
       previousCard = null;
+      pendingReconcilePlan = null;
       editing=flowPlan=launchedPlan=null; historyStack=[];
       stopPolling();
       const recoveredTaskId = (sc.view === "plan" && typeof sc.plan_id === "string" && /^pln_[0-9a-f]{10}$/.test(sc.plan_id))
         ? ("tsk_" + sc.plan_id.slice(4))
         : null;
       if (recoveredTaskId && isPendingNotify(recoveredTaskId)) {
+        state.activePlanId = sc.plan_id;
         state.notifyChatTaskId = recoveredTaskId;
         state.lastPlanId = sc.plan_id;
         state.detailsOpen = false;
@@ -2520,6 +2734,8 @@
         startPolling(recoveredTaskId, 0);
         return;
       }
+      state.activePlanId = typeof sc.plan_id === "string" && /^pln_[0-9a-f]{10}$/.test(sc.plan_id) ? sc.plan_id : null;
+      if (sc.task_id && sc.chat_notify) applyServerNotifyLedger(sc.task_id, sc.chat_notify);
       const freshDefault = sc.defaults_started && sc.status === "running" && !hasNotifiedTask(sc.task_id);
       if (freshDefault) rememberPendingNotify(sc.task_id);
       state.notifyChatTaskId = (sc.task_id && (freshDefault || isPendingNotify(sc.task_id))) ? sc.task_id : null;
@@ -2542,6 +2758,11 @@
       restoreOutbox(sc.task_id);
       state.view = sc.view || (sc.task_id ? "run" : "console");
       render();
+      if (recoveredTaskId) {
+        if (bridge.initialized) reconcilePlanWithServer(sc);
+        else pendingReconcilePlan = sc;
+        return;
+      }
       if (sc.status === "waiting_quota" && state.notifyChatTaskId === sc.task_id && sc.task_id) {
         startPolling(sc.task_id, 0);
       } else if (sc.task_id && TERMINAL_OR_PAUSED_STATUSES.includes(sc.status) && state.notifyChatTaskId === sc.task_id) {
@@ -2549,7 +2770,7 @@
         if (sc.status === "failed") startPolling(sc.task_id, sc.last_seq || 0);
       } else if (sc.task_id && sc.status === "running" &&
           (state.notifyChatTaskId === sc.task_id || sc.playbook_id !== "council_decision" || sc.view === "monitor")) {
-        startPolling(sc.task_id, sc.last_seq || 0);
+        startPolling(sc.task_id, sc.last_seq || 0, false, Boolean(sc.defaults_started && state.activePlanId));
       }
     };
 
@@ -2585,6 +2806,13 @@
         return;
       }
       await bridge.connect();
+      if (pendingReconcilePlan && state.view === "plan" && state.data?.plan_id === pendingReconcilePlan.plan_id) {
+        const toReconcile = pendingReconcilePlan;
+        pendingReconcilePlan = null;
+        reconcilePlanWithServer(toReconcile);
+        return;
+      }
+      await new Promise(resolve => setTimeout(resolve, 0));
       if (!state.data) {
         try {
           const snap = await bridge.callTool("hgrid_ui_open_console", {});

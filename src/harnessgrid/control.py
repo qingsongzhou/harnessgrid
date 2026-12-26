@@ -573,28 +573,119 @@ class ControlService:
                 )
         return manifest
 
-    def poll_events(self, *, task_id: str, after_seq: int = 0, limit: int = 100) -> dict[str, Any]:
+    def reconcile_chat_notification(
+        self,
+        *,
+        task_id: str,
+        plan_id: str | None = None,
+        task_status: str | None = None,
+        last_seq: int = 0,
+        ack_keys: Sequence[str] | None = None,
+        add_outbox: Sequence[Sequence[str]] | None = None,
+        remove_outbox_keys: Sequence[str] | None = None,
+        ack_terminal: str | None = None,
+    ) -> dict[str, Any]:
+        rec = self.state_db.get_chat_notification(task_id)
+        expected_plan_id = rec["plan_id"] if rec and rec.get("plan_id") else None
+        if expected_plan_id is None and re.fullmatch(r"tsk_[0-9a-f]{10}", task_id):
+            candidate = "pln_" + task_id[4:]
+            if (self.engine.runs_dir / "_plans" / f"{candidate}.launch.json").is_file():
+                expected_plan_id = candidate
+
+        clean_plan = str(plan_id).strip() if isinstance(plan_id, str) and plan_id.strip() else None
+        authorized = bool(clean_plan and expected_plan_id and clean_plan == expected_plan_id)
+        if not authorized:
+            return {
+                "authorized": False,
+                "plan_id": None,
+                "notify_pending": False,
+                "acked_keys": [],
+                "outbox": [],
+                "terminal_acked_status": None,
+            }
+
+        if rec is None:
+            rec = self.state_db.register_chat_notification(
+                task_id, plan_id=expected_plan_id, notify_pending=True
+            )
+        if ack_keys or add_outbox or remove_outbox_keys or ack_terminal:
+            rec = self.state_db.update_chat_notification(
+                task_id,
+                plan_id=expected_plan_id,
+                ack_keys=list(ack_keys or ()),
+                add_outbox=[list(x) for x in (add_outbox or ()) if isinstance(x, (list, tuple)) and len(x) == 3],
+                remove_outbox_keys=list(remove_outbox_keys or ()),
+                ack_terminal=ack_terminal,
+            )
+
+        terminal_statuses = {"ready_to_apply", "completed", "applied", "failed", "rolled_back"}
+        current_terminal_token: str | None = None
+        if task_status in terminal_statuses:
+            current_terminal_token = f"failed:{last_seq}" if task_status == "failed" else str(task_status)
+
+        if current_terminal_token and rec["terminal_acked_status"] == current_terminal_token:
+            effective_pending = False
+        elif rec["terminal_acked_status"] and not rec["terminal_acked_status"].startswith("failed:"):
+            effective_pending = bool(rec["notify_pending"])
+        else:
+            effective_pending = True
+
+        return {
+            "authorized": True,
+            "plan_id": expected_plan_id,
+            "notify_pending": effective_pending,
+            "acked_keys": rec["acked_keys"],
+            "outbox": rec["outbox"],
+            "terminal_acked_status": rec["terminal_acked_status"],
+        }
+
+    def poll_events(
+        self,
+        *,
+        task_id: str,
+        after_seq: int = 0,
+        limit: int = 100,
+        plan_id: str | None = None,
+        ack_keys: Sequence[str] | None = None,
+        add_outbox: Sequence[Sequence[str]] | None = None,
+        remove_outbox_keys: Sequence[str] | None = None,
+        ack_terminal: str | None = None,
+    ) -> dict[str, Any]:
         from .workflow.runtime import inspect_worker, timings
         task = inspect_worker(self.state_db, task_id)
         if not task:
             return {"ok": False, "error": f"task_not_found:{task_id}"}
         limit = max(1, min(int(limit), 100))
         events = self.state_db.list_events(task_id)
+        last_total_seq = int(events[-1]["seq"]) if events else 0
         all_events = [ev for ev in events if int(ev["seq"]) > int(after_seq)]
         sliced = all_events[:limit]
         next_seq = int(sliced[-1]["seq"]) if sliced else int(after_seq)
+        progress = self.council_progress(task, events)
+        chat_notify = self.reconcile_chat_notification(
+            task_id=task_id,
+            plan_id=plan_id,
+            task_status=str(task["status"]),
+            last_seq=last_total_seq,
+            ack_keys=ack_keys,
+            add_outbox=add_outbox,
+            remove_outbox_keys=remove_outbox_keys,
+            ack_terminal=ack_terminal,
+        )
         return enforce_response_size_guard(
             {
                 "ok": True,
                 "schema": CONTROL_SCHEMA_VERSION,
                 "task_id": task_id,
+                "playbook_id": task["playbook_id"],
                 "status": task["status"],
                 "events": sliced,
                 "timings": timings(task, events),
                 "next_seq": next_seq,
                 "has_more": len(all_events) > limit,
                 "artifacts_manifest": self._artifacts_manifest(task_id),
-                "council_progress": self.council_progress(task, events),
+                "council_progress": progress,
+                "chat_notify": chat_notify,
             }
         )
 

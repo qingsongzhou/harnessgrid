@@ -1248,6 +1248,117 @@ class TestM6PluginMCPApp(IsolatedEnvTestCase):
         self.assertIn("hgrid_ui_sync_models", html)
         self.assertIn("window._syncChannelModels", html)
 
+    def test_server_backed_chat_notification_ledger_survives_iframe_unmount_and_blocks_cross_session_hijack(self) -> None:
+        """Server SQLite notification ledger authorizes only matching plan_id and persists start/terminal acks."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ws = root / "ws"
+            ws.mkdir()
+            db = StateDB(root / "state")
+            cfg = GridConfig(routing=RoutingConfig(auto_discover_harnesses=False))
+            for idx, fam in enumerate(("gemini", "xai", "openai"), start=1):
+                db.upsert_route(
+                    RouteSpec(
+                        node="local",
+                        harness="mock",
+                        account_id=f"sub{idx}",
+                        family=fam,
+                        model=f"model-{idx}",
+                        tier=ModelTier.FLAGSHIP,
+                        capabilities=("reasoning", "architecture", "backend_code"),
+                        cost_mode=CostMode.SUBSCRIPTION_QUOTA,
+                    )
+                )
+            adapter = MockHarnessAdapter(
+                lambda req, _att: HarnessResponse(
+                    exit_code=0,
+                    stdout=f"## Analysis by {req.stage_id}\nSolid structured recommendation.\n",
+                    stderr="",
+                    requested_model=req.route.model,
+                )
+            )
+            engine = WorkflowEngine(cfg, db, adapters={"mock": adapter})
+            srv = HarnessGridMCPServer(cfg, db, engine=engine, config_path=root / "config.toml", ui_enabled=True)
+
+            plan = srv._call_tool(
+                "hgrid_plan",
+                {"goal": "Optimize Personal Context long-form article plan", "workspace_path": str(ws), "playbook": "council_decision"},
+            )
+            plan_id = plan["plan_id"]
+            pins = {r["stage_id"]: ("__skip__" if r.get("skipped") else r["route_id"]) for r in plan["roster"]}
+            backups = {r["stage_id"]: [] for r in plan["roster"] if not r.get("skipped")}
+
+            launched = srv._call_tool(
+                "hgrid_ui_execute_plan",
+                {"plan_id": plan_id, "pinned_routes": pins, "fallback_routes": backups},
+            )
+            task_id = launched["task_id"]
+            self.assertEqual(launched["plan_id"], plan_id)
+            self.assertTrue(launched["chat_notify"]["authorized"])
+            self.assertTrue(launched["chat_notify"]["notify_pending"])
+
+            done = srv._call_tool("hgrid_wait", {"task_id": task_id, "timeout_seconds": 10})
+            self.assertEqual(done["status"], "ready_to_apply")
+
+            # 1. Monitor / foreign session without matching plan_id cannot read or mutate notification ownership
+            unauth = srv._call_tool(
+                "hgrid_ui_poll_events",
+                {
+                    "task_id": task_id,
+                    "after_seq": 0,
+                    "ack_keys": [f"{task_id}/start"],
+                    "ack_terminal": "ready_to_apply",
+                },
+            )
+            self.assertTrue(unauth["ok"])
+            self.assertFalse(unauth["chat_notify"]["authorized"])
+            self.assertFalse(unauth["chat_notify"]["notify_pending"])
+
+            wrong_plan = srv._call_tool(
+                "hgrid_ui_poll_events",
+                {"task_id": task_id, "plan_id": "pln_0000000000", "after_seq": 0, "ack_terminal": "ready_to_apply"},
+            )
+            self.assertFalse(wrong_plan["chat_notify"]["authorized"])
+
+            # 2. Original card remounting in a brand-new iframe presents its plan_id and reconciles pending state
+            reconciled = srv._call_tool(
+                "hgrid_ui_poll_events",
+                {"task_id": task_id, "plan_id": plan_id, "after_seq": 0},
+            )
+            self.assertTrue(reconciled["ok"])
+            self.assertEqual(reconciled["playbook_id"], "council_decision")
+            self.assertTrue(reconciled["chat_notify"]["authorized"])
+            self.assertTrue(reconciled["chat_notify"]["notify_pending"])
+            self.assertIsNone(reconciled["chat_notify"]["terminal_acked_status"])
+
+            # 3. Persisting start + terminal delivery marks notify_pending=False across future remounts
+            acked = srv._call_tool(
+                "hgrid_ui_poll_events",
+                {
+                    "task_id": task_id,
+                    "plan_id": plan_id,
+                    "after_seq": reconciled["next_seq"],
+                    "ack_keys": [f"{task_id}/start"],
+                    "ack_terminal": "ready_to_apply",
+                },
+            )
+            self.assertTrue(acked["chat_notify"]["authorized"])
+            self.assertFalse(acked["chat_notify"]["notify_pending"])
+            self.assertIn(f"{task_id}/start", acked["chat_notify"]["acked_keys"])
+            self.assertEqual(acked["chat_notify"]["terminal_acked_status"], "ready_to_apply")
+
+            # Re-open from disk with a brand-new StateDB / MCPServer instance (simulating MCP server restart + iframe remount)
+            restarted_srv = HarnessGridMCPServer(
+                cfg, StateDB(root / "state"), config_path=root / "config.toml", ui_enabled=True
+            )
+            after_restart = restarted_srv._call_tool(
+                "hgrid_ui_poll_events",
+                {"task_id": task_id, "plan_id": plan_id, "after_seq": 0},
+            )
+            self.assertTrue(after_restart["chat_notify"]["authorized"])
+            self.assertFalse(after_restart["chat_notify"]["notify_pending"])
+            self.assertEqual(after_restart["chat_notify"]["terminal_acked_status"], "ready_to_apply")
+
 
 if __name__ == "__main__":
     unittest.main()

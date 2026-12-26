@@ -136,6 +136,79 @@ def check_card(path: Path) -> None:
           check(card.textContent.includes("Final report") && !state.pollTimer, "terminal state");
           check(events.isConnected && document.activeElement === toggle, "remounted details");
         }""")
+        # Brand-new isolated browser context (simulating destroyed & recreated iframe with null history.state)
+        fresh_ctx = browser.new_context(viewport={"width": 360, "height": 420})
+        fresh_page = fresh_ctx.new_page()
+        fresh_page.route(
+            "**/*",
+            lambda route: route.fulfill(content_type="text/html", body=path.read_text(encoding="utf-8"))
+            if route.request.url == "https://fresh-card.invalid/"
+            else route.abort(),
+        )
+        fresh_page.goto("https://fresh-card.invalid/")
+        fresh_page.evaluate("""async () => {
+          const check = (ok, msg) => { if (!ok) throw Error(msg); };
+          check(window.history.state === null, "expected empty history.state in fresh iframe");
+          const sent = [];
+          let ackedTerminal = null;
+          bridge.initialized = true;
+          bridge.hostCapabilities = { message: true };
+          bridge.sendMessage = async text => { sent.push(text); return true; };
+          bridge.callTool = async (name, args) => {
+            check(name === "hgrid_ui_poll_events", "expected poll reconciliation");
+            if (args.ack_terminal) ackedTerminal = args.ack_terminal;
+            return {
+              ok: true,
+              task_id: "tsk_a998dbf415",
+              playbook_id: "council_decision",
+              status: "ready_to_apply",
+              next_seq: 14,
+              has_more: false,
+              events: [],
+              council_progress: {
+                completed_reviews: 2,
+                total_reviews: 2,
+                roster: [
+                  { stage_id: "analyst_a", model: "gemini-4-neon", skipped: false },
+                  { stage_id: "analyst_b", model: "grok-4.7", skipped: false },
+                  { stage_id: "decision", model: "gemini-4-carbon", skipped: false },
+                ],
+                seats: [
+                  { stage_id: "analyst_a", state: "complete" },
+                  { stage_id: "analyst_b", state: "complete" },
+                  { stage_id: "decision", state: "complete" },
+                ],
+                summary: "Recovered Personal Context synthesis report",
+              },
+              chat_notify: {
+                authorized: args.plan_id === "pln_a998dbf415",
+                plan_id: "pln_a998dbf415",
+                notify_pending: !ackedTerminal,
+                acked_keys: ["tsk_a998dbf415/start"],
+                outbox: [],
+                terminal_acked_status: ackedTerminal,
+              },
+            };
+          };
+          bridge.onToolResult({
+            structuredContent: {
+              view: "plan",
+              plan_id: "pln_a998dbf415",
+              playbook_id: "council_decision",
+              roster: [
+                { stage_id: "analyst_a", model: "gemini-4-neon", skipped: false },
+                { stage_id: "analyst_b", model: "grok-4.7", skipped: false },
+                { stage_id: "decision", model: "gemini-4-carbon", skipped: false },
+              ],
+            },
+          });
+          await new Promise(r => setTimeout(r, 50));
+          const card = document.querySelector("[data-council]");
+          check(card && card.textContent.includes("Recovered Personal Context synthesis report"), "card must render recovered decision report");
+          check(sent.length === 1 && sent[0].includes("ready_to_apply"), "must deliver missed completion chat notice once");
+          check(ackedTerminal === "ready_to_apply", "must persist terminal ack back to server");
+        }""")
+        fresh_ctx.close()
         browser.close()
 
 

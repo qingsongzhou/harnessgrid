@@ -112,6 +112,16 @@ CREATE TABLE IF NOT EXISTS task_events (
     PRIMARY KEY (task_id, seq),
     FOREIGN KEY (task_id) REFERENCES tasks(task_id) ON DELETE CASCADE
 );
+
+CREATE TABLE IF NOT EXISTS task_chat_notifications (
+    task_id TEXT PRIMARY KEY,
+    plan_id TEXT,
+    notify_pending INTEGER NOT NULL DEFAULT 1,
+    acked_keys_json TEXT NOT NULL DEFAULT '[]',
+    outbox_json TEXT NOT NULL DEFAULT '[]',
+    terminal_acked_status TEXT,
+    updated_at TEXT NOT NULL
+);
 """
 
 
@@ -666,3 +676,154 @@ class StateDB:
             }
             for r in rows
         ]
+
+    # ------------------------------------------------------------------
+    # 6. Durable Card Chat Notification Ledger (Iframe Remount Recovery)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _decode_chat_notification_row(row: sqlite3.Row) -> dict[str, Any]:
+        try:
+            acked = json.loads(row["acked_keys_json"])
+            if not isinstance(acked, list):
+                acked = []
+        except (TypeError, ValueError):
+            acked = []
+        try:
+            outbox = json.loads(row["outbox_json"])
+            if not isinstance(outbox, list):
+                outbox = []
+        except (TypeError, ValueError):
+            outbox = []
+        return {
+            "task_id": str(row["task_id"]),
+            "plan_id": str(row["plan_id"]) if row["plan_id"] else None,
+            "notify_pending": bool(row["notify_pending"]),
+            "acked_keys": [str(k) for k in acked if isinstance(k, str) and k],
+            "outbox": [
+                [str(item[0]), str(item[1]), str(item[2])]
+                for item in outbox
+                if isinstance(item, list) and len(item) == 3 and all(isinstance(v, str) for v in item)
+            ],
+            "terminal_acked_status": str(row["terminal_acked_status"]) if row["terminal_acked_status"] else None,
+            "updated_at": str(row["updated_at"]),
+        }
+
+    def get_chat_notification(self, task_id: str) -> dict[str, Any] | None:
+        with self.read_conn() as conn:
+            row = conn.execute(
+                "SELECT * FROM task_chat_notifications WHERE task_id = ?",
+                (task_id,),
+            ).fetchone()
+        return self._decode_chat_notification_row(row) if row else None
+
+    def register_chat_notification(
+        self,
+        task_id: str,
+        *,
+        plan_id: str | None = None,
+        notify_pending: bool = True,
+    ) -> dict[str, Any]:
+        ts = now_utc_iso()
+        with self.write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO task_chat_notifications (
+                    task_id, plan_id, notify_pending, acked_keys_json, outbox_json, terminal_acked_status, updated_at
+                ) VALUES (?, ?, ?, '[]', '[]', NULL, ?)
+                ON CONFLICT(task_id) DO UPDATE SET
+                    plan_id = COALESCE(task_chat_notifications.plan_id, excluded.plan_id),
+                    updated_at = excluded.updated_at
+                """,
+                (task_id, plan_id, 1 if notify_pending else 0, ts),
+            )
+            row = conn.execute(
+                "SELECT * FROM task_chat_notifications WHERE task_id = ?",
+                (task_id,),
+            ).fetchone()
+        return self._decode_chat_notification_row(row)
+
+    def update_chat_notification(
+        self,
+        task_id: str,
+        *,
+        plan_id: str | None = None,
+        ack_keys: list[str] | tuple[str, ...] = (),
+        add_outbox: list[list[str]] | tuple[tuple[str, str, str], ...] = (),
+        remove_outbox_keys: list[str] | tuple[str, ...] = (),
+        ack_terminal: str | None = None,
+    ) -> dict[str, Any]:
+        from ..security import sanitize_text
+
+        ts = now_utc_iso()
+        with self.write_tx() as conn:
+            row = conn.execute(
+                "SELECT * FROM task_chat_notifications WHERE task_id = ?",
+                (task_id,),
+            ).fetchone()
+            if not row:
+                current = {
+                    "plan_id": plan_id,
+                    "notify_pending": True,
+                    "acked_keys": [],
+                    "outbox": [],
+                    "terminal_acked_status": None,
+                }
+            else:
+                current = self._decode_chat_notification_row(row)
+                if not current["plan_id"] and plan_id:
+                    current["plan_id"] = plan_id
+
+            merged_acked = list(
+                dict.fromkeys(
+                    [*current["acked_keys"], *(str(k) for k in ack_keys if isinstance(k, str) and k.strip())]
+                )
+            )[-100:]
+            acked_set = set(merged_acked)
+            remove_set = {str(k) for k in remove_outbox_keys if isinstance(k, str) and k.strip()}
+
+            outbox_by_key: dict[str, list[str]] = {}
+            for item in current["outbox"]:
+                if len(item) == 3 and item[1] not in acked_set and item[1] not in remove_set:
+                    outbox_by_key[item[1]] = item
+            for item in add_outbox:
+                if isinstance(item, (list, tuple)) and len(item) == 3:
+                    owner_val, key_val, text_val = str(item[0]), str(item[1]), sanitize_text(str(item[2]))[:1200]
+                    if key_val and key_val not in acked_set and key_val not in remove_set:
+                        outbox_by_key[key_val] = [owner_val, key_val, text_val]
+            merged_outbox = list(outbox_by_key.values())[-50:]
+
+            terminal_acked = current["terminal_acked_status"]
+            pending = bool(current["notify_pending"])
+            if isinstance(ack_terminal, str) and ack_terminal.strip():
+                terminal_acked = sanitize_text(ack_terminal.strip())[:80]
+                if not terminal_acked.startswith("failed:"):
+                    pending = False
+
+            conn.execute(
+                """
+                INSERT INTO task_chat_notifications (
+                    task_id, plan_id, notify_pending, acked_keys_json, outbox_json, terminal_acked_status, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(task_id) DO UPDATE SET
+                    plan_id = COALESCE(task_chat_notifications.plan_id, excluded.plan_id),
+                    notify_pending = excluded.notify_pending,
+                    acked_keys_json = excluded.acked_keys_json,
+                    outbox_json = excluded.outbox_json,
+                    terminal_acked_status = excluded.terminal_acked_status,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    task_id,
+                    current["plan_id"],
+                    1 if pending else 0,
+                    canonical_json(merged_acked),
+                    canonical_json(merged_outbox),
+                    terminal_acked,
+                    ts,
+                ),
+            )
+            saved = conn.execute(
+                "SELECT * FROM task_chat_notifications WHERE task_id = ?",
+                (task_id,),
+            ).fetchone()
+        return self._decode_chat_notification_row(saved)

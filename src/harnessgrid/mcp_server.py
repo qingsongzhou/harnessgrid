@@ -212,7 +212,7 @@ UI_TOOLS_MANIFEST: list[dict[str, Any]] = [
     },
     {
         "name": "hgrid_ui_poll_events",
-        "description": "App-only incremental cursor polling for task events.",
+        "description": "App-only incremental cursor polling and server-backed chat notification ledger reconciliation for task events.",
         "inputSchema": {
             "type": "object",
             "required": ["task_id"],
@@ -220,6 +220,15 @@ UI_TOOLS_MANIFEST: list[dict[str, Any]] = [
                 "task_id": {"type": "string"},
                 "after_seq": {"type": "integer", "default": 0},
                 "limit": {"type": "integer", "default": 100},
+                "plan_id": {"type": "string"},
+                "ack_keys": {"type": "array", "items": {"type": "string"}, "maxItems": 50},
+                "add_outbox": {
+                    "type": "array",
+                    "items": {"type": "array", "items": {"type": "string"}, "minItems": 3, "maxItems": 3},
+                    "maxItems": 20,
+                },
+                "remove_outbox_keys": {"type": "array", "items": {"type": "string"}, "maxItems": 50},
+                "ack_terminal": {"type": "string"},
             },
         },
         "_meta": APP_ONLY_META,
@@ -491,7 +500,14 @@ class HarnessGridMCPServer:
                 launch["fallback_routes"] = {seat: [] for seat in pins}
             result = self._call_tool("hgrid_ui_execute_plan", launch)
             if pins is None and result.get("task_id"):
-                result = {**result, "defaults_started": True, "plan_id": plan["plan_id"]}
+                tid = str(result["task_id"])
+                chat_notify = self.control.reconcile_chat_notification(
+                    task_id=tid,
+                    plan_id=plan["plan_id"],
+                    task_status=str(result.get("status") or "running"),
+                    ack_keys=[f"{tid}/start"],
+                )
+                result = {**result, "defaults_started": True, "plan_id": plan["plan_id"], "chat_notify": chat_notify}
             atomic_write_json(path, {**receipt, "result": result})
             return result
 
@@ -580,16 +596,32 @@ class HarnessGridMCPServer:
                     previous = json.loads(receipt_path.read_text(encoding="utf-8"))
                     # The first worker may already have put a confirmed route on cooldown.
                     if previous.get("selection") == selection and "result" in previous:
-                        return {**previous["result"], "replayed": True}
+                        prev_res = previous["result"]
+                        chat_notify = self.control.reconcile_chat_notification(
+                            task_id=str(prev_res.get("task_id") or task_id),
+                            plan_id=plan_id,
+                        )
+                        return {**prev_res, "plan_id": plan_id, "chat_notify": chat_notify, "replayed": True}
                 primaries, confirmed = self.control.confirm_plan_routes(plan_rec, merged_pins, backups)
                 receipt = {"confirmed_routes": confirmed, "pinned_routes": primaries, "workflow": plan_rec.get("workflow")}
                 if previous is not None:
                     if any(previous.get(key) != value for key, value in receipt.items()):
                         return {"ok": False, "error": "plan_already_confirmed"}
                     if "result" in previous:
-                        return {**previous["result"], "replayed": True}
+                        prev_res = previous["result"]
+                        chat_notify = self.control.reconcile_chat_notification(
+                            task_id=str(prev_res.get("task_id") or task_id),
+                            plan_id=plan_id,
+                        )
+                        return {**prev_res, "plan_id": plan_id, "chat_notify": chat_notify, "replayed": True}
                     if self.state_db.get_task(task_id):
-                        return {**self._call_tool("hgrid_status", {"task_id": task_id}), "replayed": True}
+                        chat_notify = self.control.reconcile_chat_notification(task_id=task_id, plan_id=plan_id)
+                        return {
+                            **self._call_tool("hgrid_status", {"task_id": task_id}),
+                            "plan_id": plan_id,
+                            "chat_notify": chat_notify,
+                            "replayed": True,
+                        }
                 elif arguments.get("save_as_global_default") and arguments.get("chains_patch"):
                     patch = self.control.patch_config(
                         expected_etag=str(arguments.get("expected_etag") or self.control.patcher.compute_etag()),
@@ -598,6 +630,7 @@ class HarnessGridMCPServer:
                     if not patch.get("ok"):
                         return patch
                 atomic_write_json(receipt_path, receipt)
+                self.state_db.register_chat_notification(task_id, plan_id=plan_id, notify_pending=True)
                 result = self._call_tool(
                     "hgrid_run",
                     {
@@ -615,6 +648,12 @@ class HarnessGridMCPServer:
                     confirmed_task_id=task_id,
                 )
                 if result.get("task_id"):
+                    chat_notify = self.control.reconcile_chat_notification(
+                        task_id=str(result["task_id"]),
+                        plan_id=plan_id,
+                        task_status=str(result.get("status") or "running"),
+                    )
+                    result = {**result, "plan_id": plan_id, "chat_notify": chat_notify}
                     atomic_write_json(receipt_path, {**receipt, "selection": selection, "result": result})
                 return result
 
@@ -812,20 +851,59 @@ class HarnessGridMCPServer:
             return self.control.get_monitor_snapshot(task_id=arguments.get("task_id"))
 
         if name == "hgrid_ui_poll_events":
+            key = str(arguments["task_id"])
+            plan_id = str(arguments["plan_id"]) if isinstance(arguments.get("plan_id"), str) else None
+            ack_keys = arguments.get("ack_keys") if isinstance(arguments.get("ack_keys"), list) else None
+            add_outbox = arguments.get("add_outbox") if isinstance(arguments.get("add_outbox"), list) else None
+            remove_outbox_keys = (
+                arguments.get("remove_outbox_keys") if isinstance(arguments.get("remove_outbox_keys"), list) else None
+            )
+            ack_terminal = str(arguments["ack_terminal"]) if isinstance(arguments.get("ack_terminal"), str) else None
             result = self.control.poll_events(
-                task_id=str(arguments["task_id"]),
+                task_id=key,
                 after_seq=int(arguments.get("after_seq", 0)),
                 limit=int(arguments.get("limit", 100)),
+                plan_id=plan_id,
+                ack_keys=ack_keys,
+                add_outbox=add_outbox,
+                remove_outbox_keys=remove_outbox_keys,
+                ack_terminal=ack_terminal,
             )
-            key = str(arguments["task_id"])
             worker = self._launches.get(key)
             if result.get("ok"):
                 self._launches.pop(key, None)
             elif worker is not None:
                 exited = not worker.is_alive() if isinstance(worker, threading.Thread) else worker.poll() is not None
                 if not self.state_db.get_task(key):
-                    return {"ok": True, "task_id": key, "status": "failed" if exited else "starting",
-                            "events": [], "error_code": "worker_launch_failed" if exited else None}
+                    st = "failed" if exited else "starting"
+                    chat_notify = self.control.reconcile_chat_notification(
+                        task_id=key,
+                        plan_id=plan_id,
+                        task_status=st,
+                        ack_keys=ack_keys,
+                        add_outbox=add_outbox,
+                        remove_outbox_keys=remove_outbox_keys,
+                        ack_terminal=ack_terminal,
+                    )
+                    return {
+                        "ok": True,
+                        "task_id": key,
+                        "status": st,
+                        "events": [],
+                        "error_code": "worker_launch_failed" if exited else None,
+                        "chat_notify": chat_notify,
+                    }
+            elif not result.get("ok") and plan_id and (ack_keys or add_outbox or remove_outbox_keys or ack_terminal):
+                # Persist early `/start` outbox/ack even before detached worker inserts its `tasks` row.
+                self.control.reconcile_chat_notification(
+                    task_id=key,
+                    plan_id=plan_id,
+                    task_status="starting",
+                    ack_keys=ack_keys,
+                    add_outbox=add_outbox,
+                    remove_outbox_keys=remove_outbox_keys,
+                    ack_terminal=ack_terminal,
+                )
             return result
 
         if name == "hgrid_ui_read_artifact":
