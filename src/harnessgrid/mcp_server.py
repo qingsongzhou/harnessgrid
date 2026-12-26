@@ -588,15 +588,21 @@ class HarnessGridMCPServer:
             backups = arguments.get("fallback_routes", {})
             if not isinstance(backups, Mapping):
                 return {"ok": False, "error": "invalid_fallback_routes"}
-            primaries, confirmed = self.control.confirm_plan_routes(plan_rec, merged_pins, backups)
             plans_dir = self.engine.runs_dir / "_plans"
             receipt_path = plans_dir / f"{plan_id}.launch.json"
             task_id = f"tsk_{plan_id.removeprefix('pln_')}"
-            receipt = {"confirmed_routes": confirmed, "pinned_routes": primaries, "workflow": plan_rec.get("workflow")}
+            selection = {"pins": merged_pins, "backups": backups, "workflow": plan_rec.get("workflow")}
             with (plans_dir / f"{plan_id}.lock").open("a") as lock:
                 fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+                previous = None
                 if receipt_path.is_file():
                     previous = json.loads(receipt_path.read_text(encoding="utf-8"))
+                    # The first worker may already have put a confirmed route on cooldown.
+                    if previous.get("selection") == selection and "result" in previous:
+                        return {**previous["result"], "replayed": True}
+                primaries, confirmed = self.control.confirm_plan_routes(plan_rec, merged_pins, backups)
+                receipt = {"confirmed_routes": confirmed, "pinned_routes": primaries, "workflow": plan_rec.get("workflow")}
+                if previous is not None:
                     if any(previous.get(key) != value for key, value in receipt.items()):
                         return {"ok": False, "error": "plan_already_confirmed"}
                     if "result" in previous:
@@ -628,7 +634,7 @@ class HarnessGridMCPServer:
                     confirmed_task_id=task_id,
                 )
                 if result.get("task_id"):
-                    atomic_write_json(receipt_path, {**receipt, "result": result})
+                    atomic_write_json(receipt_path, {**receipt, "selection": selection, "result": result})
                 return result
 
         if name == "hgrid_run":

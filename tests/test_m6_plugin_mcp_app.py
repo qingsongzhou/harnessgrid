@@ -661,7 +661,6 @@ class TestM6PluginMCPApp(IsolatedEnvTestCase):
 
     def test_release_readiness_confirmed_order_and_valid_reviews_on_both_hosts(self) -> None:
         """Both UI hosts share the confirmation, ordered failover and review quorum."""
-        import time
 
         for host in ("codex", "antigravity"):
             with self.subTest(host=host), tempfile.TemporaryDirectory() as tmp:
@@ -741,11 +740,12 @@ class TestM6PluginMCPApp(IsolatedEnvTestCase):
                 task_id = starts[0]["task_id"]
                 self.assertEqual(starts[1]["task_id"], task_id)
 
-                for _ in range(100):
-                    task = db.get_task(task_id)
-                    if task and task["status"] in ("ready_to_apply", "failed"):
-                        break
-                    time.sleep(0.02)
+                worker = server._launches[task_id]
+                worker.join(timeout=15)
+                self.assertFalse(worker.is_alive())
+                replay = server._call_tool("hgrid_ui_execute_plan", confirm)
+                self.assertTrue(replay["replayed"])
+                self.assertEqual(replay["task_id"], task_id)
                 progress = server.control.poll_events(task_id=task_id)["council_progress"]
                 self.assertEqual(db.get_task(task_id)["status"], "ready_to_apply")
                 self.assertEqual(
