@@ -4,7 +4,7 @@
 
 You may already use **Codex, Antigravity, Claude, Grok, or DeepSeek Harness**, yet still spend your day copying prompts across windows and repeating context by hand.
 
-HarnessGrid turns the AI tools you already have into one coordinated team: **get independent reviews for big decisions, hand off multi-step work with cross-checks, or build custom workflows with the exact channel and model you want for every stage.** Everything runs right inside your desktop host (such as Codex or Antigravity)—confirm the roster before starting, or explicitly launch with your saved defaults for hands-off runs.
+HarnessGrid turns the AI tools you already have into one coordinated team: **get independent reviews for big decisions, hand off multi-step work with cross-checks, or build custom workflows with the exact channel and model you want for every stage.** Use visual Roster Cards natively in **Codex and Antigravity**, or run the full workflow in plain language via our universal Skill / CLI in **DeepSeek Harness, Claude Code, or any terminal**—confirm before starting, or explicitly launch with your saved defaults for hands-off runs.
 
 [简体中文](README.zh-CN.md) · [What it does](#what-it-does) · [How to use it](#how-to-use-it) · [Get started in 3 minutes](#get-started-in-3-minutes) · [FAQ](#faq) · [Desktop setup](docs/hosts.md)
 
@@ -34,9 +34,11 @@ Inside Codex or Antigravity, mention `@HarnessGrid` and describe what you want�
 - **Hands-off launch with saved defaults**:
   > `@HarnessGrid Run with defaults now: summarize the key change risks in this repository.` *(When explicitly authorized, HarnessGrid starts immediately using your saved subscription defaults—no manual card confirmation required.)*
 
-### Step 2: Pick your mode, channels, and per-step models on the Roster Card
+### Step 2: Confirm your roster & per-step models (two ways)
 
-For normal runs, HarnessGrid opens an interactive roster card first—**nothing runs, spends quota, or touches your files until you confirm**:
+#### Option A: Visual Roster Card (natively supported in Codex & Antigravity plugins)
+
+When using the Codex or Antigravity plugin, HarnessGrid opens an interactive roster card first—**nothing runs, spends quota, or touches your files until you confirm**:
 
 - **Council**: choose 2 or 3 independent reviewers plus 1 synthesis seat, click any seat to switch channels/models or arrange up to 4 ordered backups, or click **⚡ Light** to save quota.
 
@@ -47,6 +49,14 @@ For normal runs, HarnessGrid opens an interactive roster card first—**nothing 
 ![Relay roster card showing sequential hand-off stages, per-stage model selection, and save as custom workflow](docs/relay-en.png)
 
 *Shown above: local simulated mode—try both cards without configuring any real API keys.*
+
+#### Option B: Plain-language full workflow (for DeepSeek Harness, Claude Code, Skill-only, or terminal users)
+
+If your host **does not have a visual plugin installed** (such as DeepSeek Harness, Claude Code, or a CLI + universal Skill setup via `hgrid connect --target skills`), no visual card pops up. Instead, simply describe the workflow and the channel/model/backups you want for each stage in plain language:
+
+> `Use HarnessGrid Relay to add a login verification countdown: use Antigravity gemini-4-carbon for architecture, Codex gpt-6.2-astra for implementation (with DeepSeek Harness deepseek-v4-flash as backup), and Antigravity claude-opus-5-5 for verification. Show me the text plan for approval before running.`
+
+Your assistant presents the text roster and billing modes for approval, then executes the full workflow via `hgrid`. Whenever you want a graphical UI to manage global default rosters or sync models, run `hgrid console` to open the local browser console.
 
 ### Step 3: Review structured results, then apply or hand off
 
@@ -83,9 +93,9 @@ Open the trusted source folder in Codex, Antigravity, or Claude Code and paste t
 Click **Code → Download ZIP** on GitHub, extract the archive, and open a terminal in the folder containing `install.py` (requires Python 3.11+ and Git). **Pick one line**:
 
 ```bash
-python3 install.py               # Offline CLI only
-python3 install.py codex         # CLI + Codex plugin, requires Codex CLI
-python3 install.py antigravity   # CLI + Antigravity plugin
+python3 install.py               # Offline CLI only (pair with `hgrid connect --target skills` for Skill-only hosts)
+python3 install.py codex         # CLI + Codex visual plugin, requires Codex CLI
+python3 install.py antigravity   # CLI + Antigravity visual plugin
 ```
 
 Run `~/.local/bin/hgrid demo --council` for a simulated review without keys. For plugins, restart the app and [open the card in a new chat](docs/hosts.md). Reruns reuse the CLI without upgrading it.
@@ -138,10 +148,11 @@ hgrid doctor --json
 hgrid routes --role verifier
 ```
 
-| Where you start | What it can call |
-| --- | --- |
-| Codex local plugin, Antigravity plugin, or `hgrid mcp` in a compatible host | Installed local CLIs for Codex, Antigravity, Claude Code, Grok Build, and DeepSeek Harness (`dsh`) |
-| Terminal via `hgrid run` | Configured routes immediately (no interactive confirmation card) |
+| Layer | Currently supported | Interaction & scope |
+| --- | --- | --- |
+| **Visual Plugin Hosts (tested)** | Codex, Antigravity | Local plugins include MCP Apps visual roster/task cards and bundled Skill support |
+| **Plain-language / Skill / CLI Hosts** | DeepSeek Harness, Claude Code, and other Agent Skills or terminal hosts | No dedicated visual plugin developed or verified yet; run full workflows in plain language via the universal Skill (`hgrid connect --target skills`), text MCP, or `hgrid run`, plus `hgrid console` in a browser for global settings |
+| **Worker Channels (underlying CLIs)** | Codex, Antigravity, Claude Code, Grok Build, DeepSeek Harness (`dsh`), etc. | Dispatched as backend workers (subscriptions by default; metered channels only when explicitly selected) |
 
 > Detecting a CLI does not guarantee quota or entitlements. Model verification, permissions, and card support vary by channel. See [tested combinations](docs/release.md).
 

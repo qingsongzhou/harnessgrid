@@ -4,7 +4,7 @@
 
 你可能同时装了 **Codex、Antigravity、Claude、Grok 或 DeepSeek Harness**，但平时只能在几个窗口之间来回复制粘贴、反复交代背景。
 
-HarnessGrid 帮你把这些 AI 组织成一支听你指挥的小团队：**重要决定可以多方独立评审，复杂任务可以分段接力并交叉验收，还可以按自己的习惯自定义流程、为每个环节指定最顺手的渠道和模型**。一切都在你常用的桌面工具（如 Codex、Antigravity）里直接完成——默认先给你确认排班再执行，也可以按你设定的默认规则直接启动。
+HarnessGrid 帮你把这些 AI 组织成一支听你指挥的小团队：**重要决定可以多方独立评审，复杂任务可以分段接力并交叉验收，还可以按自己的习惯自定义流程、为每个环节指定最顺手的渠道和模型**。在 **Codex、Antigravity** 中可直接用可视化「排班卡」交互，在 **DeepSeek Harness、Claude Code 或终端** 中也可通过通用 Skill / CLI 以纯自然语言全流程驱动——默认先确认排班再执行，也可以按你设定的默认规则直接启动。
 
 [English](README.md) · [它能帮你做什么](#它能帮你做什么) · [如何使用](#如何使用) · [3 分钟上手](#3-分钟上手) · [常见问题](#常见问题) · [桌面安装](docs/hosts.md)
 
@@ -34,9 +34,11 @@ HarnessGrid 帮你把这些 AI 组织成一支听你指挥的小团队：**重�
 - **免确认按默认规则直启（无人值守）**：
   > `@HarnessGrid 按默认配置执行：帮我整理本周仓库的变更风险清单。`（明确授权后，将按你在全局配置中预设的订阅排班直接启动执行，无需再手动点确认）
 
-### 第 2 步：在「排班卡」里选模式、按环节挑渠道和模型
+### 第 2 步：确认排班与各环节模型（支持两种方式）
 
-常规发起时，HarnessGrid 会先弹出一张可视化排班卡，**你点确认前不会消耗任何额度，也不会动你的文件**：
+#### 方式 A：可视化排班卡（Codex / Antigravity 插件已原生适配）
+
+在已安装插件的 Codex 或 Antigravity 中，HarnessGrid 会先弹出一张可视化排班卡，**你点确认前不会消耗任何额度，也不会动你的文件**：
 
 - **并行决策（Council）**：一键切换 2 人或 3 人独立评审 + 1 位汇总席，点击任意席位卡片即可换渠道、换模型或排好 1–4 个替补顺序；想省额度可点「⚡ 轻量省流」。
 
@@ -47,6 +49,14 @@ HarnessGrid 帮你把这些 AI 组织成一支听你指挥的小团队：**重�
 ![接力实现排班卡：按顺序分工交接，可自由添加环节、为每一步指定模型并另存为自定义流程](docs/relay-zh.png)
 
 *注：以上排班卡截图均可通过文末的本地模拟模式直接体验，无需配置任何真实 API Key。*
+
+#### 方式 B：纯自然语言全流程（适用于 DeepSeek Harness、Claude Code、仅装 Skill 或纯终端）
+
+如果你使用的工具**未安装可视化插件**（例如 DeepSeek Harness、Claude Code，或只安装了 CLI 与通用 Skill `hgrid connect --target skills`），对话中不会弹出排班卡，直接用自然语言说明每个阶段要用的渠道、模型与替补即可：
+
+> `请用 HarnessGrid 接力实现登录页验证码倒计时：架构设计用 Antigravity 的 gemini-4-carbon，编码实现用 Codex 的 gpt-6.2-astra（替补用 DeepSeek Harness 的 deepseek-v4-flash），验收用 Antigravity 的 claude-opus-5-5。先列出文字排班方案等我确认，再执行。`
+
+Agent 会以文字方式列出排班、渠道和计费类型供你确认，随后调用 `hgrid` 完成全流程；如果需要图形界面统一调整全局默认排班或同步模型，也可以随时在终端运行 `hgrid console` 在本机浏览器打开控制台。
 
 ### 第 3 步：拿回结构化结果，按需采纳或继续推进
 
@@ -83,9 +93,9 @@ HarnessGrid 帮你把这些 AI 组织成一支听你指挥的小团队：**重�
 在 GitHub 点击 **Code → Download ZIP** 解压，在含 `install.py` 的目录打开终端（需已安装 Python 3.11+ 和 Git），**只选一行运行**：
 
 ```bash
-python3 install.py               # 只装命令行工具，离线可用
-python3 install.py codex         # 同时接入 Codex，需要 Codex CLI
-python3 install.py antigravity   # 同时接入 Antigravity
+python3 install.py               # 只装命令行工具（离线可用，可再配 hgrid connect --target skills 供通用 Skill 宿主使用）
+python3 install.py codex         # 同时接入 Codex 可视化插件，需要 Codex CLI
+python3 install.py antigravity   # 同时接入 Antigravity 可视化插件
 ```
 
 运行 `~/.local/bin/hgrid demo --council` 可看一次模拟评审，无需密钥。装了插件请重启应用并新建对话，按[首次运行指南](docs/hosts.md)打开排班卡。重复安装会复用已有 CLI，不自动升级。
@@ -138,10 +148,11 @@ hgrid doctor --json
 hgrid routes --role verifier
 ```
 
-| 从哪里发起 | 可以调用什么 |
-| --- | --- |
-| Codex 本地插件、Antigravity 插件、其他兼容宿主中的 `hgrid mcp` | 本机已登录的 Codex、Antigravity、Claude Code、Grok Build、DeepSeek Harness（`dsh`）等 CLI |
-| 终端 `hgrid run` | 当前配置中的可用渠道（该命令直接执行，不弹确认卡） |
+| 角色分层 | 当前支持范围 | 交互与能力说明 |
+| --- | --- | --- |
+| **可视化插件宿主（已适配验证）** | Codex、Antigravity | 安装本地插件后自带 MCP Apps 可视化排班卡与任务卡（插件已集成 Skill，无需重复配置） |
+| **纯自然语言 / Skill / CLI 宿主** | DeepSeek Harness、Claude Code 及其他支持 Agent Skills 或命令行的工具 | 暂未开发或验证专用可视化插件；通过通用 Skill（`hgrid connect --target skills`）、文本 MCP 或 `hgrid run` 以纯自然语言全流程使用，可随时用 `hgrid console` 打开浏览器控制台 |
+| **可被调度的干活渠道（底层 CLI）** | Codex、Antigravity、Claude Code、Grok Build、DeepSeek Harness（`dsh`）等 | 作为后端执行引擎被调度（支持订阅与显式授权的按量渠道） |
 
 > 发现本地 CLI 不代表拥有可用额度；模型核实能力、账号权限与卡片支持程度因渠道而异，跨家族评审取决于实际排班。详见[验证范围](docs/release.md)。
 
