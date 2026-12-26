@@ -44,7 +44,8 @@ class WorkflowCardTest(IsolatedEnvTestCase):
                                    stderr="", requested_model=req.route.model)
 
         engine = WorkflowEngine(cfg, db, adapters={"mock": MockHarnessAdapter(invoke)})
-        self.call = HarnessGridMCPServer(cfg, db, engine=engine, config_path=path, ui_enabled=True)._call_tool
+        self.server = HarnessGridMCPServer(cfg, db, engine=engine, config_path=path, ui_enabled=True)
+        self.call = self.server._call_tool
 
     def execute(self, **options):
         plan = self.call("hgrid_plan", dict(goal="接力实现", workspace_path=str(self.work), **options))
@@ -56,6 +57,9 @@ class WorkflowCardTest(IsolatedEnvTestCase):
                     fallback_routes={k: [] for k in stages}, **options)
         result = self.call("hgrid_ui_execute_plan", args)
         self.assertIn("task_id", result, result)
+        worker = self.server._launches[result["task_id"]]
+        worker.join(timeout=5)
+        self.assertFalse(worker.is_alive(), "Worker still writing state after 5s")
         for _ in range(200):
             status = self.call("hgrid_status", {"task_id": result["task_id"]})
             if status.get("status") in {"ready_to_apply", "completed", "failed"}:

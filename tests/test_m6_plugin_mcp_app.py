@@ -102,6 +102,7 @@ class TestM6PluginMCPApp(IsolatedEnvTestCase):
             pid = full["plan_id"]
             started = call("hgrid_ui_execute_plan", plan_id=pid, pinned_routes={"analyst_c": "__skip__"})
             tid = started["structuredContent"]["task_id"]
+            worker = srv._launches[tid]
             try:
                 self.assertTrue(entered.wait(3))
                 running = call("hgrid_status", task_id=tid)
@@ -114,6 +115,8 @@ class TestM6PluginMCPApp(IsolatedEnvTestCase):
             finally:
                 release.set()
             done = call("hgrid_wait", task_id=pid, timeout_seconds=5, poll_interval_ms=20)
+            worker.join(timeout=5)
+            self.assertFalse(worker.is_alive())
             result = done["structuredContent"]
             self.assertFalse(result["timed_out"])
             self.assertEqual(result["status"], "ready_to_apply", result)

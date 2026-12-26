@@ -10,6 +10,9 @@ jobs:
         os: [ubuntu-latest, macos-latest]
         python: ["3.11", "3.12", "3.13", "3.14"]
     runs-on: ${{ matrix.os }}
+    # Report wall time on shared runners. A06 is enforced on the local acceptance host.
+    env:
+      CI_REPORT_PLANNER_TIMING_ONLY: "1"
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4

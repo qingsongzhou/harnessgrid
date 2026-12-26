@@ -130,10 +130,12 @@ class ReleaseTests(IsolatedEnvTestCase):
         cfg = GridConfig(routing=RoutingConfig(auto_discover_harnesses=True))
         server = HarnessGridMCPServer(cfg, self.db, ui_enabled=True, config_path=self.root / "config.toml")
         with patch("harnessgrid.router.discovery.shutil.which", return_value="/mock/bin"), \
+             patch("harnessgrid.router.discovery.GLOBAL_QUOTA_PROBE_MANAGER.schedule_probe") as schedule, \
              patch("harnessgrid.router.discovery.subprocess.run") as spawn:
             result = server._call_tool("hgrid_plan", dict(goal="compare", workspace_path=str(self.work),
                                                           playbook="council_decision"))
             self.assertEqual(result["view"], "plan")
+            schedule.assert_called_once_with("antigravity", self.db.state_dir)
             spawn.assert_not_called()
 
     def test_explicit_subscription_launch_only_once(self):
