@@ -1173,7 +1173,7 @@ class ControlService:
         if acc.harness == "antigravity":
             from .router.discovery import probe_live_quota_usage, refresh_official_quota_profiles
             refresh_official_quota_profiles(self.state_db.state_dir, timeout=3.0)
-            probe_live_quota_usage(self.state_db.state_dir, ttl_seconds=0, allow_exec=True, timeout=3.0)
+            probe_live_quota_usage(self.state_db.state_dir, ttl_seconds=0, allow_exec=True, timeout=9.0)
             sync_discovered_routes(self.config, self.state_db)
         configured = list(acc.models)
         live_models = list(live.get("models") or [])

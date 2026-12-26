@@ -252,7 +252,7 @@ def probe_live_quota_usage(
     *,
     ttl_seconds: int = 300,
     allow_exec: bool = True,
-    timeout: float = 3.0,
+    timeout: float = 9.0,
 ) -> dict[str, dict[str, Any]]:
     """Read cached or zero-token CLI live quota snapshots (e.g. `agy usage --json`)."""
     cache_path = (state_dir / "live_quota_usage.json") if state_dir is not None else None
