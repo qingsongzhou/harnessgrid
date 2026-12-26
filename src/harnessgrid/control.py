@@ -12,13 +12,13 @@ import time
 import tomllib
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from . import __version__
-from .config import ConfigError, GridConfig, default_config_path, load_config, parse_config_mapping
-from .contracts import CostMode, HarnessRequest, ModelTier, StageRequirement
+from .config import ConfigError, GridConfig, VALID_QUOTA_TIERS, default_config_path, load_config, parse_config_mapping
+from .contracts import CostMode, HarnessRequest, ModelTier, QuotaTier, StageRequirement
 from .router.discovery import (
     DEFAULT_HARNESS_MODELS,
     discover_live_models,
@@ -26,9 +26,9 @@ from .router.discovery import (
     probe_local_harnesses,
     sync_discovered_routes,
 )
-from .router.selector import SmartSelector
+from .router.selector import SELECTOR_RULE_VERSION, SelectionDecision, SmartSelector
 from .router.state_db import StateDB
-from .security import sanitize_mapping, sanitize_text, sha256_bytes
+from .security import atomic_write_json, sanitize_mapping, sanitize_text, sha256_bytes, sha256_json
 from .workflow.engine import WorkflowEngine
 from .workflow.playbooks import list_playbooks
 
@@ -45,6 +45,7 @@ WHITELIST_PATCH_KEYS = frozenset(
         "preferred_families",
         "account_enabled",
         "account_models",
+        "account_quota_overrides",
         "role_chains",
         "council_chains",
     }
@@ -258,6 +259,25 @@ class SurgicalTomlPatcher:
                         patched_text = _patch_section_key(
                             patched_text, f"accounts.{acc_id}", "models", _toml_literal(deduped)
                         )
+
+                if "account_quota_overrides" in patch:
+                    q_map = patch["account_quota_overrides"]
+                    if not isinstance(q_map, Mapping):
+                        return {"ok": False, "error": "invalid_type:account_quota_overrides"}
+                    for acc_id, mq_table in q_map.items():
+                        if not re.match(r"^[A-Za-z0-9_-]+$", str(acc_id)) or not isinstance(mq_table, Mapping):
+                            return {"ok": False, "error": f"invalid_account_quota_overrides:{acc_id}"}
+                        for model_key, tier_val in mq_table.items():
+                            tier_norm = str(tier_val).strip().lower()
+                            if tier_norm not in VALID_QUOTA_TIERS:
+                                return {"ok": False, "error": f"invalid_quota_tier:{acc_id}.{model_key}"}
+                            safe_key = f'"{str(model_key)}"' if not re.match(r"^[A-Za-z0-9_-]+$", str(model_key)) else str(model_key)
+                            patched_text = _patch_section_key(
+                                patched_text,
+                                f"accounts.{acc_id}.model_quotas",
+                                safe_key,
+                                _toml_literal(tier_norm),
+                            )
 
                 for chain_field in ("role_chains", "council_chains"):
                     if chain_field in patch:
@@ -1037,6 +1057,50 @@ class ControlService:
                 return False, f"route_unavailable:{route_id}"
         return True, None
 
+    def _compute_config_digest(self) -> str:
+        payload = {
+            "etag": self.patcher.compute_etag(),
+            "routing": {
+                "mode": self.config.routing.mode,
+                "strategy": self.config.routing.strategy,
+                "prefer_subscription_over_metered": self.config.routing.prefer_subscription_over_metered,
+                "enforce_cross_family_review": self.config.routing.enforce_cross_family_review,
+                "preferred_families": list(self.config.routing.preferred_families),
+            },
+            "accounts": {
+                acc_id: {
+                    "enabled": acc.enabled,
+                    "kind": acc.kind,
+                    "harness": acc.harness,
+                    "models": list(acc.models),
+                    "model_quotas": dict(acc.model_quotas),
+                    "daily_budget": acc.daily_budget,
+                    "attempt_reserve": acc.attempt_reserve,
+                }
+                for acc_id, acc in sorted(self.config.accounts.items())
+            },
+        }
+        return sha256_json(payload)[:16]
+
+    @staticmethod
+    def _compute_goal_digest(goal: str) -> str:
+        return hashlib.sha256((goal or "").strip().encode("utf-8")).hexdigest()[:16]
+
+    @staticmethod
+    def _parse_iso_utc(raw: str | None) -> datetime | None:
+        if not raw:
+            return None
+        s = raw.strip()
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(s)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.astimezone(timezone.utc)
+        except ValueError:
+            return None
+
     def plan_task(
         self,
         *,
@@ -1049,33 +1113,73 @@ class ControlService:
         check_command: Sequence[str] | None = None,
         workflow: dict[str, Any] | None = None,
         fallback_routes: Mapping[str, list[str]] | None = None,
+        existing_plan_id: str | None = None,
+        plan_revision: int = 1,
+        ttl_seconds: int | None = None,
+        host_mode_hint: str | None = None,
+        host_profile_hint: str | None = None,
+        now_dt: datetime | None = None,
+        persist_decision: bool = True,
     ) -> dict[str, Any]:
-        """Compute upfront collaboration roster & persist a pre-flight plan (0 tokens, 0 workspace mutation)."""
-        from .workflow.planner import build_council_recommendation, recommend_relay_stages
+        """Compute upfront collaboration roster & persist a pre-flight plan (0 tokens, 0 external CLI/HTTP calls)."""
+        from .workflow.planner import (
+            PLANNER_RULE_VERSION,
+            build_council_recommendation,
+            recommend_relay_stages,
+            safe_plan_workflow,
+        )
         from .workflow.playbooks import build_effective_playbook
 
         self._reload_config_if_present()
+        ref_dt = (now_dt or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        routing_snap: dict[str, Any] = {}
         if self.config.routing.auto_discover_harnesses or self.config.accounts:
-            # The roster only needs executable paths and local model metadata.
+            # Zero external CLI/HTTP/LLM calls on card popup: local filesystem + cache only
             if set(self.engine.adapters) == {"mock"} and not self.config.accounts:
                 probed: dict[str, dict[str, Any]] = {}
+            elif not self.config.routing.auto_discover_harnesses:
+                probed = {}
             else:
                 probed = probe_local_harnesses(versions=False)
-            sync_discovered_routes(self.config, self.state_db, probe_report=probed)
-        synced = [r for r in self.state_db.list_routes(only_usable=True)
-                  if self.engine.selector._is_eligible(r)[0]]
+            sync_discovered_routes(
+                self.config,
+                self.state_db,
+                probe_report=probed,
+                allow_live_exec=False,
+                trigger_async_probe=False,
+                now_dt=ref_dt,
+                out_snapshot=routing_snap,
+            )
+        if not routing_snap:
+            routing_snap = self.state_db.get_routing_snapshot(now_dt=ref_dt, only_usable=True)
+        pool_states = routing_snap["pool_states"]
+        all_usable_routes = routing_snap["routes"]
+        synced = [
+            r
+            for r in all_usable_routes
+            if self.engine.selector._is_eligible(
+                r,
+                now_dt=ref_dt,
+                pool_states=pool_states,
+                cooldowns=routing_snap["cooldowns"],
+                daily_spend=routing_snap["daily_spend"],
+            )[0]
+        ]
         synced.sort(key=lambda r: (0 if r.cost_mode == CostMode.SUBSCRIPTION_QUOTA else 1, r.route_id))
 
         effective_workflow = dict(workflow) if workflow else None
         recommendation: dict[str, Any] | None = None
         full_relay_playbook = None
         wf_mode = (effective_workflow or {}).get("workflow_mode")
+        planner_auto_applied = False
+
         if wf_mode == "relay" and not (effective_workflow or {}).get("custom_stages"):
             recommendation = recommend_relay_stages(
                 goal,
                 workspace_path=workspace_path,
                 design_context=design_context,
                 pinned_routes=pinned_routes,
+                host_profile_hint=host_profile_hint,
             )
             full_relay_playbook = build_effective_playbook(playbook_id, workflow_mode="relay")
             if recommendation["auto_pruned"]:
@@ -1084,6 +1188,31 @@ class ControlService:
                     "workflow_mode": "relay",
                     "custom_stages": recommendation["custom_stages"],
                 }
+            planner_auto_applied = True
+        elif wf_mode is None and playbook_id not in {"council_decision"}:
+            # Still compute planner insight for explainability without changing explicit legacy playbooks
+            recommendation = safe_plan_workflow(
+                goal,
+                workspace_path=workspace_path,
+                design_context=design_context,
+                check_command=check_command,
+                pinned_routes=pinned_routes,
+                host_mode_hint=host_mode_hint,
+                host_profile_hint=host_profile_hint,
+            )
+        elif wf_mode == "council" or playbook_id == "council_decision":
+            plan_insight = safe_plan_workflow(
+                goal,
+                workspace_path=workspace_path,
+                design_context=design_context,
+                check_command=check_command,
+                pinned_routes=pinned_routes,
+                host_mode_hint="council",
+                host_profile_hint=host_profile_hint,
+            )
+            if plan_insight.get("mode") == "council":
+                recommendation = plan_insight
+                planner_auto_applied = True
 
         playbook = build_effective_playbook(playbook_id, **(effective_workflow or {}))
         if pinned_routes is None:
@@ -1095,12 +1224,16 @@ class ControlService:
                 if len(matches) == 1 and stage.stage_id not in pinned_routes:
                     pinned_routes[stage.stage_id] = matches[0].route_id
 
+        stage_decisions: dict[str, SelectionDecision] = {}
         roster = self.engine._build_execution_roster(
             playbook,
             pinned_routes=dict(pinned_routes or {}),
             strategy_override=strategy_override,
             has_frozen_design=bool(design_context),
             subscriptions_only=True,
+            now_dt=ref_dt,
+            decision_collector=stage_decisions,
+            routing_snapshot=routing_snap,
         )
         full_relay_roster: list[dict[str, Any]] = []
         if full_relay_playbook is not None:
@@ -1110,6 +1243,8 @@ class ControlService:
                 strategy_override=strategy_override,
                 has_frozen_design=False,
                 subscriptions_only=True,
+                now_dt=ref_dt,
+                routing_snapshot=routing_snap,
             )
             for f_item in raw_full:
                 fc = dict(f_item)
@@ -1119,6 +1254,20 @@ class ControlService:
         if recommendation is None and (playbook_id == "council_decision" or wf_mode == "council"):
             c_skipped = any(r.get("stage_id") == "analyst_c" and r.get("skipped") for r in roster)
             recommendation = build_council_recommendation(skip_c=c_skipped)
+        elif recommendation is not None and recommendation.get("mode") == "council":
+            c_skipped = any(r.get("stage_id") == "analyst_c" and r.get("skipped") for r in roster)
+            if c_skipped != ("analyst_c" in (recommendation.get("skipped_stages") or [])):
+                recommendation = build_council_recommendation(
+                    skip_c=c_skipped,
+                    confidence_score=float(recommendation.get("confidence_score", 0.9)),
+                    confidence_level=str(recommendation.get("confidence_level", "high")),
+                    conflict_detected=bool(recommendation.get("conflict_detected", False)),
+                    conflict_reason=recommendation.get("conflict_reason"),
+                    fallback_to_manual=bool(recommendation.get("fallback_to_manual", False)),
+                    read_only_enforced=bool(recommendation.get("read_only_enforced", False)),
+                    matched_rule=str(recommendation.get("matched_rule", "council_default")),
+                )
+
         route_by_id = {r.route_id: r for r in synced}
         available_models = [
             {
@@ -1132,6 +1281,13 @@ class ControlService:
                 "cost_mode": r.cost_mode.value,
                 "tier": r.tier.value,
                 "quota_tier": r.quota_tier.value,
+                "quota_pool_id": r.effective_quota_pool_id,
+                "quota_source": r.quota_source,
+                "quota_freshness": r.quota_freshness,
+                "remaining_fraction": r.remaining_fraction,
+                "quota_observed_at": r.quota_observed_at,
+                "quota_reset_at": r.quota_reset_at,
+                "degrade_reason": (pool_states.get(r.effective_quota_pool_id) or {}).get("degrade_reason"),
                 "supports_model_selection": harness_supports_model_selection(r.harness),
             }
             for r in synced
@@ -1139,28 +1295,167 @@ class ControlService:
         ]
         explicit_pins = dict(pinned_routes or {})
         enriched_roster: list[dict[str, Any]] = []
+        risk_notices: list[str] = []
+        if recommendation and recommendation.get("conflict_detected") and recommendation.get("conflict_reason"):
+            risk_notices.append(str(recommendation["conflict_reason"]))
+        elif recommendation and recommendation.get("fallback_to_manual"):
+            risk_notices.append("规划置信度较低，已保守保留关键节点，请手动核对模式与模型。")
+
         for item in roster:
             copy_item = dict(item)
             sid = str(item["stage_id"])
             rid = str(item.get("route_id") or "")
             spec = route_by_id.get(rid)
+            dec = stage_decisions.get(sid)
             acc_id = spec.account_id if spec else (rid.split(":")[2] if rid.count(":") >= 3 else "")
             harness_name = str(item.get("harness") or (spec.harness if spec else ""))
             copy_item["account_id"] = acc_id
             copy_item["channel_label"] = self._channel_label(harness_name, acc_id) if acc_id else harness_name
             copy_item["quota_tier"] = spec.quota_tier.value if spec else "standard"
+            copy_item["quota_pool_id"] = spec.effective_quota_pool_id if spec else ""
+            copy_item["quota_source"] = spec.quota_source if spec else "static_rule"
+            copy_item["quota_freshness"] = spec.quota_freshness if spec else "unknown"
+            copy_item["remaining_fraction"] = spec.remaining_fraction if spec else None
+            copy_item["quota_observed_at"] = spec.quota_observed_at if spec else None
+            copy_item["degrade_reason"] = (pool_states.get(spec.effective_quota_pool_id) or {}).get("degrade_reason") if spec else None
             copy_item["supports_model_selection"] = harness_supports_model_selection(harness_name) if harness_name else True
             copy_item["selection_mode"] = "pinned" if sid in explicit_pins else "auto"
             copy_item["fallback_route_ids"] = (fallback_routes or {}).get(sid, copy_item.get("fallback_route_ids", [])[:2])
+            if dec is not None:
+                copy_item["scarce_exemption"] = dec.scarce_exemption_applied
+                copy_item["requires_confirmation"] = dec.requires_confirmation
+                copy_item["confirmation_reason"] = dec.confirmation_reason
+                copy_item["excluded_count"] = len(dec.excluded)
+                if dec.requires_confirmation and dec.confirmation_reason == "only_scarce_impl_remaining":
+                    risk_notices.append(f"环节「{copy_item.get('title', sid)}」当前仅剩稀缺配额模型可用，需在卡片手动确认后执行。")
+                elif dec.requires_confirmation and dec.confirmation_reason == "only_metered_candidates_remaining":
+                    risk_notices.append(f"环节「{copy_item.get('title', sid)}」无可用订阅线路，仅剩按量付费模型，需明确授权确认。")
             enriched_roster.append(copy_item)
 
-        plan_id = f"pln_{uuid.uuid4().hex[:10]}"
+        plan_id = existing_plan_id or f"pln_{uuid.uuid4().hex[:10]}"
+        task_id = f"tsk_{plan_id.removeprefix('pln_')}"
+        goal_digest = self._compute_goal_digest(goal)
+        config_digest = self._compute_config_digest()
+        effective_ttl = int(ttl_seconds) if ttl_seconds is not None else self.config.routing.plan_ttl_seconds
+        created_at = ref_dt.isoformat(timespec="seconds")
+        expires_at = (ref_dt + timedelta(seconds=max(1, effective_ttl))).isoformat(timespec="seconds")
+        eff_mode = (effective_workflow or {}).get("workflow_mode") or (
+            "council" if playbook_id == "council_decision" else "relay"
+        )
+
+        # Build minimal sanitized decision record for P0-5 audit & P1-6 offline replay (zero secrets!)
+        decision_record_id = f"dec_{plan_id.removeprefix('pln_')}_r{plan_revision}"
+        if persist_decision:
+            cooldowns_snap = routing_snap["cooldowns"]
+            replay_snapshot = {
+                "evaluated_at": created_at,
+                "goal_sanitized": sanitize_text(goal)[:500],
+                "playbook_id": playbook_id,
+                "workflow": effective_workflow,
+                "pinned_routes": dict(pinned_routes or {}),
+                "strategy_override": strategy_override,
+                "subscriptions_only": True,
+                "planner_auto_applied": planner_auto_applied,
+                "planner_inputs": {
+                    "has_design_context": bool(design_context),
+                    "check_command": list(check_command) if check_command else None,
+                    "pinned_routes": dict(pinned_routes or {}),
+                    "host_mode_hint": host_mode_hint,
+                    "host_profile_hint": host_profile_hint,
+                    "skip_c": any(r.get("stage_id") == "analyst_c" and r.get("skipped") for r in roster),
+                },
+                "config": {
+                    "version": 1,
+                    "routing": {
+                        "mode": self.config.routing.mode,
+                        "strategy": self.config.routing.strategy,
+                        "prefer_subscription_over_metered": self.config.routing.prefer_subscription_over_metered,
+                        "enforce_cross_family_review": self.config.routing.enforce_cross_family_review,
+                        "auto_discover_harnesses": False,
+                        "preferred_families": list(self.config.routing.preferred_families),
+                        "role_chains": {k: list(v) for k, v in self.config.routing.role_chains.items()},
+                        "council_chains": {k: list(v) for k, v in self.config.routing.council_chains.items()},
+                    },
+                    "accounts": {
+                        acc_id: {
+                            "kind": acc.kind,
+                            "family": acc.family,
+                            "harness": acc.harness,
+                            "enabled": acc.enabled,
+                            "models": list(acc.models),
+                            "model_quotas": dict(acc.model_quotas),
+                            "daily_budget": acc.daily_budget,
+                            "attempt_reserve": acc.attempt_reserve,
+                        }
+                        for acc_id, acc in sorted(self.config.accounts.items())
+                    },
+                },
+                "candidates": [
+                    {
+                        "node": r.node,
+                        "harness": r.harness,
+                        "account_id": r.account_id,
+                        "family": r.family,
+                        "model": r.model,
+                        "tier": r.tier.value,
+                        "capabilities": list(r.capabilities),
+                        "cost_mode": r.cost_mode.value,
+                        "source": r.source,
+                        "usable": r.usable,
+                        "quota_tier": r.quota_tier.value,
+                        "quota_pool_id": r.effective_quota_pool_id,
+                        "quota_source": r.quota_source,
+                        "quota_freshness": r.quota_freshness,
+                        "remaining_fraction": r.remaining_fraction,
+                        "quota_observed_at": r.quota_observed_at,
+                        "quota_reset_at": r.quota_reset_at,
+                    }
+                    for r in all_usable_routes
+                ],
+                "pool_states": pool_states,
+                "cooldowns": cooldowns_snap,
+            }
+            decision_record = {
+                "record_id": decision_record_id,
+                "rule_version": f"{PLANNER_RULE_VERSION}+{SELECTOR_RULE_VERSION}",
+                "plan_id": plan_id,
+                "task_id": task_id,
+                "plan_revision": plan_revision,
+                "goal_digest": goal_digest,
+                "config_digest": config_digest,
+                "input_digest": sha256_json(
+                    {
+                        "goal_digest": goal_digest,
+                        "playbook_id": playbook_id,
+                        "workflow": effective_workflow,
+                        "strategy": strategy_override,
+                        "config_digest": config_digest,
+                    }
+                )[:16],
+                "recommended_mode": (recommendation or {}).get("mode", eff_mode),
+                "recommended_profile": (recommendation or {}).get("profile", eff_mode),
+                "confidence_level": (recommendation or {}).get("confidence_level", "high"),
+                "confidence_score": (recommendation or {}).get("confidence_score", 1.0),
+                "fallback_to_manual": bool((recommendation or {}).get("fallback_to_manual", False)),
+                "stage_decisions": {sid: d.to_audit_dict() for sid, d in stage_decisions.items()},
+                "user_overrides": {},
+                "runtime_failovers": [],
+                "replay_snapshot": replay_snapshot,
+                "created_at": created_at,
+            }
+            self.state_db.save_decision_record(decision_record)
+
         plans_dir = self.engine.runs_dir / "_plans"
         plans_dir.mkdir(parents=True, exist_ok=True)
         plan_record = {
             "workflow": effective_workflow,
+            "workflow_mode": eff_mode,
             "plan_id": plan_id,
+            "task_id": task_id,
+            "plan_revision": plan_revision,
             "goal": goal,
+            "goal_digest": goal_digest,
+            "config_digest": config_digest,
             "workspace_path": str(Path(workspace_path).resolve()),
             "playbook_id": playbook_id,
             "design_context": design_context,
@@ -1169,20 +1464,30 @@ class ControlService:
             "check_command": list(check_command) if check_command else None,
             "roster": enriched_roster,
             "recommendation": recommendation,
+            "risk_notices": list(dict.fromkeys(risk_notices)),
+            "decision_record_id": decision_record_id,
             "available_route_ids": [m["route_id"] for m in available_models],
             "route_cost_modes": {m["route_id"]: m["cost_mode"] for m in available_models},
-            "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "created_at": created_at,
+            "expires_at": expires_at,
         }
-        (plans_dir / f"{plan_id}.json").write_text(
-            json.dumps(plan_record, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        plan_file = plans_dir / f"{plan_id}.json"
+        plan_tmp = plans_dir / f".{plan_id}.json.tmp"
+        plan_tmp.write_text(json.dumps(plan_record, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+        os.replace(plan_tmp, plan_file)
         return enforce_response_size_guard(
             {
                 "ok": True,
                 "schema": CONTROL_SCHEMA_VERSION,
                 "view": "plan",
                 "plan_id": plan_id,
+                "task_id": task_id,
+                "plan_revision": plan_revision,
+                "goal_digest": goal_digest,
+                "config_digest": config_digest,
+                "created_at": created_at,
+                "expires_at": expires_at,
+                "decision_record_id": decision_record_id,
                 "playbook_id": playbook_id,
                 "playbook_title": playbook.title,
                 **(effective_workflow or {}),
@@ -1191,12 +1496,164 @@ class ControlService:
                 "roster": enriched_roster,
                 "full_relay_roster": full_relay_roster,
                 "recommendation": recommendation,
+                "risk_notices": list(dict.fromkeys(risk_notices)),
                 "available_models": available_models,
                 "config_etag": self.patcher.compute_etag(),
                 "prefer_subscription_over_metered": self.config.routing.prefer_subscription_over_metered,
                 "enforce_cross_family_review": self.config.routing.enforce_cross_family_review,
             }
         )
+
+    def recompute_plan(
+        self,
+        plan_id: str,
+        *,
+        workflow_mode: str | None = None,
+        parallel: bool = False,
+        custom_stages: Sequence[Mapping[str, Any]] | None = None,
+        workflow_title: str | None = None,
+        goal: str | None = None,
+        strategy_override: str | None = None,
+        pinned_routes: Mapping[str, str] | None = None,
+        host_profile_hint: str | None = None,
+        now_dt: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Recompute seats & backups for an existing plan (e.g. on mode switch), incrementing plan_revision."""
+        source = self.load_plan(plan_id)
+        if not source:
+            return {
+                "ok": False,
+                "schema": CONTROL_SCHEMA_VERSION,
+                "error": f"plan_not_found:{plan_id}",
+                "user_message": "未找到对应的排班计划，请重新生成排班。",
+                "tech_detail": {"plan_id": plan_id},
+            }
+        if self.state_db.get_plan_confirmation(plan_id) is not None or (
+            self.engine.runs_dir / "_plans" / f"{plan_id}.launch.json"
+        ).is_file():
+            return {
+                "ok": False,
+                "schema": CONTROL_SCHEMA_VERSION,
+                "error": "plan_already_confirmed",
+                "user_message": "该排班已确认启动，无法切换模式或修改版本，请新建排班。",
+                "tech_detail": {"plan_id": plan_id, "task_id": source.get("task_id")},
+            }
+        target_mode = workflow_mode or source.get("workflow_mode") or (
+            "council" if source.get("playbook_id") == "council_decision" else "relay"
+        )
+        new_workflow: dict[str, Any] = {"workflow_mode": target_mode}
+        if target_mode == "custom":
+            new_workflow["parallel"] = bool(parallel)
+            if custom_stages:
+                new_workflow["custom_stages"] = [dict(s) for s in custom_stages]
+        elif custom_stages:
+            new_workflow["custom_stages"] = [dict(s) for s in custom_stages]
+        if workflow_title:
+            new_workflow["workflow_title"] = str(workflow_title)
+
+        if target_mode == "council":
+            target_playbook = "council_decision"
+        else:
+            target_playbook = "code_strict" if source.get("check_command") else "app_builder"
+
+        next_rev = int(source.get("plan_revision", 1)) + 1
+        return self.plan_task(
+            goal=str(goal) if goal is not None else str(source["goal"]),
+            workspace_path=str(source["workspace_path"]),
+            playbook_id=target_playbook,
+            design_context=source.get("design_context"),
+            strategy_override=strategy_override if strategy_override is not None else source.get("strategy_override"),
+            pinned_routes=pinned_routes if pinned_routes is not None else {},
+            check_command=source.get("check_command"),
+            workflow=new_workflow,
+            existing_plan_id=plan_id,
+            plan_revision=next_rev,
+            host_profile_hint=host_profile_hint,
+            now_dt=now_dt,
+        )
+
+    def validate_plan_confirmation(
+        self,
+        plan: Mapping[str, Any],
+        *,
+        expected_task_id: str | None = None,
+        expected_revision: int | None = None,
+        expected_goal_digest: str | None = None,
+        expected_config_digest: str | None = None,
+        now_dt: datetime | None = None,
+    ) -> tuple[bool, str | None, str | None, dict[str, Any]]:
+        """Validate task identity, goal digest, plan revision, expiry, and config drift."""
+        self._reload_config_if_present()
+        ref = (now_dt or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        plan_id = str(plan.get("plan_id") or "")
+        plan_task_id = str(plan.get("task_id") or f"tsk_{plan_id.removeprefix('pln_')}")
+        plan_rev = int(plan.get("plan_revision", 1))
+        plan_goal_digest = str(plan.get("goal_digest") or self._compute_goal_digest(str(plan.get("goal") or "")))
+        plan_config_digest = plan.get("config_digest")
+
+        if expected_task_id is not None and str(expected_task_id).strip() != plan_task_id:
+            return (
+                False,
+                "task_id_mismatch",
+                "错卡或串单：确认请求绑定的任务编号与排班计划不一致，已拒绝启动。",
+                {"plan_id": plan_id, "expected_task_id": expected_task_id, "actual_task_id": plan_task_id},
+            )
+        if expected_goal_digest is not None and str(expected_goal_digest).strip() != plan_goal_digest:
+            return (
+                False,
+                "goal_mismatch",
+                "任务目标已变化，与当前确认卡片不一致，请重新预览排班。",
+                {"plan_id": plan_id, "expected_goal_digest": expected_goal_digest, "actual_goal_digest": plan_goal_digest},
+            )
+        if expected_revision is not None and int(expected_revision) != plan_rev:
+            return (
+                False,
+                "stale_plan_revision",
+                f"旧版卡片已过期（卡片版本 v{expected_revision}，当前最新 v{plan_rev}），请在新版卡片重新确认。",
+                {"plan_id": plan_id, "expected_revision": expected_revision, "actual_revision": plan_rev},
+            )
+        exp_dt = self._parse_iso_utc(plan.get("expires_at"))
+        if exp_dt is not None and ref > exp_dt:
+            return (
+                False,
+                "plan_expired",
+                "该排班预览已超时过期，请刷新重新生成排班后再确认。",
+                {"plan_id": plan_id, "expires_at": plan.get("expires_at"), "now": ref.isoformat(timespec="seconds")},
+            )
+        current_digest = self._compute_config_digest()
+        if expected_config_digest is not None and str(expected_config_digest).strip() != current_digest:
+            return (
+                False,
+                "config_mismatch",
+                "全局配置或渠道状态已变更，请刷新排班卡片后重新确认。",
+                {"plan_id": plan_id, "expected_config_digest": expected_config_digest, "current_config_digest": current_digest},
+            )
+        if plan_config_digest and str(plan_config_digest) != current_digest:
+            return (
+                False,
+                "config_mismatch",
+                "配置在预览后已发生变更，请刷新排班卡片后重新确认。",
+                {"plan_id": plan_id, "plan_config_digest": plan_config_digest, "current_config_digest": current_digest},
+            )
+        return True, None, None, {}
+
+    def replay_decision(self, record_or_id: str | Mapping[str, Any]) -> dict[str, Any]:
+        """Replay a decision record by ID or inline sanitized snapshot dictionary."""
+        from .workflow.replay import replay_decision_snapshot
+
+        if isinstance(record_or_id, str):
+            rec = self.state_db.get_decision_record(record_or_id)
+            if rec is None:
+                rec = self.state_db.get_latest_decision_record_for_plan(record_or_id)
+            if rec is None:
+                rec = self.state_db.get_latest_decision_record_for_task(record_or_id)
+            if rec is None:
+                return {"ok": False, "error": f"decision_record_not_found:{record_or_id}"}
+        elif isinstance(record_or_id, Mapping):
+            rec = dict(record_or_id)
+        else:
+            return {"ok": False, "error": "invalid_decision_record_input"}
+        return enforce_response_size_guard(replay_decision_snapshot(rec))
 
     def load_plan(self, plan_id: str) -> dict[str, Any] | None:
         if not re.fullmatch(r"pln_[0-9a-f]{10}", plan_id):
@@ -1262,10 +1719,10 @@ class ControlService:
         supports_model_sel = harness_supports_model_selection(acc.harness)
         live = discover_live_models(acc.harness)
         if acc.harness == "antigravity":
-            from .router.discovery import probe_live_quota_usage, refresh_official_quota_profiles
-            refresh_official_quota_profiles(self.state_db.state_dir, timeout=3.0)
-            probe_live_quota_usage(self.state_db.state_dir, ttl_seconds=0, allow_exec=True, timeout=9.0)
-            sync_discovered_routes(self.config, self.state_db)
+            from .router.discovery import probe_live_quota_usage
+            # P2 deferred: never fetch external official docs markdown at runtime; only run zero-token local CLI usage probe
+            probe_live_quota_usage(self.state_db.state_dir, ttl_seconds=0, allow_exec=True, timeout=2.0)
+            sync_discovered_routes(self.config, self.state_db, allow_live_exec=False)
         configured = list(acc.models)
         live_models = list(live.get("models") or [])
         if not supports_model_sel:

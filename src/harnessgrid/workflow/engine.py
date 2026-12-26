@@ -23,15 +23,17 @@ from ..contracts import (
     HarnessAdapter,
     HarnessRequest,
     HarnessResponse,
+    PoolLease,
+    QuotaTier,
     SandboxInfo,
     StageRequirement,
     WorkspaceDriver,
 )
 from ..harnesses import default_adapter_registry
 from ..router.classifier import classify_failure
-from ..router.selector import RankedRoute, SmartSelector
+from ..router.selector import RankedRoute, SelectionDecision, SmartSelector
 from ..router.state_db import StateDB, StateStoreUnavailableError
-from ..security import atomic_write_json, atomic_write_text, ensure_secure_dir, sanitize_text, sha256_bytes, sha256_json
+from ..security import atomic_write_json, atomic_write_text, ensure_secure_dir, now_utc_iso, sanitize_text, sha256_bytes, sha256_json
 from ..server.humanizer import (
     humanize_applied,
     humanize_council_fanout,
@@ -59,6 +61,7 @@ from .workspace import FolderSandboxDriver, GitWorktreeDriver, ReadOnlyWorkspace
 SKIP_ROUTE_SENTINEL = "__skip__"
 OPTIONAL_SKIPPABLE_ANALYSTS = frozenset({"analyst_c"})
 MAX_REPAIR_FEEDBACK_CHARS = 12000
+MAX_STAGE_FAILOVERS = 4
 
 
 def _cap_tail(text: str, limit: int = MAX_REPAIR_FEEDBACK_CHARS) -> str:
@@ -223,11 +226,16 @@ class WorkflowEngine:
         has_frozen_design: bool,
         confirmed_routes: Mapping[str, Sequence[str]] | None = None,
         subscriptions_only: bool = False,
+        now_dt: datetime | None = None,
+        decision_collector: dict[str, SelectionDecision] | None = None,
+        routing_snapshot: Mapping[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
+        snap = routing_snapshot if routing_snapshot is not None else self.state_db.get_routing_snapshot(
+            now_dt=now_dt, only_usable=True
+        )
         pool = None
         if subscriptions_only:
-            pool = [r for r in self.state_db.list_routes(only_usable=True)
-                    if r.cost_mode == CostMode.SUBSCRIPTION_QUOTA]
+            pool = [r for r in snap["routes"] if r.cost_mode == CostMode.SUBSCRIPTION_QUOTA]
         roster: list[dict[str, Any]] = []
         group_families: dict[str, list[str]] = {}
         planned_impl_families: list[str] = []
@@ -273,7 +281,17 @@ class WorkflowEngine:
                 pinned_route_id=pin,
                 confirmed_route_ids=tuple(route_ids) if route_ids is not None else None,
             )
-            ranked = self.selector.rank_routes(req, candidates=pool, strategy_override=strategy_override)
+            decision = self.selector.select_routes(
+                req,
+                candidates=pool,
+                strategy_override=strategy_override,
+                now_dt=now_dt,
+                allow_metered=not subscriptions_only,
+                routing_snapshot=snap,
+            )
+            if decision_collector is not None:
+                decision_collector[st.stage_id] = decision
+            ranked = decision.ranked
             if ranked:
                 top = ranked[0].route
                 if top.account_id and top.account_id not in used_accounts:
@@ -295,6 +313,7 @@ class WorkflowEngine:
                         "family": top.family,
                         "harness": top.harness,
                         "score": ranked[0].score,
+                        "scarce_exemption": ranked[0].scarce_exemption,
                         "fallback_route_ids": [
                             item.route.route_id for item in ranked[1:]
                             if item.route.cost_mode == CostMode.SUBSCRIPTION_QUOTA
@@ -313,6 +332,8 @@ class WorkflowEngine:
                         "model": "unavailable",
                         "family": "none",
                         "harness": "none",
+                        "requires_confirmation": decision.requires_confirmation,
+                        "confirmation_reason": decision.confirmation_reason,
                     }
                 )
         for item, stage in zip(roster, playbook.stages):
@@ -422,6 +443,69 @@ class WorkflowEngine:
                 lines.append(diff_text)
         return "\n".join(lines)
 
+    def _apply_verifier_context_budget(
+        self,
+        *,
+        header_section: str,
+        evidence_section: str,
+        prior_sections: Sequence[str],
+    ) -> tuple[str, dict[str, Any]]:
+        """Enforce P1-5 verifier context & estimated token cap, prioritizing goal, change summary & evidence."""
+        max_chars = min(
+            int(self.config.routing.verify_context_max_chars),
+            int(self.config.routing.verify_context_max_tokens) * 4,
+        )
+        notice_reserve = 220
+        usable_cap = max(800, max_chars - notice_reserve)
+
+        parts: list[str] = [header_section]
+        used = len(header_section)
+        omitted_chars = 0
+        truncated = False
+
+        # Priority 1: Host-captured changed files, test evidence, and diff
+        rem_for_ev = max(0, usable_cap - used)
+        if len(evidence_section) <= rem_for_ev:
+            parts.append(evidence_section)
+            used += len(evidence_section)
+        else:
+            truncated = True
+            omitted_chars += len(evidence_section) - rem_for_ev
+            if rem_for_ev > 0:
+                parts.append(evidence_section[:rem_for_ev])
+                used += rem_for_ev
+
+        # Priority 2: Prior stage outputs & frozen design
+        for sec in prior_sections:
+            if not sec:
+                continue
+            rem = max(0, usable_cap - used)
+            if len(sec) <= rem:
+                parts.append(sec)
+                used += len(sec)
+            else:
+                truncated = True
+                omitted_chars += len(sec) - rem
+                if rem > 80:
+                    parts.append(sec[:rem])
+                    used += rem
+
+        if truncated:
+            est_tokens = max(1, (used + notice_reserve) // 4)
+            parts.append(
+                f"\n\n[VERIFY_CONTEXT_BUDGET_TRUNCATED: omitted {omitted_chars} chars to stay within "
+                f"verify context budget ({max_chars} chars / ~{self.config.routing.verify_context_max_tokens} tokens; "
+                f"estimated ~{est_tokens} tokens). Goal, changed files, and test evidence were prioritized.]"
+            )
+        final_prompt = "".join(parts)
+        return final_prompt, {
+            "verify_context_truncated": truncated,
+            "verify_omitted_chars": omitted_chars,
+            "verify_prompt_chars": len(final_prompt),
+            "verify_budget_chars": max_chars,
+            "verify_budget_tokens": int(self.config.routing.verify_context_max_tokens),
+        }
+
     def _invoke_stage_with_failover(
         self,
         *,
@@ -433,26 +517,97 @@ class WorkflowEngine:
         routes_used: list[dict[str, Any]],
         failovers: list[dict[str, Any]],
         clock: dict[str, float] | None = None,
+        extra_start_detail: Mapping[str, Any] | None = None,
     ) -> tuple[bool, Any, RankedRoute | None, str | None]:
-        """Attempt stage across ranked eligible routes; fail over ONLY on FAILOVER_ROUTE."""
+        """Attempt stage across ranked eligible routes; pre-validate eligibility, lease pool,
+        enforce authorization boundaries, and fail over ONLY within authorized scope."""
         limit = (self.config.routing.implementation_timeout_seconds
                  if stage.write_mode == "sandbox_write" else self.config.routing.review_timeout_seconds)
         if clock is None:
             clock = {}
-        ranked = self.selector.rank_routes(stage, strategy_override=strategy_override)
+        decision = self.selector.select_routes(stage, strategy_override=strategy_override)
+        ranked = decision.ranked
+        if not ranked:
+            if decision.requires_confirmation:
+                code = decision.confirmation_reason or "confirmation_required"
+                self._emit_event(
+                    task_id=task_id,
+                    stage_id=stage.stage_id,
+                    event_type="confirmation_required",
+                    user_message="常规候选线路不可用，剩余候补涉及稀缺配额或计费边界变更，已暂停等待确认。",
+                    tech_detail={"code": code, "excluded_count": len(decision.excluded)},
+                )
+                return False, None, None, code
+            return False, None, None, "all_routes_exhausted"
+
         primary = None
         reason = "selection"
         if ranked and stage.confirmed_route_ids and ranked[0].route.route_id != stage.confirmed_route_ids[0]:
             primary = next((r for r in self.state_db.list_routes(only_usable=False)
                             if r.route_id == stage.confirmed_route_ids[0]), None)
             reason = (self.selector._is_eligible(primary)[1] if primary else None) or "route_unavailable"
-        if not ranked:
-            return False, None, None, "all_routes_exhausted"
+
+        initial_cost_mode = ranked[0].route.cost_mode
+        confirmed_set = set(stage.confirmed_route_ids) if stage.confirmed_route_ids is not None else None
+        failover_hops = 0
 
         for idx, candidate in enumerate(ranked):
             route = candidate.route
-            if stage.confirmed_route_ids is not None and not self.selector._is_eligible(route)[0]:
+            # Pre-execution revalidation right before every attempt (catches mid-flight cooldown/exhaustion/budget changes)
+            elig_ok, elig_reason = self.selector._is_eligible(route)
+            if not elig_ok:
+                failovers.append(
+                    {"stage": stage.stage_id, "skipped_route": route.route_id, "reason": elig_reason or "route_ineligible"}
+                )
                 continue
+
+            # Enforce authorization boundary on failover hops (never silently escalate billing or scarce impl)
+            if idx > 0:
+                if failover_hops >= MAX_STAGE_FAILOVERS:
+                    self._emit_event(
+                        task_id=task_id,
+                        stage_id=stage.stage_id,
+                        event_type="task_failed_closed",
+                        user_message=f"替补切换次数已达上限（{MAX_STAGE_FAILOVERS} 次），已安全停止。",
+                        tech_detail={"code": "failover_limit_reached", "max_failovers": MAX_STAGE_FAILOVERS},
+                    )
+                    return False, None, None, "failover_limit_reached"
+                if (
+                    initial_cost_mode == CostMode.SUBSCRIPTION_QUOTA
+                    and route.cost_mode == CostMode.METERED_API
+                    and (confirmed_set is None or route.route_id not in confirmed_set)
+                ):
+                    self._emit_event(
+                        task_id=task_id,
+                        stage_id=stage.stage_id,
+                        event_type="confirmation_required",
+                        user_message="订阅线路已受限，备用线路涉及新增按量付费，超出原授权范围，已暂停等待确认。",
+                        tech_detail={
+                            "code": "authorization_boundary_changed",
+                            "next_route": route.route_id,
+                            "cost_mode": route.cost_mode.value,
+                        },
+                    )
+                    return False, None, None, "authorization_boundary_changed"
+                if (
+                    (stage.role_type == "implementer" or stage.write_mode == "sandbox_write")
+                    and route.quota_tier == QuotaTier.SCARCE
+                    and (confirmed_set is None or route.route_id not in confirmed_set)
+                ):
+                    self._emit_event(
+                        task_id=task_id,
+                        stage_id=stage.stage_id,
+                        event_type="confirmation_required",
+                        user_message="主力实现线路已受限，备用路线属于稀缺配额池，已暂停等待重新确认。",
+                        tech_detail={
+                            "code": "scarce_confirmation_required",
+                            "next_route": route.route_id,
+                            "quota_pool_id": route.effective_quota_pool_id,
+                        },
+                    )
+                    return False, None, None, "scarce_confirmation_required"
+                failover_hops += 1
+
             adapter = self.adapters.get(route.harness)
             if adapter is None:
                 failovers.append(
@@ -460,265 +615,333 @@ class WorkflowEngine:
                 )
                 continue
 
-            writer = self._driver_for_task(self.state_db.get_task(task_id)) if stage.write_mode == "sandbox_write" else None
-            before = writer.capture_and_verify(sandbox).patch_sha256 if writer else None
-            reservation: BudgetReservation | None = None
-            if idx and failovers and failovers[-1]["stage"] == stage.stage_id:
-                delay = min(0.1 * 2 ** min(idx, 4), 1.0, max(0, clock.get("end", float("inf")) - time.monotonic()))
-                self._emit_event(task_id=task_id, stage_id=stage.stage_id, event_type="retry_wait",
-                                 user_message="稍后尝试下一条可用线路。", tech_detail={"delay_ms": int(delay * 1000)})
-                time.sleep(delay)
+            # Acquire atomic shared quota pool concurrency lease (P1-7)
             acc = self.config.accounts.get(route.account_id)
-            if route.cost_mode == CostMode.METERED_API:
-                if not acc or not (acc.daily_budget and acc.daily_budget > 0 and acc.attempt_reserve and acc.attempt_reserve > 0):
-                    failovers.append({"stage": stage.stage_id, "skipped_route": route.route_id, "reason": "missing_budget"})
-                    continue
-                reserve_amt = acc.attempt_reserve
-                reservation = self.state_db.reserve_budget(
-                    account_id=acc.account_id,
-                    task_id=task_id,
-                    stage_id=stage.stage_id,
-                    reserve_amount=reserve_amt,
-                    daily_budget=acc.daily_budget,
-                    currency=acc.currency,
-                )
-                if reservation is None:
-                    failovers.append(
-                        {"stage": stage.stage_id, "skipped_route": route.route_id, "reason": "daily_budget_exhausted"}
-                    )
-                    continue
-
-            try:
-                now = time.monotonic()
-                timeout = clock.setdefault("end", now + limit) - now
-                if timeout <= 0:
-                    if reservation:
-                        self.state_db.release_budget(reservation.reservation_id)
-                    return False, None, None, "stage_deadline"
-                original = primary or ranked[0].route
-                original_acc = self.config.accounts.get(original.account_id)
-                self._emit_event(
-                    task_id=task_id,
-                    stage_id=stage.stage_id,
-                    event_type="stage_started",
-                    user_message=humanize_stage_start(stage.stage_id, stage.role_type, route.model, route.family),
-                    tech_detail={"title": stage.title, "account_id": route.account_id,
-                                 "route_id": route.route_id, "model": route.model, "score": candidate.score,
-                                 "channel": (acc.display_name if acc else None) or route.harness,
-                                 "timeout_seconds": timeout,
-                                 "original_model": original.model,
-                                 "original_channel": (original_acc.display_name if original_acc else None) or original.harness,
-                                 "reason": next((f["reason"] for f in reversed(failovers)
-                                                 if f["stage"] == stage.stage_id), reason),
-                                 "cost_mode": route.cost_mode.value,
-                                 "priority": (stage.confirmed_route_ids.index(route.route_id)
-                                              if stage.confirmed_route_ids is not None else idx)},
-                )
-                extra_env = self._build_env_for_account(route.account_id)
-                is_pure_synthesis = bool(stage.collect_from_group) and stage.write_mode == "read_only"
-                exec_cwd = (
-                    ensure_secure_dir(self.runs_dir / task_id / "_synthesis_cwd")
-                    if is_pure_synthesis
-                    else sandbox.sandbox_path
-                )
-                req = HarnessRequest(
-                    task_id=task_id,
-                    stage_id=stage.stage_id,
-                    route=route,
-                    prompt=prompt,
-                    cwd=exec_cwd,
-                    write_mode=stage.write_mode,
-                    extra_env=extra_env,
-                    pure_reasoning=is_pure_synthesis,
-                    timeout_seconds=timeout,
-                )
-            except Exception:
-                if reservation is not None:
-                    self.state_db.release_budget(reservation.reservation_id)
-                raise
-            try:
-                resp = adapter.invoke(req)
-            except OSError as exc:
-                resp = HarnessResponse(
-                    exit_code=126,
-                    stdout="",
-                    stderr=f"binary launch failed: {exc}",
-                    requested_model=route.model,
-                )
-            except Exception:
-                if reservation is not None:
-                    # Unknown billing outcome. Keep the conservative charge.
-                    self.state_db.settle_budget(reservation.reservation_id, reservation.reserved_amount)
-                raise
-
-            # Settle before classification or diagnostics, even on timeout or failover.
-            if reservation is not None:
-                actual = resp.actual_cost if resp.actual_cost is not None else reservation.reserved_amount
-                self.state_db.settle_budget(reservation.reservation_id, actual)
-            self._emit_event(task_id=task_id, stage_id=stage.stage_id, event_type="attempt_finished",
-                             user_message="本次调用已返回，正在检查结果。",
-                             tech_detail={"duration_ms": resp.duration_ms, "exit_code": resp.exit_code,
-                                          "route_id": route.route_id})
-            # Only retry unavailable reviewers. A negative review must never be shopped around.
-            if stage.role_type == "verifier":
-                output = resp.stdout or ""
-                denied = re.search(r"""required the ["']read_file["'] permission that headless mode cannot prompt for""",
-                                   resp.stderr or "", re.I)
-                verdicts = re.findall(r"(?m)^[ \t]*VERDICT:[ \t]*(PASS|FAIL)[ \t]*\r?$", output.upper())
-                if "FAIL" in verdicts:
-                    stages_dir = ensure_secure_dir(self.runs_dir / task_id / "stages")
-                    atomic_write_text(stages_dir / f"{stage.stage_id}.rejected.md", sanitize_text(output.strip()) + "\n")
-                    self.state_db.record_route_outcome(route.route_id, outcome="repair_needed", duration_ms=resp.duration_ms)
-                    return False, resp, candidate, "reviewer_rejected"
-                missing_final = resp.exit_code == 65 and resp.stderr == "missing_final_message"
-                if denied or missing_final or (resp.exit_code == 0 and not verdicts):
-                    resp = replace(resp, exit_code=65, stderr="verifier_read_denied" if denied else "missing_verdict")
-            if (resp.exit_code == 0 and not (resp.stdout or "").strip()
-                    and stage.write_mode != "sandbox_write" and stage.role_type != "verifier") and not (
-                    stage.parallel_group or stage.collect_from_group):
-                resp = replace(resp, exit_code=65, stderr="empty_cli_output")
-            if resp.exit_code == 0:
-                if stage.parallel_group or stage.collect_from_group:
-                    valid_review, invalid_code = validate_parallel_review(resp.stdout or "")
-                    if stage.parallel_group == "custom_parallel":
-                        valid_review = bool((resp.stdout or "").strip())
-                    if not valid_review:
-                        code = invalid_code or "empty_review"
-                        self.state_db.record_route_outcome(
-                            route.route_id, outcome="repair_needed", duration_ms=resp.duration_ms
-                        )
-                        self._emit_event(
-                            task_id=task_id,
-                            stage_id=stage.stage_id,
-                            event_type="stage_invalid_report",
-                            user_message=humanize_invalid_review(stage.stage_id, code),
-                            tech_detail={"route_id": route.route_id, "code": code},
-                        )
-                        return False, resp, candidate, code
-                self.state_db.record_route_outcome(route.route_id, outcome="success", duration_ms=resp.duration_ms)
-                routes_used.append(
+            max_conc = (
+                acc.pool_concurrency
+                if (acc is not None and acc.pool_concurrency is not None)
+                else self.config.routing.max_pool_concurrency
+            )
+            now_mono = time.monotonic()
+            rem_timeout = clock.get("end", now_mono + limit) - now_mono
+            if rem_timeout <= 0:
+                return False, None, None, "stage_deadline"
+            pool_lease: PoolLease | None = self.state_db.acquire_pool_lease(
+                quota_pool_id=route.effective_quota_pool_id,
+                task_id=task_id,
+                stage_id=stage.stage_id,
+                max_concurrency=max_conc,
+                ttl_seconds=max(30, int(rem_timeout) + 30),
+            )
+            if pool_lease is None:
+                failovers.append(
                     {
                         "stage": stage.stage_id,
-                        "route": route.route_id,
-                        "family": route.family,
-                        "requested_model": resp.requested_model,
-                        "observed_model": resp.observed_model,
-                        "evidence": resp.evidence_level,
-                        "single_family_fallback": candidate.single_family_fallback or (
-                            stage.role_type == "verifier" and route.family in stage.exclude_families
-                        ),
+                        "skipped_route": route.route_id,
+                        "reason": "pool_concurrency_full",
+                        "quota_pool_id": route.effective_quota_pool_id,
                     }
-                )
-                self._emit_event(
-                    task_id=task_id,
-                    stage_id=stage.stage_id,
-                    event_type="stage_completed",
-                    user_message=humanize_stage_completed(stage.stage_id, route.model, route.family, resp.duration_ms),
-                    tech_detail={
-                        "route_id": route.route_id,
-                        "duration_ms": resp.duration_ms,
-                        "observed_model": resp.observed_model,
-                    },
-                )
-                return True, resp, candidate, None
-
-            if resp.exit_code == 124:
-                self._emit_event(
-                    task_id=task_id, stage_id=stage.stage_id, event_type="stage_timeout",
-                    user_message=f"{stage.title or stage.stage_id} 执行超时（上限 {timeout} 秒），请检查阶段产出。",
-                    tech_detail={"code": "stage_timeout", "timeout_seconds": timeout,
-                                 "duration_ms": resp.duration_ms, "route_id": route.route_id},
-                )
-            classified = classify_failure(
-                exit_code=resp.exit_code,
-                stdout=resp.stdout,
-                stderr=resp.stderr,
-                timed_out=(resp.exit_code == 124),
-            )
-            self._record_stage_error(
-                self.runs_dir / task_id,
-                stage_id=stage.stage_id,
-                route_id=route.route_id,
-                exit_code=resp.exit_code,
-                error_code="stage_timeout" if resp.exit_code == 124 else classified.code,
-                stderr=resp.stderr or "",
-                stdout=resp.stdout or "",
-            )
-
-            remaining = ranked[idx + 1:]
-            if stage.confirmed_route_ids is not None:
-                remaining = [item for item in remaining if self.selector._is_eligible(item.route)[0]]
-            next_id = remaining[0].route.route_id if remaining else None
-
-            can_failover = classified.bucket == FailureBucket.FAILOVER_ROUTE or (
-                classified.code == "stage_execution_failed" and next_id is not None
-            )
-            if can_failover or classified.code in ("missing_final_message", "empty_cli_output"):
-                if writer and writer.capture_and_verify(sandbox).patch_sha256 != before:
-                    self._emit_event(
-                        task_id=task_id, stage_id=stage.stage_id, event_type="task_failed_closed",
-                        user_message=(f"执行达到 {limit} 秒上限，已保留部分改动。请检查后从本环节继续。"
-                                      if resp.exit_code == 124 else
-                                      "Work stopped after a partial edit. Review the workspace before retrying."),
-                        tech_detail={"code": "partial_write", "route_id": route.route_id},
-                    )
-                    return False, resp, candidate, "partial_write"
-            # A local tool permission or malformed review is not an account quota problem.
-            if classified.code in ("verifier_read_denied", "missing_verdict"):
-                self.state_db.record_route_outcome(route.route_id, outcome="repair_needed", duration_ms=resp.duration_ms)
-                failovers.append({"stage": stage.stage_id, "skipped_route": route.route_id, "reason": classified.code})
-                why = "验证工具无法在无交互模式读取文件" if classified.code == "verifier_read_denied" else "验证模型未返回明确结论"
-                self._emit_event(task_id=task_id, stage_id=stage.stage_id,
-                                 event_type="route_failover" if next_id else "stage_failed",
-                                 user_message=why + ("，将尝试已确认的替补。" if next_id else "，请检查验证配置后恢复。"),
-                                 tech_detail={"skipped_route": route.route_id, "next_route": next_id, "code": classified.code})
-                if next_id:
-                    continue
-                return False, resp, candidate, classified.code
-            if can_failover:
-                if classified.bucket == FailureBucket.FAILOVER_ROUTE:
-                    scope_key = (
-                        f"account:{route.account_id}" if classified.scope == "account" else f"route:{route.route_id}"
-                    )
-                    self.state_db.set_cooldown(
-                        scope_key,
-                        failure_class=classified.code,
-                        reason=classified.reason,
-                        reset_at=classified.reset_at,
-                    )
-                    self.state_db.record_route_outcome(route.route_id, outcome="rate_limit", duration_ms=resp.duration_ms)
-                else:
-                    self.state_db.record_route_outcome(route.route_id, outcome="repair_needed", duration_ms=resp.duration_ms)
-                failovers.append(
-                    {"stage": stage.stage_id, "skipped_route": route.route_id, "reason": classified.code}
-                )
-                self._emit_event(
-                    task_id=task_id,
-                    stage_id=stage.stage_id,
-                    event_type="route_failover",
-                    user_message=humanize_failover(route.route_id, next_id, classified),
-                    tech_detail={"skipped_route": route.route_id, "next_route": next_id, "code": classified.code},
                 )
                 continue
 
-            # Non-failover failure (REPAIR_STAGE or FAIL_CLOSED): settle budget, log diagnostics, and stop!
-            self.state_db.record_route_outcome(route.route_id, outcome="repair_needed", duration_ms=resp.duration_ms)
-            stderr_excerpt = sanitize_text((resp.stderr or resp.stdout or "").strip())[:400]
-            self._emit_event(
-                task_id=task_id,
-                stage_id=stage.stage_id,
-                event_type="stage_failed",
-                user_message=humanize_stage_failed(
-                    stage.stage_id, route.model, route.family, classified.code, stderr_excerpt
-                ),
-                tech_detail={
-                    "route_id": route.route_id,
-                    "exit_code": resp.exit_code,
-                    "code": classified.code,
-                    "stderr_excerpt": stderr_excerpt,
-                },
-            )
-            return False, resp, candidate, classified.code
+            writer = self._driver_for_task(self.state_db.get_task(task_id)) if stage.write_mode == "sandbox_write" else None
+            before = writer.capture_and_verify(sandbox).patch_sha256 if writer else None
+            reservation: BudgetReservation | None = None
+            try:
+                if idx and failovers and failovers[-1]["stage"] == stage.stage_id:
+                    delay = min(0.1 * 2 ** min(idx, 4), 1.0, max(0, clock.get("end", float("inf")) - time.monotonic()))
+                    self._emit_event(task_id=task_id, stage_id=stage.stage_id, event_type="retry_wait",
+                                     user_message="稍后尝试下一条可用线路。", tech_detail={"delay_ms": int(delay * 1000)})
+                    time.sleep(delay)
+                if route.cost_mode == CostMode.METERED_API:
+                    if not acc or not (acc.daily_budget and acc.daily_budget > 0 and acc.attempt_reserve and acc.attempt_reserve > 0):
+                        failovers.append({"stage": stage.stage_id, "skipped_route": route.route_id, "reason": "missing_budget"})
+                        continue
+                    reserve_amt = acc.attempt_reserve
+                    reservation = self.state_db.reserve_budget(
+                        account_id=acc.account_id,
+                        task_id=task_id,
+                        stage_id=stage.stage_id,
+                        reserve_amount=reserve_amt,
+                        daily_budget=acc.daily_budget,
+                        currency=acc.currency,
+                    )
+                    if reservation is None:
+                        failovers.append(
+                            {"stage": stage.stage_id, "skipped_route": route.route_id, "reason": "daily_budget_exhausted"}
+                        )
+                        continue
+
+                try:
+                    now = time.monotonic()
+                    timeout = clock.setdefault("end", now + limit) - now
+                    if timeout <= 0:
+                        if reservation:
+                            self.state_db.release_budget(reservation.reservation_id)
+                        return False, None, None, "stage_deadline"
+                    original = primary or ranked[0].route
+                    original_acc = self.config.accounts.get(original.account_id)
+                    start_detail: dict[str, Any] = {
+                        "title": stage.title,
+                        "account_id": route.account_id,
+                        "route_id": route.route_id,
+                        "model": route.model,
+                        "score": candidate.score,
+                        "channel": (acc.display_name if acc else None) or route.harness,
+                        "quota_pool_id": route.effective_quota_pool_id,
+                        "quota_tier": route.quota_tier.value,
+                        "timeout_seconds": timeout,
+                        "original_model": original.model,
+                        "original_channel": (original_acc.display_name if original_acc else None) or original.harness,
+                        "reason": next((f["reason"] for f in reversed(failovers)
+                                        if f["stage"] == stage.stage_id), reason),
+                        "cost_mode": route.cost_mode.value,
+                        "priority": (stage.confirmed_route_ids.index(route.route_id)
+                                     if stage.confirmed_route_ids is not None else idx),
+                    }
+                    if extra_start_detail:
+                        start_detail.update(extra_start_detail)
+                    self._emit_event(
+                        task_id=task_id,
+                        stage_id=stage.stage_id,
+                        event_type="stage_started",
+                        user_message=humanize_stage_start(stage.stage_id, stage.role_type, route.model, route.family),
+                        tech_detail=start_detail,
+                    )
+                    extra_env = self._build_env_for_account(route.account_id)
+                    is_pure_synthesis = bool(stage.collect_from_group) and stage.write_mode == "read_only"
+                    exec_cwd = (
+                        ensure_secure_dir(self.runs_dir / task_id / "_synthesis_cwd")
+                        if is_pure_synthesis
+                        else sandbox.sandbox_path
+                    )
+                    req = HarnessRequest(
+                        task_id=task_id,
+                        stage_id=stage.stage_id,
+                        route=route,
+                        prompt=prompt,
+                        cwd=exec_cwd,
+                        write_mode=stage.write_mode,
+                        extra_env=extra_env,
+                        pure_reasoning=is_pure_synthesis,
+                        timeout_seconds=timeout,
+                    )
+                except Exception:
+                    if reservation is not None:
+                        self.state_db.release_budget(reservation.reservation_id)
+                    raise
+                try:
+                    resp = adapter.invoke(req)
+                except OSError as exc:
+                    resp = HarnessResponse(
+                        exit_code=126,
+                        stdout="",
+                        stderr=f"binary launch failed: {exc}",
+                        requested_model=route.model,
+                    )
+                except Exception:
+                    if reservation is not None:
+                        # Unknown billing outcome. Keep the conservative charge.
+                        self.state_db.settle_budget(reservation.reservation_id, reservation.reserved_amount)
+                    raise
+
+                # Settle before classification or diagnostics, even on timeout or failover.
+                if reservation is not None:
+                    actual = resp.actual_cost if resp.actual_cost is not None else reservation.reserved_amount
+                    self.state_db.settle_budget(reservation.reservation_id, actual)
+                self._emit_event(task_id=task_id, stage_id=stage.stage_id, event_type="attempt_finished",
+                                 user_message="本次调用已返回，正在检查结果。",
+                                 tech_detail={"duration_ms": resp.duration_ms, "exit_code": resp.exit_code,
+                                              "route_id": route.route_id})
+                # Only retry unavailable reviewers. A negative review must never be shopped around.
+                if stage.role_type == "verifier":
+                    output = resp.stdout or ""
+                    denied = re.search(r"""required the ["']read_file["'] permission that headless mode cannot prompt for""",
+                                       resp.stderr or "", re.I)
+                    verdicts = re.findall(r"(?m)^[ \t]*VERDICT:[ \t]*(PASS|FAIL)[ \t]*\r?$", output.upper())
+                    if "FAIL" in verdicts:
+                        stages_dir = ensure_secure_dir(self.runs_dir / task_id / "stages")
+                        atomic_write_text(stages_dir / f"{stage.stage_id}.rejected.md", sanitize_text(output.strip()) + "\n")
+                        self.state_db.record_route_outcome(route.route_id, outcome="repair_needed", duration_ms=resp.duration_ms)
+                        return False, resp, candidate, "reviewer_rejected"
+                    missing_final = resp.exit_code == 65 and resp.stderr == "missing_final_message"
+                    if denied or missing_final or (resp.exit_code == 0 and not verdicts):
+                        resp = replace(resp, exit_code=65, stderr="verifier_read_denied" if denied else "missing_verdict")
+                if (resp.exit_code == 0 and not (resp.stdout or "").strip()
+                        and stage.write_mode != "sandbox_write" and stage.role_type != "verifier") and not (
+                        stage.parallel_group or stage.collect_from_group):
+                    resp = replace(resp, exit_code=65, stderr="empty_cli_output")
+                if resp.exit_code == 0:
+                    if stage.parallel_group or stage.collect_from_group:
+                        valid_review, invalid_code = validate_parallel_review(resp.stdout or "")
+                        if stage.parallel_group == "custom_parallel":
+                            valid_review = bool((resp.stdout or "").strip())
+                        if not valid_review:
+                            code = invalid_code or "empty_review"
+                            self.state_db.record_route_outcome(
+                                route.route_id, outcome="repair_needed", duration_ms=resp.duration_ms
+                            )
+                            self._emit_event(
+                                task_id=task_id,
+                                stage_id=stage.stage_id,
+                                event_type="stage_invalid_report",
+                                user_message=humanize_invalid_review(stage.stage_id, code),
+                                tech_detail={"route_id": route.route_id, "code": code},
+                            )
+                            return False, resp, candidate, code
+                    self.state_db.record_route_outcome(route.route_id, outcome="success", duration_ms=resp.duration_ms)
+                    routes_used.append(
+                        {
+                            "stage": stage.stage_id,
+                            "route": route.route_id,
+                            "family": route.family,
+                            "requested_model": resp.requested_model,
+                            "observed_model": resp.observed_model,
+                            "evidence": resp.evidence_level,
+                            "single_family_fallback": candidate.single_family_fallback or (
+                                stage.role_type == "verifier" and route.family in stage.exclude_families
+                            ),
+                        }
+                    )
+                    self._emit_event(
+                        task_id=task_id,
+                        stage_id=stage.stage_id,
+                        event_type="stage_completed",
+                        user_message=humanize_stage_completed(stage.stage_id, route.model, route.family, resp.duration_ms),
+                        tech_detail={
+                            "route_id": route.route_id,
+                            "duration_ms": resp.duration_ms,
+                            "observed_model": resp.observed_model,
+                        },
+                    )
+                    return True, resp, candidate, None
+
+                if resp.exit_code == 124:
+                    self._emit_event(
+                        task_id=task_id, stage_id=stage.stage_id, event_type="stage_timeout",
+                        user_message=f"{stage.title or stage.stage_id} 执行超时（上限 {timeout} 秒），请检查阶段产出。",
+                        tech_detail={"code": "stage_timeout", "timeout_seconds": timeout,
+                                     "duration_ms": resp.duration_ms, "route_id": route.route_id},
+                    )
+                classified = classify_failure(
+                    exit_code=resp.exit_code,
+                    stdout=resp.stdout,
+                    stderr=resp.stderr,
+                    timed_out=(resp.exit_code == 124),
+                )
+                self._record_stage_error(
+                    self.runs_dir / task_id,
+                    stage_id=stage.stage_id,
+                    route_id=route.route_id,
+                    exit_code=resp.exit_code,
+                    error_code="stage_timeout" if resp.exit_code == 124 else classified.code,
+                    stderr=resp.stderr or "",
+                    stdout=resp.stdout or "",
+                )
+
+                remaining = ranked[idx + 1:]
+                if stage.confirmed_route_ids is not None:
+                    remaining = [item for item in remaining if self.selector._is_eligible(item.route)[0]]
+                next_id = remaining[0].route.route_id if remaining else None
+
+                can_failover = classified.bucket == FailureBucket.FAILOVER_ROUTE or (
+                    classified.code == "stage_execution_failed" and next_id is not None
+                )
+                if can_failover or classified.code in ("missing_final_message", "empty_cli_output"):
+                    if writer:
+                        partial_art = writer.capture_and_verify(sandbox)
+                        if partial_art.patch_sha256 != before:
+                            run_dir = self.runs_dir / task_id
+                            cp = self._load_checkpoint(run_dir)
+                            cp["partial_side_effect"] = {
+                                "stage_id": stage.stage_id,
+                                "route_id": route.route_id,
+                                "patch_sha256": partial_art.patch_sha256,
+                                "files_changed": list(partial_art.files_changed),
+                                "recorded_at": now_utc_iso(),
+                                "reason": "stage_timeout" if resp.exit_code == 124 else classified.code,
+                            }
+                            self._save_checkpoint(run_dir, cp)
+                            self._emit_event(
+                                task_id=task_id, stage_id=stage.stage_id, event_type="task_failed_closed",
+                                user_message=(f"执行达到 {limit} 秒上限，已保留部分改动（{len(partial_art.files_changed)} 个文件）。请检查后从本环节继续，严禁自动从头重跑。"
+                                              if resp.exit_code == 124 else
+                                              f"Work stopped after a partial edit ({len(partial_art.files_changed)} file(s) changed). Review the workspace before resuming."),
+                                tech_detail={
+                                    "code": "partial_write",
+                                    "route_id": route.route_id,
+                                    "patch_sha256": partial_art.patch_sha256,
+                                    "files_changed": list(partial_art.files_changed)[:30],
+                                },
+                            )
+                            return False, resp, candidate, "partial_write"
+                # A local tool permission or malformed review is not an account quota problem.
+                if classified.code in ("verifier_read_denied", "missing_verdict"):
+                    self.state_db.record_route_outcome(route.route_id, outcome="repair_needed", duration_ms=resp.duration_ms)
+                    fo_entry = {"stage": stage.stage_id, "skipped_route": route.route_id, "next_route": next_id, "reason": classified.code}
+                    failovers.append(fo_entry)
+                    self.state_db.update_decision_record_execution(task_id=task_id, runtime_failover=fo_entry)
+                    why = "验证工具无法在无交互模式读取文件" if classified.code == "verifier_read_denied" else "验证模型未返回明确结论"
+                    self._emit_event(task_id=task_id, stage_id=stage.stage_id,
+                                     event_type="route_failover" if next_id else "stage_failed",
+                                     user_message=why + ("，将尝试已确认的替补。" if next_id else "，请检查验证配置后恢复。"),
+                                     tech_detail={"skipped_route": route.route_id, "next_route": next_id, "code": classified.code})
+                    if next_id:
+                        continue
+                    return False, resp, candidate, classified.code
+                if can_failover:
+                    if classified.bucket == FailureBucket.FAILOVER_ROUTE:
+                        scope_key = (
+                            f"account:{route.account_id}" if classified.scope == "account" else f"route:{route.route_id}"
+                        )
+                        self.state_db.set_cooldown(
+                            scope_key,
+                            failure_class=classified.code,
+                            reason=classified.reason,
+                            reset_at=classified.reset_at,
+                        )
+                        if classified.code in {"rate_limit_429", "quota_exhausted"} and route.quota_pool_id:
+                            self.state_db.set_cooldown(
+                                f"pool:{route.effective_quota_pool_id}",
+                                failure_class=classified.code,
+                                reason=classified.reason,
+                                reset_at=classified.reset_at,
+                            )
+                        self.state_db.record_route_outcome(route.route_id, outcome="rate_limit", duration_ms=resp.duration_ms)
+                    else:
+                        self.state_db.record_route_outcome(route.route_id, outcome="repair_needed", duration_ms=resp.duration_ms)
+                    fo_entry = {"stage": stage.stage_id, "skipped_route": route.route_id, "next_route": next_id, "reason": classified.code}
+                    failovers.append(fo_entry)
+                    self.state_db.update_decision_record_execution(task_id=task_id, runtime_failover=fo_entry)
+                    self._emit_event(
+                        task_id=task_id,
+                        stage_id=stage.stage_id,
+                        event_type="route_failover",
+                        user_message=humanize_failover(route.route_id, next_id, classified),
+                        tech_detail={"skipped_route": route.route_id, "next_route": next_id, "code": classified.code},
+                    )
+                    continue
+
+                # Non-failover failure (REPAIR_STAGE or FAIL_CLOSED): settle budget, log diagnostics, and stop!
+                self.state_db.record_route_outcome(route.route_id, outcome="repair_needed", duration_ms=resp.duration_ms)
+                stderr_excerpt = sanitize_text((resp.stderr or resp.stdout or "").strip())[:400]
+                self._emit_event(
+                    task_id=task_id,
+                    stage_id=stage.stage_id,
+                    event_type="stage_failed",
+                    user_message=humanize_stage_failed(
+                        stage.stage_id, route.model, route.family, classified.code, stderr_excerpt
+                    ),
+                    tech_detail={
+                        "route_id": route.route_id,
+                        "exit_code": resp.exit_code,
+                        "code": classified.code,
+                        "stderr_excerpt": stderr_excerpt,
+                    },
+                )
+                return False, resp, candidate, classified.code
+            finally:
+                self.state_db.release_pool_lease(pool_lease.lease_id)
 
         return False, None, None, "all_routes_exhausted"
 
@@ -839,7 +1062,25 @@ class WorkflowEngine:
         sandbox = self._sandbox_from_task(task_row)
         events = self.state_db.list_events(task_id)
         last = next((e for e in reversed(events) if e.get("stage_id")), {})
-        partial = last.get("stage_id") if (last.get("tech_detail") or {}).get("code") == "partial_write" else None
+        cp = self._load_checkpoint(run_dir)
+        partial_meta = cp.get("partial_side_effect") if isinstance(cp, Mapping) else None
+        partial = (
+            partial_meta.get("stage_id")
+            if isinstance(partial_meta, Mapping) and partial_meta.get("stage_id")
+            else (last.get("stage_id") if (last.get("tech_detail") or {}).get("code") == "partial_write" else None)
+        )
+        if partial and isinstance(partial_meta, Mapping):
+            self._emit_event(
+                task_id=task_id,
+                stage_id=str(partial),
+                event_type="worker_resumed",
+                user_message=f"已核对断点变更（{len(partial_meta.get('files_changed') or ())} 个文件），从 {partial} 安全续接。",
+                tech_detail={
+                    "code": "partial_checkpoint_resumed",
+                    "patch_sha256": partial_meta.get("patch_sha256"),
+                    "files_changed": list(partial_meta.get("files_changed") or ())[:20],
+                },
+            )
         self.state_db.update_task(task_id, status="running")
         return self._execute_from_checkpoint(
             partial_stage=partial,
@@ -1227,21 +1468,12 @@ class WorkflowEngine:
                                "Keep the completed design and working changes. Finish only remaining gaps. "
                                "Do not restart, delegate, commit or apply. The engine runs the acceptance tests.")
                 limit = min(8000, 16000 // max(1, len(completed)))
-                for prior in playbook.stages:
-                    if prior.stage_id in completed and not prior.parallel_group:
-                        saved = run_dir / "stages" / f"{prior.stage_id}.md"
-                        if saved.is_file():
-                            prompt += f"\n\n=== Prior {prior.title or prior.stage_id} ===\n{saved.read_text(encoding='utf-8')[:limit]}"
-                if has_frozen_design and (run_dir / "frozen_design.json").is_file():
-                    try:
-                        fd_obj = json.loads((run_dir / "frozen_design.json").read_text(encoding="utf-8"))
-                        fd_content = str(fd_obj.get("content", "")).strip()
-                        if fd_content:
-                            prompt += f"\n\n=== FROZEN DESIGN CONTEXT ===\n{fd_content[:12000]}"
-                    except Exception:
-                        pass
+                verify_budget_meta: dict[str, Any] | None = None
                 if stage.role_type == "verifier":
-                    prompt += (
+                    header_parts = [f"{goal_line}\nStage: {stage.stage_id} ({stage.role_type})"]
+                    if stage.title:
+                        header_parts.append(f"\nStage instructions: {stage.title}")
+                    header_parts.append(
                         "\n\n=== VERIFICATION CONTRACT ===\n"
                         "Inspect the workspace changes and affected files against the goal/frozen design. "
                         "An authoritative host-captured workspace change snapshot is provided below. "
@@ -1252,7 +1484,49 @@ class WorkflowEngine:
                         "Report concrete evidence and, for each failure, file location and reproduction steps. "
                         "On its own line, write exactly VERDICT:PASS or VERDICT:FAIL."
                     )
-                    prompt += self._build_verifier_workspace_snapshot(driver, sandbox)
+                    ev_sections = [self._build_verifier_workspace_snapshot(driver, sandbox)]
+                    if last_artifact is not None and last_artifact.checks_run:
+                        ev_sections.append(
+                            f"\n\n=== DETERMINISTIC CHECK EVIDENCE ===\n"
+                            f"Checks run: {' '.join(last_artifact.checks_run)}\n"
+                            f"Verdict: {last_artifact.verdict}\n"
+                            f"Output:\n{(last_artifact.check_output or '(no output)')[:3000]}"
+                        )
+                    prior_list: list[str] = []
+                    for prior in playbook.stages:
+                        if prior.stage_id in completed and not prior.parallel_group:
+                            saved = run_dir / "stages" / f"{prior.stage_id}.md"
+                            if saved.is_file():
+                                prior_list.append(
+                                    f"\n\n=== Prior {prior.title or prior.stage_id} ===\n{saved.read_text(encoding='utf-8')[:limit]}"
+                                )
+                    if has_frozen_design and (run_dir / "frozen_design.json").is_file():
+                        try:
+                            fd_obj = json.loads((run_dir / "frozen_design.json").read_text(encoding="utf-8"))
+                            fd_content = str(fd_obj.get("content", "")).strip()
+                            if fd_content:
+                                prior_list.append(f"\n\n=== FROZEN DESIGN CONTEXT ===\n{fd_content[:12000]}")
+                        except Exception:
+                            pass
+                    prompt, verify_budget_meta = self._apply_verifier_context_budget(
+                        header_section="".join(header_parts),
+                        evidence_section="".join(ev_sections),
+                        prior_sections=prior_list,
+                    )
+                else:
+                    for prior in playbook.stages:
+                        if prior.stage_id in completed and not prior.parallel_group:
+                            saved = run_dir / "stages" / f"{prior.stage_id}.md"
+                            if saved.is_file():
+                                prompt += f"\n\n=== Prior {prior.title or prior.stage_id} ===\n{saved.read_text(encoding='utf-8')[:limit]}"
+                    if has_frozen_design and (run_dir / "frozen_design.json").is_file():
+                        try:
+                            fd_obj = json.loads((run_dir / "frozen_design.json").read_text(encoding="utf-8"))
+                            fd_content = str(fd_obj.get("content", "")).strip()
+                            if fd_content:
+                                prompt += f"\n\n=== FROZEN DESIGN CONTEXT ===\n{fd_content[:12000]}"
+                        except Exception:
+                            pass
                 if stage.collect_from_group and stage.collect_from_group in group_outputs:
                     collected = group_outputs[stage.collect_from_group]
                     sections = [
@@ -1314,12 +1588,14 @@ class WorkflowEngine:
                         strategy_override=strategy_override,
                         routes_used=routes_used,
                         failovers=failovers,
+                        extra_start_detail=verify_budget_meta,
                     )
                 except StateStoreUnavailableError:
                     raise
 
-                if not ok and err_code == "partial_write":
+                if not ok and err_code in {"partial_write", "authorization_boundary_changed", "scarce_confirmation_required", "only_scarce_impl_remaining", "only_metered_candidates_remaining"}:
                     self.state_db.update_task(task_id, status="failed")
+                    self.state_db.update_decision_record_execution(task_id=task_id, outcome=err_code)
                     return {"task_id": task_id, "status": "failed", "error_code": err_code}
                 if not ok and err_code == "all_routes_exhausted":
                     if self.config.routing.on_all_routes_exhausted == "wait_reset":
@@ -1505,6 +1781,7 @@ class WorkflowEngine:
             deliverables_path=str(deliv_path),
             proof_path=str(proof_path),
         )
+        self.state_db.update_decision_record_execution(task_id=task_id, outcome=final_status)
         self._emit_event(
             task_id=task_id,
             event_type="task_completed" if readonly_flow else "task_ready_to_apply",

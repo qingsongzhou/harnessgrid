@@ -1,14 +1,39 @@
-"""Four-signal autonomous capability-based route selector."""
+"""Hard-filter-first, fixed-weight deterministic capability route selector (selector.v2).
+
+Pipeline:
+1. Hard eligibility filter (in strict order):
+   authorization & account enabled -> fail-closed budget -> capability match ->
+   route/account/pool cooldown & exhaustion & concurrency -> scarce quota hard protection
+2. Deterministic fixed-weight scoring (capability, strategy, preferred_tier, diversity,
+   family preference, quota_affinity, role_chain, account_spread, history)
+3. Stable tie-breaker by route_id
+"""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from datetime import datetime
-from typing import Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Any, Mapping, Sequence
 
 from ..config import AccountConfig, GridConfig
-from ..contracts import CostMode, ModelTier, QuotaTier, RouteSpec, StageRequirement
+from ..contracts import (
+    CostMode,
+    HysteresisState,
+    ModelTier,
+    QuotaFreshness,
+    QuotaTier,
+    RouteSpec,
+    StageRequirement,
+)
 from .state_db import StateDB
+
+SELECTOR_RULE_VERSION = "selector.v2"
+
+_TIER_ORDER = {
+    ModelTier.ECONOMY_FAST: 0,
+    ModelTier.BALANCED: 1,
+    ModelTier.FLAGSHIP: 2,
+}
 
 
 @dataclass(frozen=True)
@@ -17,34 +42,194 @@ class RankedRoute:
     score: float
     breakdown: Mapping[str, float]
     single_family_fallback: bool = False
+    scarce_exemption: bool = False
+
+
+@dataclass(frozen=True)
+class CandidateExclusion:
+    route_id: str
+    reason: str
+    quota_pool_id: str = ""
+    quota_tier: str = ""
+
+
+@dataclass(frozen=True)
+class SelectionDecision:
+    ranked: list[RankedRoute]
+    excluded: list[CandidateExclusion]
+    requires_confirmation: bool = False
+    confirmation_reason: str | None = None
+    scarce_exemption_applied: bool = False
+    deferred_scarce_candidates: tuple[RouteSpec, ...] = ()
+    deferred_metered_candidates: tuple[RouteSpec, ...] = ()
+    rule_version: str = SELECTOR_RULE_VERSION
+
+    def to_audit_dict(self) -> dict[str, Any]:
+        return {
+            "rule_version": self.rule_version,
+            "requires_confirmation": self.requires_confirmation,
+            "confirmation_reason": self.confirmation_reason,
+            "scarce_exemption_applied": self.scarce_exemption_applied,
+            "primary_route_id": self.ranked[0].route.route_id if self.ranked else None,
+            "fallback_route_ids": [r.route.route_id for r in self.ranked[1:5]],
+            "ranked": [
+                {
+                    "route_id": item.route.route_id,
+                    "score": item.score,
+                    "breakdown": dict(item.breakdown),
+                    "quota_tier": item.route.quota_tier.value,
+                    "quota_pool_id": item.route.effective_quota_pool_id,
+                    "quota_source": item.route.quota_source,
+                    "quota_freshness": item.route.quota_freshness,
+                    "single_family_fallback": item.single_family_fallback,
+                    "scarce_exemption": item.scarce_exemption,
+                }
+                for item in self.ranked
+            ],
+            "excluded": [
+                {
+                    "route_id": ex.route_id,
+                    "reason": ex.reason,
+                    "quota_pool_id": ex.quota_pool_id,
+                    "quota_tier": ex.quota_tier,
+                }
+                for ex in self.excluded
+            ],
+        }
+
+
+def _parse_iso_utc(ts_str: str | None) -> datetime | None:
+    if not ts_str:
+        return None
+    raw = ts_str.strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
 
 
 class SmartSelector:
-    """Ranks candidate routes using capability coverage, strategy, cross-family diversity,
-    family preference, and Laplace-smoothed local historical pass rate.
-    """
+    """Ranks candidate routes using strict hard eligibility filtering followed by fixed-weight scoring."""
 
     def __init__(self, config: GridConfig, state_db: StateDB) -> None:
         self.config = config
         self.state_db = state_db
 
-    def _is_eligible(self, route: RouteSpec, *, now_dt: datetime | None = None) -> tuple[bool, str | None]:
+    def _effective_quota_tier(
+        self,
+        route: RouteSpec,
+        pool_states: Mapping[str, Mapping[str, Any]],
+        *,
+        now_dt: datetime | None = None,
+    ) -> tuple[QuotaTier, bool]:
+        """Return (effective_quota_tier, is_exhausted) incorporating pool hysteresis and exhaustion."""
+        if route.cost_mode == CostMode.METERED_API:
+            return QuotaTier.STANDARD, False
+        ref = (now_dt or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        pool_id = route.effective_quota_pool_id
+        ps = pool_states.get(pool_id)
+
+        exhausted = False
+        tier = route.quota_tier
+
+        if route.remaining_fraction is not None and route.remaining_fraction <= 0.0 and route.quota_freshness in {
+            QuotaFreshness.FRESH.value,
+            QuotaFreshness.STALE.value,
+        }:
+            reset_dt = _parse_iso_utc(route.quota_reset_at)
+            if reset_dt is None or reset_dt > ref:
+                exhausted = True
+                tier = QuotaTier.SCARCE
+
+        if ps:
+            ps_reset_dt = _parse_iso_utc(ps.get("reset_at") if isinstance(ps.get("reset_at"), str) else None)
+            if ps.get("exhausted") and (ps_reset_dt is None or ps_reset_dt > ref):
+                exhausted = True
+                tier = QuotaTier.SCARCE
+            elif ps.get("hysteresis_state") in {HysteresisState.DEGRADED.value, HysteresisState.EXHAUSTED.value}:
+                tier = QuotaTier.SCARCE
+
+        return tier, exhausted
+
+    def _is_eligible(
+        self,
+        route: RouteSpec,
+        *,
+        now_dt: datetime | None = None,
+        allow_metered: bool = True,
+        strict_metered_budget: bool = False,
+        pool_states: Mapping[str, Mapping[str, Any]] | None = None,
+        cooldowns: Mapping[str, Mapping[str, Any]] | None = None,
+        daily_spend: Mapping[str, Mapping[str, float]] | None = None,
+        check_pool_concurrency: bool = False,
+    ) -> tuple[bool, str | None]:
+        # 1. Authorization & enabled check
         if not route.usable:
             return False, "route_unusable"
-        if self.state_db.get_active_cooldown(f"route:{route.route_id}", now_dt=now_dt):
-            return False, "route_cooldown"
-        if self.state_db.get_active_cooldown(f"account:{route.account_id}", now_dt=now_dt):
-            return False, "account_cooldown"
-
         acc: AccountConfig | None = self.config.accounts.get(route.account_id)
-        if acc is not None:
-            if not acc.enabled:
-                return False, "account_disabled"
-            if route.cost_mode == CostMode.METERED_API and acc.daily_budget is not None:
-                reserve = acc.attempt_reserve if acc.attempt_reserve is not None else 0.0
-                summary = self.state_db.get_daily_spend_summary(acc.account_id)
-                if summary["committed"] + reserve > acc.daily_budget + 1e-9:
-                    return False, "daily_budget_exhausted"
+        if acc is not None and not acc.enabled:
+            return False, "account_disabled"
+        if route.cost_mode == CostMode.METERED_API and not allow_metered:
+            return False, "metered_not_authorized"
+
+        # 2. Fail-closed budget check for metered APIs
+        if route.cost_mode == CostMode.METERED_API:
+            if acc is not None:
+                if strict_metered_budget and (
+                    acc.daily_budget is None
+                    or acc.daily_budget <= 0
+                    or acc.attempt_reserve is None
+                    or acc.attempt_reserve <= 0
+                ):
+                    return False, "metered_budget_unconfigured"
+                if acc.daily_budget is not None:
+                    reserve = acc.attempt_reserve if acc.attempt_reserve is not None else 0.0
+                    # Must propagate StateStoreUnavailableError (fail-closed)
+                    if daily_spend is not None:
+                        summary = daily_spend.get(acc.account_id, {"committed": 0.0})
+                    else:
+                        summary = self.state_db.get_daily_spend_summary(acc.account_id)
+                    if summary["committed"] + reserve > acc.daily_budget + 1e-9:
+                        return False, "daily_budget_exhausted"
+            elif strict_metered_budget:
+                return False, "metered_budget_unconfigured"
+
+        # 3. Cooldown & quota exhaustion checks (route, account, and shared quota pool)
+        pool_id = route.effective_quota_pool_id
+        if cooldowns is not None:
+            if f"route:{route.route_id}" in cooldowns:
+                return False, "route_cooldown"
+            if f"account:{route.account_id}" in cooldowns:
+                return False, "account_cooldown"
+            if f"pool:{pool_id}" in cooldowns:
+                return False, "pool_cooldown"
+        else:
+            if self.state_db.get_active_cooldown(f"route:{route.route_id}", now_dt=now_dt):
+                return False, "route_cooldown"
+            if self.state_db.get_active_cooldown(f"account:{route.account_id}", now_dt=now_dt):
+                return False, "account_cooldown"
+            if self.state_db.get_active_cooldown(f"pool:{pool_id}", now_dt=now_dt):
+                return False, "pool_cooldown"
+
+        ps_map = pool_states if pool_states is not None else self.state_db.list_quota_pool_states()
+        _, exhausted = self._effective_quota_tier(route, ps_map, now_dt=now_dt)
+        if exhausted:
+            return False, "quota_exhausted"
+
+        if check_pool_concurrency:
+            max_conc = (
+                acc.pool_concurrency
+                if (acc is not None and acc.pool_concurrency is not None)
+                else self.config.routing.max_pool_concurrency
+            )
+            if self.state_db.count_active_pool_leases(pool_id, now_dt=now_dt) >= max_conc:
+                return False, "pool_concurrency_full"
+
         return True, None
 
     @staticmethod
@@ -54,6 +239,15 @@ class SmartSelector:
         route_caps = set(route.capabilities)
         matched = sum(1 for cap in stage.required_capabilities if cap in route_caps)
         return matched / len(stage.required_capabilities)
+
+    @staticmethod
+    def _score_preferred_tier(route: RouteSpec, stage: StageRequirement) -> float:
+        diff = abs(_TIER_ORDER[route.tier] - _TIER_ORDER[stage.preferred_tier])
+        if diff == 0:
+            return 6.0
+        if diff == 1:
+            return 2.0
+        return 0.0
 
     @staticmethod
     def _score_strategy(route: RouteSpec, stage: StageRequirement, strategy: str) -> float:
@@ -96,38 +290,36 @@ class SmartSelector:
     @staticmethod
     def _score_quota_affinity(
         route: RouteSpec,
+        eff_tier: QuotaTier,
         stage: StageRequirement,
-        strategy: str,
         *,
-        has_non_scarce_diverse: bool,
+        scarce_exempted: bool,
     ) -> float:
-        """Protect scarce sub-allocated subscription models (e.g. Claude inside Google AI Pro)
-        on routine implementation/UI steps while exempting them for high-leverage cross-family
-        verification or heterogeneous council review when no abundant alternative exists.
+        """Fixed-weight quota affinity on already-qualified candidates.
+
+        Live remaining-fraction bonus is ONLY awarded when freshness == 'fresh'
+        (never on 'stale' or 'unknown').
         """
-        if route.cost_mode != CostMode.SUBSCRIPTION_QUOTA or strategy == "quality_first":
+        if route.cost_mode != CostMode.SUBSCRIPTION_QUOTA:
             return 0.0
-        q = route.quota_tier
-        if q == QuotaTier.STANDARD:
+        live_bonus = 0.0
+        if (
+            route.quota_freshness == QuotaFreshness.FRESH.value
+            and route.remaining_fraction is not None
+            and route.remaining_fraction >= 0.50
+        ):
+            live_bonus = 1.5
+        if eff_tier == QuotaTier.ABUNDANT:
+            base = 6.0 if (stage.role_type == "implementer" or stage.write_mode == "sandbox_write") else 4.0
+            return base + live_bonus
+        if eff_tier == QuotaTier.STANDARD:
+            return live_bonus
+        # QuotaTier.SCARCE (only reaches here if exempted or explicitly authorized)
+        if scarce_exempted:
             return 0.0
-        if q == QuotaTier.ABUNDANT:
-            if stage.role_type == "implementer" or stage.write_mode == "sandbox_write":
-                return 6.0
-            return 4.0
-        # QuotaTier.SCARCE
-        needs_diversity = bool(stage.exclude_families) and (
-            stage.role_type in {"verifier", "reviewer"} or stage.diversify_within_group
-        )
-        if needs_diversity and route.family not in set(stage.exclude_families) and not has_non_scarce_diverse:
-            # High-leverage exemption: use scarce cross-family model when it is the only diverse choice
-            return 0.0
-        if stage.role_type == "implementer" or stage.write_mode == "sandbox_write":
-            return -16.0
-        if "frontend_ui" in stage.required_capabilities and "architecture" not in stage.required_capabilities:
-            return -12.0
         return -8.0
 
-    def rank_routes(
+    def select_routes(
         self,
         stage: StageRequirement,
         candidates: Sequence[RouteSpec] | None = None,
@@ -135,73 +327,274 @@ class SmartSelector:
         task_category: str = "general",
         strategy_override: str | None = None,
         now_dt: datetime | None = None,
-    ) -> list[RankedRoute]:
-        pool = list(candidates) if candidates is not None else self.state_db.list_routes(only_usable=True)
+        allow_metered: bool = True,
+        strict_metered_budget: bool = False,
+        allow_scarce_impl: bool = False,
+        allow_scarce_verify_exemption: bool = True,
+        check_pool_concurrency: bool = False,
+        routing_snapshot: Mapping[str, Any] | None = None,
+    ) -> SelectionDecision:
+        snap = routing_snapshot if routing_snapshot is not None else self.state_db.get_routing_snapshot(
+            now_dt=now_dt, task_category=task_category, only_usable=True
+        )
+        pool = list(candidates) if candidates is not None else list(snap["routes"])
+        pool_states = snap["pool_states"]
+        cooldowns = snap["cooldowns"]
+        win_rates = snap["win_rates"]
+        daily_spend = snap["daily_spend"]
+        excluded: list[CandidateExclusion] = []
 
+        # Confirmed routes mode (user already explicitly confirmed these routes on card)
         if stage.confirmed_route_ids is not None:
             by_id = {route.route_id: route for route in pool}
-            return [
-                RankedRoute(by_id[route_id], 100.0, {"confirmed": 1.0})
-                for route_id in stage.confirmed_route_ids
-                if route_id in by_id
-                and by_id[route_id].cost_mode == CostMode.SUBSCRIPTION_QUOTA
-                and self._is_eligible(by_id[route_id], now_dt=now_dt)[0]
-            ]
+            confirmed_ranked: list[RankedRoute] = []
+            for route_id in stage.confirmed_route_ids:
+                r = by_id.get(route_id)
+                if r is None:
+                    excluded.append(CandidateExclusion(route_id, "route_missing"))
+                    continue
+                ok, reason = self._is_eligible(
+                    r,
+                    now_dt=now_dt,
+                    allow_metered=allow_metered,
+                    strict_metered_budget=strict_metered_budget,
+                    pool_states=pool_states,
+                    cooldowns=cooldowns,
+                    daily_spend=daily_spend,
+                    check_pool_concurrency=check_pool_concurrency,
+                )
+                if not ok:
+                    excluded.append(
+                        CandidateExclusion(route_id, reason or "ineligible", r.effective_quota_pool_id, r.quota_tier.value)
+                    )
+                    continue
+                confirmed_ranked.append(RankedRoute(r, 100.0, {"confirmed": 100.0}))
+            return SelectionDecision(ranked=confirmed_ranked, excluded=excluded)
 
         # Pinned mode: exact route match only
         if stage.pinned_route_id:
             pinned = [r for r in pool if r.route_id == stage.pinned_route_id]
             eligible_pinned: list[RankedRoute] = []
             for r in pinned:
-                ok, _ = self._is_eligible(r, now_dt=now_dt)
+                ok, reason = self._is_eligible(
+                    r,
+                    now_dt=now_dt,
+                    allow_metered=allow_metered,
+                    strict_metered_budget=strict_metered_budget,
+                    pool_states=pool_states,
+                    cooldowns=cooldowns,
+                    daily_spend=daily_spend,
+                    check_pool_concurrency=check_pool_concurrency,
+                )
                 if ok:
                     eligible_pinned.append(RankedRoute(route=r, score=100.0, breakdown={"pinned": 100.0}))
-            return eligible_pinned
+                else:
+                    excluded.append(
+                        CandidateExclusion(r.route_id, reason or "ineligible", r.effective_quota_pool_id, r.quota_tier.value)
+                    )
+            return SelectionDecision(ranked=eligible_pinned, excluded=excluded)
 
-        eligible: list[RouteSpec] = []
+        # Phase 1a: Authorization, budget, health/cooldown/exhaustion
+        pre_cap: list[tuple[RouteSpec, QuotaTier]] = []
+        deferred_metered: list[RouteSpec] = []
         for r in pool:
-            ok, _ = self._is_eligible(r, now_dt=now_dt)
-            if ok:
-                eligible.append(r)
+            ok, reason = self._is_eligible(
+                r,
+                now_dt=now_dt,
+                allow_metered=allow_metered,
+                strict_metered_budget=strict_metered_budget,
+                pool_states=pool_states,
+                cooldowns=cooldowns,
+                daily_spend=daily_spend,
+                check_pool_concurrency=check_pool_concurrency,
+            )
+            if not ok:
+                if reason == "metered_not_authorized":
+                    deferred_metered.append(r)
+                excluded.append(
+                    CandidateExclusion(r.route_id, reason or "ineligible", r.effective_quota_pool_id, r.quota_tier.value)
+                )
+                continue
+            eff_tier, _ = self._effective_quota_tier(r, pool_states, now_dt=now_dt)
+            pre_cap.append((r, eff_tier))
 
-        if not eligible:
-            return []
+        # Hard capability match: exclude 0-overlap routes whenever at least one capable route exists
+        post_health: list[tuple[RouteSpec, QuotaTier]] = []
+        if stage.required_capabilities and any(self._score_capability(r, stage) > 0.0 for r, _ in pre_cap):
+            for r, eff_tier in pre_cap:
+                if self._score_capability(r, stage) <= 0.0:
+                    excluded.append(
+                        CandidateExclusion(r.route_id, "capability_mismatch", r.effective_quota_pool_id, eff_tier.value)
+                    )
+                    continue
+                post_health.append((r, eff_tier))
+        else:
+            post_health = pre_cap
 
-        strategy = strategy_override or self.config.routing.strategy
+        if not post_health:
+            requires_conf = bool(deferred_metered)
+            return SelectionDecision(
+                ranked=[],
+                excluded=excluded,
+                requires_confirmation=requires_conf,
+                confirmation_reason="only_metered_candidates_remaining" if requires_conf else None,
+                deferred_metered_candidates=tuple(deferred_metered),
+            )
+
+        # Phase 1b: Hard scarce quota qualification filter (BEFORE scoring! quality_first cannot bypass!)
+        is_impl = stage.role_type == "implementer" or stage.write_mode == "sandbox_write"
+        is_ui_only = (
+            not is_impl
+            and "frontend_ui" in stage.required_capabilities
+            and "architecture" not in stage.required_capabilities
+            and stage.role_type not in {"verifier", "reviewer"}
+        )
         enforce_div = bool(stage.exclude_families) and (
             stage.diversify_within_group
-            or (
-                self.config.routing.enforce_cross_family_review
-                and stage.role_type in {"verifier", "reviewer"}
-            )
+            or (self.config.routing.enforce_cross_family_review and stage.role_type in {"verifier", "reviewer"})
         )
         excluded_set = set(stage.exclude_families)
-        has_diverse_candidate = any(r.family not in excluded_set for r in eligible)
-        has_non_scarce_diverse = any(
-            r.family not in excluded_set
+
+        healthy_normal_subs = [
+            (r, t)
+            for r, t in post_health
+            if r.cost_mode == CostMode.SUBSCRIPTION_QUOTA and t != QuotaTier.SCARCE
+        ]
+        healthy_non_scarce_diverse = [
+            (r, t)
+            for r, t in post_health
+            if r.family not in excluded_set
             and r.cost_mode == CostMode.SUBSCRIPTION_QUOTA
-            and r.quota_tier != QuotaTier.SCARCE
-            for r in eligible
-        )
+            and t != QuotaTier.SCARCE
+        ]
+
+        qualified: list[tuple[RouteSpec, QuotaTier, bool]] = []
+        deferred_scarce: list[RouteSpec] = []
+        requires_confirmation = False
+        confirmation_reason: str | None = None
+        scarce_exemption_applied = False
+
+        for r, eff_tier in post_health:
+            if r.cost_mode == CostMode.SUBSCRIPTION_QUOTA and eff_tier == QuotaTier.SCARCE:
+                if is_impl:
+                    if healthy_normal_subs:
+                        excluded.append(
+                            CandidateExclusion(
+                                r.route_id,
+                                "scarce_excluded_healthy_primary_available",
+                                r.effective_quota_pool_id,
+                                eff_tier.value,
+                            )
+                        )
+                        continue
+                    if not allow_scarce_impl:
+                        deferred_scarce.append(r)
+                        excluded.append(
+                            CandidateExclusion(
+                                r.route_id,
+                                "scarce_impl_requires_confirmation",
+                                r.effective_quota_pool_id,
+                                eff_tier.value,
+                            )
+                        )
+                        continue
+                    qualified.append((r, eff_tier, False))
+                    continue
+
+                if enforce_div:
+                    is_diverse = r.family not in excluded_set
+                    if is_diverse and not healthy_non_scarce_diverse:
+                        if allow_scarce_verify_exemption:
+                            scarce_exemption_applied = True
+                            qualified.append((r, eff_tier, True))
+                            continue
+                        deferred_scarce.append(r)
+                        excluded.append(
+                            CandidateExclusion(
+                                r.route_id,
+                                "scarce_verify_not_authorized",
+                                r.effective_quota_pool_id,
+                                eff_tier.value,
+                            )
+                        )
+                        continue
+                    if healthy_non_scarce_diverse or healthy_normal_subs:
+                        excluded.append(
+                            CandidateExclusion(
+                                r.route_id,
+                                "scarce_excluded_non_scarce_available",
+                                r.effective_quota_pool_id,
+                                eff_tier.value,
+                            )
+                        )
+                        continue
+
+                if is_ui_only and healthy_normal_subs and not allow_scarce_impl:
+                    excluded.append(
+                        CandidateExclusion(
+                            r.route_id,
+                            "scarce_excluded_healthy_primary_available",
+                            r.effective_quota_pool_id,
+                            eff_tier.value,
+                        )
+                    )
+                    continue
+
+                # Other stages (e.g. arch_design / council without exclude_families): exclude scarce if healthy normal sub exists
+                if healthy_normal_subs and not allow_scarce_impl:
+                    excluded.append(
+                        CandidateExclusion(
+                            r.route_id,
+                            "scarce_excluded_healthy_primary_available",
+                            r.effective_quota_pool_id,
+                            eff_tier.value,
+                        )
+                    )
+                    continue
+
+            qualified.append((r, eff_tier, False))
+
+        if not qualified and deferred_scarce:
+            requires_confirmation = True
+            confirmation_reason = "only_scarce_impl_remaining" if is_impl else "only_scarce_candidates_remaining"
+        elif not qualified and deferred_metered:
+            requires_confirmation = True
+            confirmation_reason = "only_metered_candidates_remaining"
+
+        if not qualified:
+            return SelectionDecision(
+                ranked=[],
+                excluded=excluded,
+                requires_confirmation=requires_confirmation,
+                confirmation_reason=confirmation_reason,
+                scarce_exemption_applied=scarce_exemption_applied,
+                deferred_scarce_candidates=tuple(deferred_scarce),
+                deferred_metered_candidates=tuple(deferred_metered),
+            )
+
+        # Phase 2: Deterministic fixed-weight scoring on qualified candidates only
+        strategy = strategy_override or self.config.routing.strategy
+        has_diverse_candidate = any(r.family not in excluded_set for r, _, _ in qualified)
         prefer_sub = self.config.routing.prefer_subscription_over_metered
         avoid_accs = set(stage.avoid_accounts)
         has_alt_account = False
         if avoid_accs:
-            has_sub = any(r.cost_mode == CostMode.SUBSCRIPTION_QUOTA for r in eligible)
+            has_sub = any(r.cost_mode == CostMode.SUBSCRIPTION_QUOTA for r, _, _ in qualified)
             if prefer_sub and has_sub:
                 has_alt_account = any(
                     r.cost_mode == CostMode.SUBSCRIPTION_QUOTA and r.account_id not in avoid_accs
-                    for r in eligible
+                    for r, _, _ in qualified
                 )
             else:
-                has_alt_account = any(r.account_id not in avoid_accs for r in eligible)
+                has_alt_account = any(r.account_id not in avoid_accs for r, _, _ in qualified)
 
         ranked: list[RankedRoute] = []
-        for r in eligible:
+        for r, eff_tier, is_exempt in qualified:
             s_cap = self._score_capability(r, stage)
             s_strat = self._score_strategy(r, stage, strategy)
             s_pref = self._score_preference(r)
-            s_hist = self.state_db.get_smoothed_win_rate(r.route_id, task_category=task_category)
+            s_hist = win_rates.get(r.route_id, 0.5)
+            s_tier = self._score_preferred_tier(r, stage)
 
             single_family_fallback = False
             if enforce_div:
@@ -215,9 +608,7 @@ class SmartSelector:
                 s_div = 1.0
 
             account_spread = -6.0 if (has_alt_account and r.account_id in avoid_accs) else 0.0
-            quota_affinity = self._score_quota_affinity(
-                r, stage, strategy, has_non_scarce_diverse=has_non_scarce_diverse
-            )
+            quota_affinity = self._score_quota_affinity(r, eff_tier, stage, scarce_exempted=is_exempt)
             role_chain_bonus = self._score_role_chain(r, stage)
 
             total = (
@@ -226,6 +617,7 @@ class SmartSelector:
                 + 20.0 * s_div
                 + 10.0 * s_pref
                 + 5.0 * s_hist
+                + s_tier
                 + account_spread
                 + quota_affinity
                 + role_chain_bonus
@@ -240,18 +632,21 @@ class SmartSelector:
                         "diversity": round(20.0 * s_div, 2),
                         "preference": round(10.0 * s_pref, 2),
                         "history": round(5.0 * s_hist, 2),
+                        "preferred_tier": round(s_tier, 2),
                         "account_spread": account_spread,
                         "quota_affinity": quota_affinity,
                         "role_chain": role_chain_bonus,
                     },
                     single_family_fallback=single_family_fallback,
+                    scarce_exemption=is_exempt,
                 )
             )
 
-        # Hard guarantees:
-        # 1. When cross-family verification is active and diverse routes exist, diverse families outrank same-family.
-        # 2. When prefer_subscription_over_metered is enabled, healthy subscription plans strictly outrank metered APIs
-        #    so zero-marginal-cost subscriptions are exhausted before paid per-token APIs step in as backup.
+        # Deterministic ordering:
+        # 1. Cross-family diverse candidates first when diversity is enforced
+        # 2. Subscription plans strictly ahead of metered APIs when prefer_subscription_over_metered
+        # 3. Higher fixed-weight score
+        # 4. Stable route_id tie-breaker
         ranked.sort(
             key=lambda item: (
                 1 if (enforce_div and has_diverse_candidate and item.route.family not in excluded_set) else 0,
@@ -261,4 +656,35 @@ class SmartSelector:
             ),
             reverse=True,
         )
-        return ranked
+        return SelectionDecision(
+            ranked=ranked,
+            excluded=excluded,
+            requires_confirmation=requires_confirmation,
+            confirmation_reason=confirmation_reason,
+            scarce_exemption_applied=scarce_exemption_applied,
+            deferred_scarce_candidates=tuple(deferred_scarce),
+            deferred_metered_candidates=tuple(deferred_metered),
+        )
+
+    def rank_routes(
+        self,
+        stage: StageRequirement,
+        candidates: Sequence[RouteSpec] | None = None,
+        *,
+        task_category: str = "general",
+        strategy_override: str | None = None,
+        now_dt: datetime | None = None,
+        allow_metered: bool = True,
+        allow_scarce_impl: bool = False,
+        allow_scarce_verify_exemption: bool = True,
+    ) -> list[RankedRoute]:
+        return self.select_routes(
+            stage,
+            candidates=candidates,
+            task_category=task_category,
+            strategy_override=strategy_override,
+            now_dt=now_dt,
+            allow_metered=allow_metered,
+            allow_scarce_impl=allow_scarce_impl,
+            allow_scarce_verify_exemption=allow_scarce_verify_exemption,
+        ).ranked

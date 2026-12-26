@@ -3,22 +3,41 @@
 from __future__ import annotations
 
 import fnmatch
+import functools
 import json
 import os
 import re
 import shutil
 import subprocess
+import threading
 import time
 import tomllib
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from ..config import AccountConfig, GridConfig
-from ..contracts import CostMode, HarnessAdapter, ModelTier, QuotaTier, RouteSpec
+from ..contracts import (
+    CostMode,
+    HarnessAdapter,
+    HysteresisState,
+    ModelTier,
+    QuotaFreshness,
+    QuotaSnapshot,
+    QuotaSource,
+    QuotaTier,
+    RouteSpec,
+)
 from .state_db import StateDB
+
+QUOTA_SOFT_TTL_SECONDS = 180
+QUOTA_HARD_TTL_SECONDS = 900
+QUOTA_HYSTERESIS_DEGRADE_THRESHOLD = 0.20
+QUOTA_HYSTERESIS_RECOVER_THRESHOLD = 0.30
+QUOTA_PROBE_DEFAULT_TIMEOUT = 2.0
 
 
 @dataclass(frozen=True)
@@ -68,11 +87,9 @@ HARNESS_DEFAULT_FAMILY: dict[str, str] = {
 }
 
 
-def load_capability_rules(rules_path: Path | None = None) -> tuple[CapabilityRule, ...]:
-    path = rules_path or (Path(__file__).resolve().parent / "capability_rules.toml")
-    if not path.is_file():
-        return ()
-    data = tomllib.loads(path.read_text(encoding="utf-8"))
+@functools.lru_cache(maxsize=8)
+def _load_capability_rules_cached(resolved_path: str, mtime_ns: int) -> tuple[CapabilityRule, ...]:
+    data = tomllib.loads(Path(resolved_path).read_text(encoding="utf-8"))
     rules: list[CapabilityRule] = []
     for item in data.get("rules", []):
         rules.append(
@@ -84,6 +101,14 @@ def load_capability_rules(rules_path: Path | None = None) -> tuple[CapabilityRul
             )
         )
     return tuple(rules)
+
+
+def load_capability_rules(rules_path: Path | None = None) -> tuple[CapabilityRule, ...]:
+    path = rules_path or (Path(__file__).resolve().parent / "capability_rules.toml")
+    if not path.is_file():
+        return ()
+    st = path.stat()
+    return _load_capability_rules_cached(str(path.resolve()), st.st_mtime_ns)
 
 
 def infer_family(model_name: str, *, fallback_family: str = "generic") -> str:
@@ -247,29 +272,289 @@ def load_cached_official_quota_profiles(state_dir: Path | None) -> dict[str, Any
         return {}
 
 
+def resolve_quota_pool_id(
+    *,
+    harness: str,
+    account_id: str,
+    model_name: str,
+    model_family: str,
+    cost_mode: CostMode,
+) -> str:
+    """Deterministic shared quota pool identifier: {harness}:{account_id}:{pool}."""
+    h_key = harness.strip().lower() or "generic"
+    acc_key = account_id.strip() or "default"
+    if cost_mode == CostMode.METERED_API:
+        return f"{h_key}:{acc_key}:metered"
+    m_fam = model_family.strip().lower()
+    lower = model_name.strip().lower()
+    if h_key == "antigravity":
+        pool = "gemini" if m_fam == "gemini" else "third_party"
+    elif h_key == "grok":
+        pool = "native" if m_fam == "xai" else "third_party"
+    elif h_key == "claude-code":
+        if "opus" in lower:
+            pool = "opus"
+        elif "haiku" in lower:
+            pool = "haiku"
+        else:
+            pool = "sonnet"
+    else:
+        pool = "default"
+    return f"{h_key}:{acc_key}:{pool}"
+
+
+def _parse_iso_utc(ts_str: str | None) -> datetime | None:
+    if not ts_str or not isinstance(ts_str, str):
+        return None
+    raw = ts_str.strip()
+    if not raw:
+        return None
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def compute_quota_freshness(
+    observed_at: str | int | float | None,
+    *,
+    now_dt: datetime | None = None,
+    soft_ttl: int = QUOTA_SOFT_TTL_SECONDS,
+    hard_ttl: int = QUOTA_HARD_TTL_SECONDS,
+) -> tuple[str, str | None]:
+    """Compute freshness ('fresh' | 'stale' | 'unknown') and normalized ISO observed_at."""
+    ref = (now_dt or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    obs_dt: datetime | None = None
+    if isinstance(observed_at, (int, float)):
+        try:
+            obs_dt = datetime.fromtimestamp(float(observed_at), tz=timezone.utc)
+        except (OSError, OverflowError, ValueError):
+            return QuotaFreshness.UNKNOWN.value, None
+    elif isinstance(observed_at, str):
+        obs_dt = _parse_iso_utc(observed_at)
+    if obs_dt is None:
+        return QuotaFreshness.UNKNOWN.value, None
+    age = (ref - obs_dt).total_seconds()
+    # Reject grossly future timestamps (> 5 min clock skew) or hard-expired samples
+    if age < -300 or age > hard_ttl:
+        return QuotaFreshness.UNKNOWN.value, obs_dt.isoformat(timespec="seconds")
+    if age <= soft_ttl:
+        return QuotaFreshness.FRESH.value, obs_dt.isoformat(timespec="seconds")
+    return QuotaFreshness.STALE.value, obs_dt.isoformat(timespec="seconds")
+
+
+def read_cached_live_quota_usage(
+    state_dir: Path | None,
+    *,
+    now_dt: datetime | None = None,
+    hard_ttl: int = QUOTA_HARD_TTL_SECONDS,
+) -> dict[str, dict[str, Any]]:
+    """Pure local cache read (zero subprocess, zero HTTP). Malformed or expired files degrade safely."""
+    if state_dir is None:
+        return {}
+    cache_path = state_dir / "live_quota_usage.json"
+    if not cache_path.is_file():
+        return {}
+    try:
+        cached = json.loads(cache_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(cached, Mapping):
+        return {}
+    updated_at = cached.get("observed_at") or cached.get("updated_at")
+    freshness, obs_iso = compute_quota_freshness(updated_at, now_dt=now_dt, hard_ttl=hard_ttl)
+    snap = cached.get("harnesses")
+    if not isinstance(snap, Mapping):
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for h_name, pools in snap.items():
+        if not isinstance(pools, Mapping):
+            continue
+        h_out: dict[str, Any] = {}
+        for p_key, bucket in pools.items():
+            if not isinstance(bucket, Mapping):
+                continue
+            b_obs = bucket.get("observed_at") or obs_iso or updated_at
+            b_fresh, b_iso = compute_quota_freshness(b_obs, now_dt=now_dt, hard_ttl=hard_ttl)
+            rem = bucket.get("min_remaining")
+            rem_f = max(0.0, min(1.0, float(rem))) if isinstance(rem, (int, float)) else None
+            h_out[str(p_key)] = {
+                "min_remaining": round(rem_f, 4) if rem_f is not None else None,
+                "reset_time": bucket.get("reset_time") if isinstance(bucket.get("reset_time"), str) else None,
+                "models_hint": str(bucket.get("models_hint", ""))[:240],
+                "observed_at": b_iso,
+                "freshness": b_fresh if b_obs is not None else freshness,
+            }
+        if h_out:
+            out[str(h_name)] = h_out
+    return out
+
+
+class AsyncQuotaProbeManager:
+    """Asynchronous background quota probe with per-pool deduplication, timeout, and exponential backoff."""
+
+    def __init__(self, *, base_backoff_seconds: float = 15.0, max_backoff_seconds: float = 300.0) -> None:
+        self._lock = threading.Lock()
+        self._inflight: dict[str, threading.Event] = {}
+        self._failures: dict[str, int] = {}
+        self._next_retry_at: dict[str, float] = {}
+        self._base_backoff = base_backoff_seconds
+        self._max_backoff = max_backoff_seconds
+
+    def is_in_backoff(self, pool_key: str, *, now_mono: float | None = None) -> bool:
+        ref = time.monotonic() if now_mono is None else now_mono
+        with self._lock:
+            return ref < self._next_retry_at.get(pool_key, 0.0)
+
+    def failure_count(self, pool_key: str) -> int:
+        with self._lock:
+            return self._failures.get(pool_key, 0)
+
+    def reset_backoff(self, pool_key: str) -> None:
+        with self._lock:
+            self._failures.pop(pool_key, None)
+            self._next_retry_at.pop(pool_key, None)
+
+    def _run_probe(
+        self,
+        pool_key: str,
+        state_dir: Path | None,
+        probe_fn: Callable[[float], dict[str, dict[str, Any]] | None],
+        timeout: float,
+        done_event: threading.Event,
+    ) -> None:
+        succeeded = False
+        try:
+            result = probe_fn(timeout)
+            if isinstance(result, Mapping) and result:
+                succeeded = True
+                if state_dir is not None:
+                    now_dt = datetime.now(timezone.utc)
+                    payload = {
+                        "updated_at": int(now_dt.timestamp()),
+                        "observed_at": now_dt.isoformat(timespec="seconds"),
+                        "harnesses": {str(k): dict(v) for k, v in result.items() if isinstance(v, Mapping)},
+                    }
+                    cache_path = state_dir / "live_quota_usage.json"
+                    try:
+                        cache_path.parent.mkdir(parents=True, exist_ok=True)
+                        tmp_path = cache_path.with_suffix(".json.tmp")
+                        tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+                        os.replace(tmp_path, cache_path)
+                    except OSError:
+                        pass
+        except Exception:
+            succeeded = False
+        finally:
+            with self._lock:
+                self._inflight.pop(pool_key, None)
+                if succeeded:
+                    self._failures.pop(pool_key, None)
+                    self._next_retry_at.pop(pool_key, None)
+                else:
+                    fails = self._failures.get(pool_key, 0) + 1
+                    self._failures[pool_key] = fails
+                    delay = min(self._max_backoff, self._base_backoff * (2 ** (fails - 1)))
+                    self._next_retry_at[pool_key] = time.monotonic() + delay
+            done_event.set()
+
+    @staticmethod
+    def _default_agy_probe(timeout: float) -> dict[str, dict[str, Any]] | None:
+        agy_bin = shutil.which("agy")
+        if not agy_bin:
+            return None
+        try:
+            proc = subprocess.run(
+                [agy_bin, "usage", "--json"],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                parsed = parse_agy_usage_json(proc.stdout)
+                if parsed:
+                    now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                    for v in parsed.values():
+                        v["observed_at"] = now_iso
+                    return {"antigravity": parsed}
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return None
+
+    def schedule_probe(
+        self,
+        pool_key: str,
+        state_dir: Path | None = None,
+        *,
+        probe_fn: Callable[[float], dict[str, dict[str, Any]] | None] | None = None,
+        timeout: float = QUOTA_PROBE_DEFAULT_TIMEOUT,
+    ) -> bool:
+        """Schedule a non-blocking background probe, deduplicated per pool_key with failure backoff."""
+        now_mono = time.monotonic()
+        with self._lock:
+            if pool_key in self._inflight:
+                return False
+            if now_mono < self._next_retry_at.get(pool_key, 0.0):
+                return False
+            done_event = threading.Event()
+            self._inflight[pool_key] = done_event
+        fn = probe_fn or self._default_agy_probe
+        th = threading.Thread(
+            target=self._run_probe,
+            args=(pool_key, state_dir, fn, timeout, done_event),
+            daemon=True,
+            name=f"hgrid-quota-probe-{pool_key}",
+        )
+        th.start()
+        return True
+
+    def wait_for_pool(self, pool_key: str, timeout: float = 5.0) -> bool:
+        with self._lock:
+            ev = self._inflight.get(pool_key)
+        if ev is None:
+            return True
+        return ev.wait(timeout)
+
+
+GLOBAL_QUOTA_PROBE_MANAGER = AsyncQuotaProbeManager()
+
+
 def probe_live_quota_usage(
     state_dir: Path | None = None,
     *,
-    ttl_seconds: int = 300,
+    ttl_seconds: int = QUOTA_SOFT_TTL_SECONDS,
     allow_exec: bool = True,
-    timeout: float = 9.0,
+    timeout: float = QUOTA_PROBE_DEFAULT_TIMEOUT,
+    now_dt: datetime | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Read cached or zero-token CLI live quota snapshots (e.g. `agy usage --json`)."""
     cache_path = (state_dir / "live_quota_usage.json") if state_dir is not None else None
-    now_ts = int(time.time())
+    ref = (now_dt or datetime.now(timezone.utc)).astimezone(timezone.utc)
     if cache_path is not None and cache_path.is_file():
-        try:
-            cached = json.loads(cache_path.read_text(encoding="utf-8"))
-            if isinstance(cached, Mapping) and (now_ts - int(cached.get("updated_at", 0))) < ttl_seconds:
-                snap = cached.get("harnesses")
-                if isinstance(snap, Mapping):
-                    return {str(k): dict(v) for k, v in snap.items() if isinstance(v, Mapping)}
-        except (OSError, ValueError):
-            pass
+        cached_map = read_cached_live_quota_usage(state_dir, now_dt=ref)
+        if cached_map:
+            # Return immediately if within ttl_seconds or if exec is disallowed
+            if not allow_exec:
+                return cached_map
+            try:
+                raw_obj = json.loads(cache_path.read_text(encoding="utf-8"))
+                obs = raw_obj.get("observed_at") or raw_obj.get("updated_at")
+                freshness, _ = compute_quota_freshness(obs, now_dt=ref, soft_ttl=ttl_seconds)
+                if freshness == QuotaFreshness.FRESH.value:
+                    return cached_map
+            except (OSError, ValueError):
+                pass
     if not allow_exec:
         return {}
     harnesses_usage: dict[str, dict[str, Any]] = {}
     agy_bin = shutil.which("agy")
+    now_iso = ref.isoformat(timespec="seconds")
     if agy_bin:
         try:
             proc = subprocess.run(
@@ -282,19 +567,236 @@ def probe_live_quota_usage(
             if proc.returncode == 0 and proc.stdout:
                 parsed = parse_agy_usage_json(proc.stdout)
                 if parsed:
+                    for v in parsed.values():
+                        v["observed_at"] = now_iso
+                        v["freshness"] = QuotaFreshness.FRESH.value
                     harnesses_usage["antigravity"] = parsed
         except (OSError, subprocess.SubprocessError):
             pass
-    if cache_path is not None:
+    if cache_path is not None and harnesses_usage:
         try:
             cache_path.parent.mkdir(parents=True, exist_ok=True)
-            cache_path.write_text(
-                json.dumps({"updated_at": now_ts, "harnesses": harnesses_usage}, ensure_ascii=False, indent=2),
+            tmp_path = cache_path.with_suffix(".json.tmp")
+            tmp_path.write_text(
+                json.dumps(
+                    {
+                        "updated_at": int(ref.timestamp()),
+                        "observed_at": now_iso,
+                        "harnesses": harnesses_usage,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                ),
                 encoding="utf-8",
             )
+            os.replace(tmp_path, cache_path)
         except OSError:
             pass
     return harnesses_usage
+
+
+def resolve_static_quota_tier(
+    *,
+    harness: str,
+    account_family: str,
+    model_name: str,
+    model_family: str,
+    model_tier: ModelTier,
+    cost_mode: CostMode,
+    official_profiles: Mapping[str, Any] | None = None,
+    user_overrides: Mapping[str, str] | None = None,
+) -> tuple[QuotaTier, str]:
+    """Determine baseline static quota tier + source ('user_override' | 'static_rule')."""
+    if cost_mode == CostMode.METERED_API:
+        return QuotaTier.STANDARD, QuotaSource.STATIC_RULE.value
+
+    # User static tier override (account-level model_quotas). Never overrides cooldown/exhaustion/auth.
+    if user_overrides:
+        lower_model = model_name.strip().lower()
+        for pat, tier_str in user_overrides.items():
+            pat_l = str(pat).strip().lower()
+            if pat_l == lower_model or (pat_l != "*" and fnmatch.fnmatch(lower_model, pat_l)):
+                if str(tier_str).strip().lower() in {"abundant", "standard", "scarce"}:
+                    return QuotaTier(str(tier_str).strip().lower()), QuotaSource.USER_OVERRIDE.value
+        if "*" in user_overrides:
+            val = str(user_overrides["*"]).strip().lower()
+            if val in {"abundant", "standard", "scarce"}:
+                return QuotaTier(val), QuotaSource.USER_OVERRIDE.value
+
+    h_key = harness.strip().lower()
+    if h_key == "mock":
+        return QuotaTier.STANDARD, QuotaSource.STATIC_RULE.value
+
+    native_fam = HARNESS_DEFAULT_FAMILY.get(h_key) or account_family.strip().lower() or "generic"
+    m_fam = model_family.strip().lower()
+    lower = model_name.strip().lower()
+
+    doc_prof = (official_profiles or {}).get(h_key)
+    if isinstance(doc_prof, Mapping):
+        scarce_fams = {str(x).lower() for x in (doc_prof.get("partner_scarce_families") or ())}
+        abundant_fams = {str(x).lower() for x in (doc_prof.get("native_abundant_families") or ())}
+        if m_fam in scarce_fams:
+            return QuotaTier.SCARCE, QuotaSource.STATIC_RULE.value
+        if m_fam in abundant_fams:
+            return QuotaTier.ABUNDANT, QuotaSource.STATIC_RULE.value
+        return QuotaTier.STANDARD, QuotaSource.STATIC_RULE.value
+
+    if native_fam not in {"generic", ""} and m_fam not in {"generic", ""} and m_fam != native_fam:
+        return QuotaTier.SCARCE, QuotaSource.STATIC_RULE.value
+    if h_key in {"antigravity", "grok"}:
+        return QuotaTier.ABUNDANT, QuotaSource.STATIC_RULE.value
+    if h_key == "codex" or native_fam == "openai":
+        if model_tier == ModelTier.ECONOMY_FAST or any(tok in lower for tok in ("-sol", "-mini", "-luna", "fast")):
+            return QuotaTier.ABUNDANT, QuotaSource.STATIC_RULE.value
+        return QuotaTier.STANDARD, QuotaSource.STATIC_RULE.value
+    if h_key == "claude-code" or native_fam == "anthropic":
+        if "opus" in lower:
+            return QuotaTier.SCARCE, QuotaSource.STATIC_RULE.value
+        if model_tier == ModelTier.ECONOMY_FAST or "haiku" in lower:
+            return QuotaTier.ABUNDANT, QuotaSource.STATIC_RULE.value
+        return QuotaTier.STANDARD, QuotaSource.STATIC_RULE.value
+    return (
+        (QuotaTier.ABUNDANT if model_tier == ModelTier.ECONOMY_FAST else QuotaTier.STANDARD),
+        QuotaSource.STATIC_RULE.value,
+    )
+
+
+def evaluate_quota_snapshot(
+    *,
+    quota_pool_id: str,
+    static_tier: QuotaTier,
+    static_source: str,
+    cost_mode: CostMode,
+    live_bucket: Mapping[str, Any] | None = None,
+    prior_pool_state: Mapping[str, Any] | None = None,
+    active_cooldown: Mapping[str, Any] | None = None,
+    now_dt: datetime | None = None,
+) -> QuotaSnapshot:
+    """Evaluate effective QuotaSnapshot with soft/hard TTL, hysteresis (20%/30%), and exhaustion/cooldown protection."""
+    ref = (now_dt or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    cooldown_until = str(active_cooldown["reset_at"]) if active_cooldown and active_cooldown.get("reset_at") else None
+
+    if cost_mode == CostMode.METERED_API:
+        return QuotaSnapshot(
+            quota_pool_id=quota_pool_id,
+            quota_tier=QuotaTier.STANDARD,
+            static_tier=QuotaTier.STANDARD,
+            quota_source=QuotaSource.STATIC_RULE.value,
+            freshness=QuotaFreshness.UNKNOWN.value,
+            cooldown_until=cooldown_until,
+        )
+
+    prior_hyst = str((prior_pool_state or {}).get("hysteresis_state") or HysteresisState.NORMAL.value)
+    prior_exhausted = bool((prior_pool_state or {}).get("exhausted", False))
+    prior_reset = (prior_pool_state or {}).get("reset_at")
+    prior_reset_dt = _parse_iso_utc(prior_reset if isinstance(prior_reset, str) else None)
+    prior_exhausted_active = bool(prior_exhausted and (prior_reset_dt is None or prior_reset_dt > ref))
+
+    # Extract live bucket fields
+    rem_raw = live_bucket.get("min_remaining") if isinstance(live_bucket, Mapping) else None
+    rem: float | None = max(0.0, min(1.0, float(rem_raw))) if isinstance(rem_raw, (int, float)) else None
+    reset_at = live_bucket.get("reset_time") if isinstance(live_bucket, Mapping) and isinstance(live_bucket.get("reset_time"), str) else None
+    obs_raw = live_bucket.get("observed_at") if isinstance(live_bucket, Mapping) else None
+    if isinstance(live_bucket, Mapping) and live_bucket.get("freshness") in {
+        QuotaFreshness.FRESH.value,
+        QuotaFreshness.STALE.value,
+        QuotaFreshness.UNKNOWN.value,
+    } and obs_raw is None:
+        freshness = str(live_bucket["freshness"])
+        obs_iso = None
+    elif obs_raw is not None:
+        freshness, obs_iso = compute_quota_freshness(obs_raw, now_dt=ref)
+    elif rem is not None:
+        # Caller passed synthetic live_quota dict without observed_at (e.g. direct unit test)
+        freshness = QuotaFreshness.FRESH.value
+        obs_iso = ref.isoformat(timespec="seconds")
+    else:
+        freshness = QuotaFreshness.UNKNOWN.value
+        obs_iso = None
+
+    effective_tier = static_tier
+    effective_source = static_source
+    hyst_state = HysteresisState.NORMAL.value
+    exhausted = False
+    degrade_reason: str | None = None
+
+    if freshness == QuotaFreshness.FRESH.value and rem is not None:
+        effective_source = QuotaSource.LIVE_PROBE.value if static_source != QuotaSource.USER_OVERRIDE.value else static_source
+        if rem <= 0.0:
+            exhausted = True
+            hyst_state = HysteresisState.EXHAUSTED.value
+            effective_tier = QuotaTier.SCARCE
+            degrade_reason = "quota_exhausted"
+        elif rem < QUOTA_HYSTERESIS_DEGRADE_THRESHOLD:
+            hyst_state = HysteresisState.DEGRADED.value
+            effective_tier = QuotaTier.SCARCE
+            degrade_reason = "quota_below_20pct"
+        elif rem > QUOTA_HYSTERESIS_RECOVER_THRESHOLD:
+            hyst_state = HysteresisState.NORMAL.value
+            effective_tier = static_tier
+        else:
+            # Hysteresis deadband [20%, 30%]: preserve prior degraded/normal state
+            if prior_hyst in {HysteresisState.DEGRADED.value, HysteresisState.EXHAUSTED.value}:
+                hyst_state = HysteresisState.DEGRADED.value
+                effective_tier = QuotaTier.SCARCE
+                degrade_reason = "hysteresis_hold_degraded"
+            else:
+                hyst_state = HysteresisState.NORMAL.value
+                effective_tier = static_tier
+    elif freshness == QuotaFreshness.STALE.value:
+        # Stale data may ONLY conservatively degrade or maintain prior degradation/exhaustion — NEVER upgrade!
+        if (rem is not None and rem <= 0.0) or prior_exhausted_active:
+            exhausted = True
+            hyst_state = HysteresisState.EXHAUSTED.value
+            effective_tier = QuotaTier.SCARCE
+            degrade_reason = "stale_quota_exhausted"
+        elif (rem is not None and rem < QUOTA_HYSTERESIS_DEGRADE_THRESHOLD) or prior_hyst in {
+            HysteresisState.DEGRADED.value,
+            HysteresisState.EXHAUSTED.value,
+        }:
+            hyst_state = HysteresisState.DEGRADED.value
+            effective_tier = QuotaTier.SCARCE
+            degrade_reason = "stale_conservative_degrade"
+        else:
+            hyst_state = HysteresisState.NORMAL.value
+            effective_tier = static_tier
+            degrade_reason = "stale_fallback_static"
+    else:
+        # UNKNOWN (expired > 900s, missing, malformed, probe error):
+        # Fall back to static tier, NEVER clearing active known exhaustion or active cooldown!
+        rem = None
+        if prior_exhausted_active:
+            exhausted = True
+            hyst_state = HysteresisState.EXHAUSTED.value
+            effective_tier = QuotaTier.SCARCE
+            reset_at = reset_at or (str(prior_reset) if prior_reset else None)
+            degrade_reason = "preserved_known_exhaustion"
+        elif prior_hyst == HysteresisState.DEGRADED.value and active_cooldown is not None:
+            hyst_state = HysteresisState.DEGRADED.value
+            effective_tier = QuotaTier.SCARCE
+            degrade_reason = "preserved_active_cooldown"
+        else:
+            hyst_state = HysteresisState.NORMAL.value
+            effective_tier = static_tier
+            effective_source = static_source
+
+    if active_cooldown is not None and not degrade_reason:
+        degrade_reason = "active_cooldown"
+
+    return QuotaSnapshot(
+        quota_pool_id=quota_pool_id,
+        quota_tier=effective_tier,
+        static_tier=static_tier,
+        quota_source=effective_source,
+        remaining_fraction=rem,
+        observed_at=obs_iso,
+        freshness=freshness,
+        reset_at=reset_at,
+        cooldown_until=cooldown_until,
+        exhausted=exhausted,
+        hysteresis_state=hyst_state,
+        degrade_reason=degrade_reason,
+    )
 
 
 def infer_quota_tier(
@@ -307,68 +809,51 @@ def infer_quota_tier(
     cost_mode: CostMode,
     official_profiles: Mapping[str, Any] | None = None,
     live_quota: Mapping[str, Mapping[str, Any]] | None = None,
+    user_overrides: Mapping[str, str] | None = None,
+    prior_pool_state: Mapping[str, Any] | None = None,
+    active_cooldown: Mapping[str, Any] | None = None,
+    now_dt: datetime | None = None,
 ) -> QuotaTier:
-    """Auto-sense a subscription model's quota abundance tier from channel affinity,
-    official documentation rules, and live CLI quota telemetry.
+    """Auto-sense a subscription model's effective quota tier using static affinity, user overrides,
+    freshness-checked live quota, and 20%/30% hysteresis.
     """
-    if cost_mode == CostMode.METERED_API:
-        return QuotaTier.STANDARD
+    static_tier, static_source = resolve_static_quota_tier(
+        harness=harness,
+        account_family=account_family,
+        model_name=model_name,
+        model_family=model_family,
+        model_tier=model_tier,
+        cost_mode=cost_mode,
+        official_profiles=official_profiles,
+        user_overrides=user_overrides,
+    )
     h_key = harness.strip().lower()
-    if h_key == "mock":
-        return QuotaTier.STANDARD
-
-    native_fam = HARNESS_DEFAULT_FAMILY.get(h_key) or account_family.strip().lower() or "generic"
     m_fam = model_family.strip().lower()
-    lower = model_name.strip().lower()
-
-    # 1. Official doc profile overrides if synced
-    doc_prof = (official_profiles or {}).get(h_key)
-    if isinstance(doc_prof, Mapping):
-        scarce_fams = {str(x).lower() for x in (doc_prof.get("partner_scarce_families") or ())}
-        abundant_fams = {str(x).lower() for x in (doc_prof.get("native_abundant_families") or ())}
-        if m_fam in scarce_fams:
-            base = QuotaTier.SCARCE
-        elif m_fam in abundant_fams:
-            base = QuotaTier.ABUNDANT
-        else:
-            base = QuotaTier.STANDARD
-    # 2. Built-in channel-native affinity & official subscription structure baseline
-    elif native_fam not in {"generic", ""} and m_fam not in {"generic", ""} and m_fam != native_fam:
-        # Cross-provider partner models inside a host subscription (e.g. Claude inside Google AI Pro / Grok)
-        # draw from separate, tighter sub-allocated partner pools.
-        base = QuotaTier.SCARCE
-    elif h_key in {"antigravity", "grok"}:
-        # Native Gemini on Antigravity (Google AI Pro/Ultra) & native Grok on Grok Build are primary workhorses.
-        base = QuotaTier.ABUNDANT
-    elif h_key == "codex" or native_fam == "openai":
-        if model_tier == ModelTier.ECONOMY_FAST or any(tok in lower for tok in ("-sol", "-mini", "-luna", "fast")):
-            base = QuotaTier.ABUNDANT
-        else:
-            base = QuotaTier.STANDARD
-    elif h_key == "claude-code" or native_fam == "anthropic":
-        if "opus" in lower:
-            base = QuotaTier.SCARCE
-        elif model_tier == ModelTier.ECONOMY_FAST or "haiku" in lower:
-            base = QuotaTier.ABUNDANT
-        else:
-            base = QuotaTier.STANDARD
-    else:
-        base = QuotaTier.ABUNDANT if model_tier == ModelTier.ECONOMY_FAST else QuotaTier.STANDARD
-
-    # 3. Live CLI quota telemetry adjustment (e.g. `agy usage --json` remaining_fraction)
+    live_bucket: Mapping[str, Any] | None = None
     h_live = (live_quota or {}).get(h_key)
     if isinstance(h_live, Mapping) and h_key == "antigravity":
         pool_key = "gemini" if m_fam == "gemini" else "third_party"
-        bucket = h_live.get(pool_key)
-        if isinstance(bucket, Mapping):
-            rem = bucket.get("min_remaining")
-            if isinstance(rem, (int, float)):
-                if rem < 0.15:
-                    return QuotaTier.SCARCE
-                if rem < 0.30 and base == QuotaTier.ABUNDANT:
-                    return QuotaTier.STANDARD
-
-    return base
+        b = h_live.get(pool_key)
+        if isinstance(b, Mapping):
+            live_bucket = b
+    pool_id = resolve_quota_pool_id(
+        harness=harness,
+        account_id=account_family or h_key,
+        model_name=model_name,
+        model_family=model_family,
+        cost_mode=cost_mode,
+    )
+    snap = evaluate_quota_snapshot(
+        quota_pool_id=pool_id,
+        static_tier=static_tier,
+        static_source=static_source,
+        cost_mode=cost_mode,
+        live_bucket=live_bucket,
+        prior_pool_state=prior_pool_state,
+        active_cooldown=active_cooldown,
+        now_dt=now_dt,
+    )
+    return snap.quota_tier
 
 
 def _sanitize_home(path_str: str) -> str:
@@ -564,6 +1049,10 @@ def build_routes_from_config(
     node: str = "local",
     official_profiles: Mapping[str, Any] | None = None,
     live_quota: Mapping[str, Mapping[str, Any]] | None = None,
+    prior_pool_states: Mapping[str, Mapping[str, Any]] | None = None,
+    active_pool_cooldowns: Mapping[str, Mapping[str, Any]] | None = None,
+    now_dt: datetime | None = None,
+    snapshot_collector: dict[str, QuotaSnapshot] | None = None,
 ) -> list[RouteSpec]:
     """Generate dynamic RouteSpec entries from configured accounts + auto-discovered harnesses."""
     active_rules = rules if rules is not None else load_capability_rules()
@@ -573,6 +1062,75 @@ def build_routes_from_config(
 
     routes: dict[str, RouteSpec] = {}
     covered_harnesses: set[str] = set()
+
+    def _build_route(
+        *,
+        harness: str,
+        account_id: str,
+        account_family: str,
+        model: str,
+        cost_mode: CostMode,
+        source: str,
+        usable: bool,
+        user_overrides: Mapping[str, str] | None,
+    ) -> RouteSpec:
+        fam, tier, caps = profile_model(model, account_family=account_family, rules=active_rules)
+        pool_id = resolve_quota_pool_id(
+            harness=harness,
+            account_id=account_id,
+            model_name=model,
+            model_family=fam,
+            cost_mode=cost_mode,
+        )
+        static_tier, static_source = resolve_static_quota_tier(
+            harness=harness,
+            account_family=account_family,
+            model_name=model,
+            model_family=fam,
+            model_tier=tier,
+            cost_mode=cost_mode,
+            official_profiles=official_profiles,
+            user_overrides=user_overrides,
+        )
+        h_key = harness.strip().lower()
+        live_bucket: Mapping[str, Any] | None = None
+        h_live = (live_quota or {}).get(h_key)
+        if isinstance(h_live, Mapping) and h_key == "antigravity":
+            pool_key = "gemini" if fam == "gemini" else "third_party"
+            b = h_live.get(pool_key)
+            if isinstance(b, Mapping):
+                live_bucket = b
+        snap = evaluate_quota_snapshot(
+            quota_pool_id=pool_id,
+            static_tier=static_tier,
+            static_source=static_source,
+            cost_mode=cost_mode,
+            live_bucket=live_bucket,
+            prior_pool_state=(prior_pool_states or {}).get(pool_id),
+            active_cooldown=(active_pool_cooldowns or {}).get(pool_id),
+            now_dt=now_dt,
+        )
+        if snapshot_collector is not None:
+            snapshot_collector[pool_id] = snap
+        return RouteSpec(
+            node=node,
+            harness=harness,
+            account_id=account_id,
+            family=fam,
+            model=model,
+            tier=tier,
+            capabilities=caps,
+            cost_mode=cost_mode,
+            source=source,
+            usable=usable,
+            quota_tier=snap.quota_tier,
+            quota_pool_id=snap.quota_pool_id,
+            quota_source=snap.quota_source,
+            quota_freshness=snap.freshness,
+            remaining_fraction=snap.remaining_fraction,
+            quota_observed_at=snap.observed_at,
+            quota_reset_at=snap.reset_at,
+        )
 
     # 1. Accounts declared in config
     for acc_id, acc in config.accounts.items():
@@ -589,29 +1147,15 @@ def build_routes_from_config(
         else:
             models = acc.models or tuple(harness_info.get("models") or DEFAULT_HARNESS_MODELS.get(acc.harness, ("default",)))
         for model in models:
-            fam, tier, caps = profile_model(model, account_family=acc.family, rules=active_rules)
-            q_tier = infer_quota_tier(
-                harness=acc.harness,
-                account_family=acc.family,
-                model_name=model,
-                model_family=fam,
-                model_tier=tier,
-                cost_mode=cost_mode,
-                official_profiles=official_profiles,
-                live_quota=live_quota,
-            )
-            spec = RouteSpec(
-                node=node,
+            spec = _build_route(
                 harness=acc.harness,
                 account_id=acc_id,
-                family=fam,
+                account_family=acc.family,
                 model=model,
-                tier=tier,
-                capabilities=caps,
                 cost_mode=cost_mode,
                 source="configured",
                 usable=bool(installed),
-                quota_tier=q_tier,
+                user_overrides=acc.model_quotas,
             )
             routes[spec.route_id] = spec
 
@@ -627,29 +1171,15 @@ def build_routes_from_config(
             else:
                 models = tuple(info.get("models") or DEFAULT_HARNESS_MODELS.get(harness_name, ("default",)))
             for model in models:
-                fam, tier, caps = profile_model(model, account_family=default_fam, rules=active_rules)
-                q_tier = infer_quota_tier(
-                    harness=harness_name,
-                    account_family=default_fam,
-                    model_name=model,
-                    model_family=fam,
-                    model_tier=tier,
-                    cost_mode=CostMode.SUBSCRIPTION_QUOTA,
-                    official_profiles=official_profiles,
-                    live_quota=live_quota,
-                )
-                spec = RouteSpec(
-                    node=node,
+                spec = _build_route(
                     harness=harness_name,
                     account_id=acc_id,
-                    family=fam,
+                    account_family=default_fam,
                     model=model,
-                    tier=tier,
-                    capabilities=caps,
                     cost_mode=CostMode.SUBSCRIPTION_QUOTA,
                     source="auto_discovered",
                     usable=True,
-                    quota_tier=q_tier,
+                    user_overrides=None,
                 )
                 routes[spec.route_id] = spec
 
@@ -661,25 +1191,56 @@ def sync_discovered_routes(
     state_db: StateDB,
     *,
     probe_report: Mapping[str, Mapping[str, Any]] | None = None,
+    allow_live_exec: bool = False,
+    trigger_async_probe: bool = False,
+    now_dt: datetime | None = None,
+    out_snapshot: dict[str, Any] | None = None,
 ) -> list[RouteSpec]:
+    """Synchronize routes using local cache/SQLite; never blocks card popups with CLI/HTTP calls."""
     official_profiles = load_cached_official_quota_profiles(state_db.state_dir)
-    live_quota = probe_live_quota_usage(
-        state_db.state_dir,
-        allow_exec=bool(config.routing.auto_discover_harnesses and probe_report is None),
-    )
+    if allow_live_exec:
+        live_quota = probe_live_quota_usage(
+            state_db.state_dir,
+            allow_exec=True,
+            now_dt=now_dt,
+        )
+    else:
+        live_quota = read_cached_live_quota_usage(state_db.state_dir, now_dt=now_dt)
+        if trigger_async_probe and config.routing.auto_discover_harnesses:
+            # Schedule non-blocking background refresh if antigravity cache is missing or stale
+            agy_live = live_quota.get("antigravity") or {}
+            needs_refresh = not agy_live or any(
+                b.get("freshness") != QuotaFreshness.FRESH.value for b in agy_live.values()
+            )
+            if needs_refresh:
+                GLOBAL_QUOTA_PROBE_MANAGER.schedule_probe("antigravity", state_db.state_dir)
+
+    snap_before = state_db.get_routing_snapshot(now_dt=now_dt, only_usable=True)
+    prior_pool_states = snap_before["pool_states"]
+    existing_routes = snap_before["routes"]
+    active_pool_cooldowns: dict[str, dict[str, Any]] = {}
+    for pool_id in prior_pool_states:
+        cd = snap_before["cooldowns"].get(f"pool:{pool_id}")
+        if cd:
+            active_pool_cooldowns[pool_id] = cd
+
+    snapshots: dict[str, QuotaSnapshot] = {}
     routes = build_routes_from_config(
         config,
         probe_report=probe_report,
         official_profiles=official_profiles,
         live_quota=live_quota,
+        prior_pool_states=prior_pool_states,
+        active_pool_cooldowns=active_pool_cooldowns,
+        now_dt=now_dt,
+        snapshot_collector=snapshots,
     )
     active_ids = {r.route_id for r in routes}
-    for route in routes:
-        state_db.upsert_route(route)
+    stale_updates: list[RouteSpec] = []
     # Mark stale non-mock routes (e.g. removed or disabled accounts) as unusable
-    for existing in state_db.list_routes():
+    for existing in existing_routes:
         if existing.harness != "mock" and existing.usable and existing.route_id not in active_ids:
-            state_db.upsert_route(
+            stale_updates.append(
                 RouteSpec(
                     node=existing.node,
                     harness=existing.harness,
@@ -692,6 +1253,103 @@ def sync_discovered_routes(
                     source=existing.source,
                     usable=False,
                     quota_tier=existing.quota_tier,
+                    quota_pool_id=existing.quota_pool_id,
+                    quota_source=existing.quota_source,
+                    quota_freshness=existing.quota_freshness,
+                    remaining_fraction=existing.remaining_fraction,
+                    quota_observed_at=existing.quota_observed_at,
+                    quota_reset_at=existing.quota_reset_at,
                 )
             )
+    ts = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    pool_state_rows = [
+        (
+            pool_id,
+            snap.hysteresis_state,
+            snap.remaining_fraction,
+            snap.observed_at,
+            snap.reset_at,
+            1 if snap.exhausted else 0,
+            snap.quota_source,
+            snap.degrade_reason,
+            ts,
+        )
+        for pool_id, snap in snapshots.items()
+        if snap.freshness != QuotaFreshness.UNKNOWN.value or snap.exhausted
+    ]
+    pool_cooldown_rows = [
+        (
+            f"pool:{pool_id}",
+            "quota_exhausted",
+            snap.degrade_reason or "quota_exhausted",
+            ts,
+            snap.reset_at or ts,
+        )
+        for pool_id, snap in snapshots.items()
+        if snap.exhausted
+    ]
+    existing_by_id = {r.route_id: r for r in existing_routes}
+    changed_routes = [r for r in routes if existing_by_id.get(r.route_id) != r]
+    changed_pool_rows = []
+    for row_tuple in pool_state_rows:
+        pid = row_tuple[0]
+        prev = prior_pool_states.get(pid)
+        if (
+            prev is None
+            or prev.get("hysteresis_state") != row_tuple[1]
+            or prev.get("remaining_fraction") != row_tuple[2]
+            or prev.get("observed_at") != row_tuple[3]
+            or prev.get("reset_at") != row_tuple[4]
+            or bool(prev.get("exhausted")) != bool(row_tuple[5])
+            or prev.get("quota_source") != row_tuple[6]
+            or prev.get("degrade_reason") != row_tuple[7]
+        ):
+            changed_pool_rows.append(row_tuple)
+    changed_cd_rows = [
+        cd_row for cd_row in pool_cooldown_rows if cd_row[0] not in snap_before["cooldowns"]
+    ]
+    if changed_routes or stale_updates or changed_pool_rows or changed_cd_rows:
+        state_db.sync_routes_and_pools_batch(
+            routes=[*changed_routes, *stale_updates],
+            pool_state_rows=changed_pool_rows,
+            pool_cooldown_rows=changed_cd_rows,
+        )
+    if out_snapshot is not None:
+        merged_routes: dict[str, RouteSpec] = {
+            r.route_id: r for r in existing_routes if r.harness == "mock" and r.usable
+        }
+        for r in routes:
+            if r.usable:
+                merged_routes[r.route_id] = r
+        merged_pool_states = dict(prior_pool_states)
+        for row_tuple in pool_state_rows:
+            merged_pool_states[row_tuple[0]] = {
+                "quota_pool_id": row_tuple[0],
+                "hysteresis_state": row_tuple[1],
+                "remaining_fraction": row_tuple[2],
+                "observed_at": row_tuple[3],
+                "reset_at": row_tuple[4],
+                "exhausted": bool(row_tuple[5]),
+                "quota_source": row_tuple[6],
+                "degrade_reason": row_tuple[7],
+                "updated_at": row_tuple[8],
+            }
+        merged_cooldowns = dict(snap_before["cooldowns"])
+        for cd_row in pool_cooldown_rows:
+            merged_cooldowns[cd_row[0]] = {
+                "scope_key": cd_row[0],
+                "failure_class": cd_row[1],
+                "reason": cd_row[2],
+                "blocked_at": cd_row[3],
+                "reset_at": cd_row[4],
+            }
+        out_snapshot.update(
+            {
+                "routes": sorted(merged_routes.values(), key=lambda x: x.route_id),
+                "pool_states": merged_pool_states,
+                "cooldowns": merged_cooldowns,
+                "win_rates": snap_before["win_rates"],
+                "daily_spend": snap_before["daily_spend"],
+            }
+        )
     return routes

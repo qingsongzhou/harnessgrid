@@ -1512,8 +1512,34 @@
       action();
       render();
     }
-    window._mode = (mode,parallel=false)=>{
-      if(flowPlan.mode===mode && flowPlan.parallel===parallel) return;
+    window._mode = async (mode,parallel=false)=>{
+      if(!flowPlan || (flowPlan.mode===mode && flowPlan.parallel===parallel)) return;
+      if(state.planExecuting) return;
+      const planId = state.data?.plan_id;
+      if(planId && bridge && typeof bridge.callTool === "function" && bridge.initialized) {
+        try {
+          const recomputed = await bridge.callTool("hgrid_ui_open_console", {
+            recompute_plan_id: planId,
+            workflow_mode: mode,
+            parallel: Boolean(parallel),
+          });
+          if(recomputed && recomputed.ok && recomputed.plan_id === planId) {
+            historyStack.push(cloneFlow(flowPlan));
+            if(historyStack.length>60) historyStack.shift();
+            editing = null;
+            state.data = Object.assign({}, state.data, recomputed);
+            flowPlan = preset(recomputed.workflow_mode || mode, Boolean(recomputed.parallel ?? parallel), recomputed);
+            render();
+            showToast(localText(
+              `已切换至${mode==="council"?"并行决策":mode==="relay"?"接力实现":"自定义"}并重算排班（v${recomputed.plan_revision || 1}）`,
+              `Switched to ${mode} and recomputed roster (v${recomputed.plan_revision || 1})`
+            ));
+            return;
+          }
+        } catch (_) {
+          // Fall back to local preset if host bridge cannot recompute
+        }
+      }
       changeFlow(()=>flowPlan=preset(mode,parallel));
     };
     window._undoFlow = ()=>{editing=null; flowPlan=historyStack.pop(); render(); showToast(localText("已恢复上一次配置","Restored"));};
@@ -1627,12 +1653,28 @@
       }
       return full;
     }
+    function _quotaMetaText(m) {
+      if (!m) return "";
+      const parts = [];
+      if (m.quota_tier === "abundant") parts.push(localText("主力充沛", "Abundant"));
+      else if (m.quota_tier === "scarce") parts.push(localText("稀缺配额", "Scarce"));
+      else parts.push(localText("常规配额", "Standard"));
+      if (m.quota_source === "live_probe") parts.push(localText("实时探针", "Live"));
+      else if (m.quota_source === "user_override") parts.push(localText("静态覆盖", "Override"));
+      else parts.push(localText("静态规则", "Static"));
+      if (m.quota_freshness === "fresh") parts.push(localText("新鲜", "fresh"));
+      else if (m.quota_freshness === "stale") parts.push(localText("偏旧", "stale"));
+      else parts.push(localText("未知", "unknown"));
+      if (typeof m.remaining_fraction === "number") {
+        parts.push(Math.round(m.remaining_fraction * 100) + "%");
+      }
+      return parts.join(" · ");
+    }
     function _modelOptionLabel(m) {
       const base = _modelDisplay(m);
       if (!m) return base;
-      if (m.quota_tier === "scarce") return base + " (" + localText("稀缺配额", "Scarce quota") + ")";
-      if (m.quota_tier === "abundant") return base + " (" + localText("主力充沛", "Abundant") + ")";
-      return base;
+      const meta = _quotaMetaText(m);
+      return meta ? `${base} (${meta})` : base;
     }
     function routePicker(id,i) {
       const current=routeFor(id), key=_channelKey(current);
@@ -1673,8 +1715,15 @@
       const p=flowPlan, council=p.mode==="council", custom=p.mode==="custom", count=p.items.length, L=localText;
       const toggle=(text,active,action)=>`<button aria-pressed="${active}" onclick="${action}">${text}</button>`;
       const invalid=!count||p.items.some(s=>!routeFor(s.ids[0])||s.ids.some(id=>!routeFor(id)));
+      const revBadge = d.plan_revision ? ` · v${Number(d.plan_revision)}` : "";
+      const taskBadge = d.task_id ? ` · ${d.task_id}` : "";
+      const pruningEntries = d.recommendation && d.recommendation.pruning_reasons
+        ? Object.entries(d.recommendation.pruning_reasons) : [];
+      const riskNotices = Array.isArray(d.risk_notices) ? d.risk_notices : [];
       return `<div class="shell-card"><div class="card v8"><div class="pad">
-        <header class="line"><b>HarnessGrid</b>${renderLangButton()}</header>
+        <header class="line"><b>HarnessGrid<span class="mono" style="font-size:11px;font-weight:400;color:var(--text-muted);">${esc(taskBadge + revBadge)}</span></b>${renderLangButton()}</header>
+        ${d.goal ? `<div class="council-notice" style="background:var(--bg-subtle);border-color:var(--border-hairline);margin:4px 0 8px;"><strong style="font-size:11.5px;color:var(--text-secondary);">${L("任务目标","Goal")}：</strong><span>${esc(d.goal)}</span></div>` : ""}
+        ${riskNotices.map(msg => `<div class="council-notice">⚠ ${esc(msg)}</div>`).join("")}
         <fieldset ${state.planExecuting?"disabled":""}>
         <div class="line modes">${toggle(L("并行决策","Council"),council,"_mode('council')")}
         ${toggle(L("接力实现","Relay"),p.mode==="relay","_mode('relay')")}
@@ -1689,15 +1738,18 @@
         ${p.parallel&&!council&&count===2?`<button onclick="changeFlow(()=>flowPlan.items.pop())">${L("保留一个模型","Keep one")}</button>`:""}
         ${historyStack.length?`<button onclick="_undoFlow()">↶ ${L("撤销","Undo")}</button>`:""}</div>
         ${custom&&library().length?`<div class="line">${L("我的流程","My workflows")} ${library().map((f,i)=>`<button onclick="_loadFlow(${i})">${esc(f.title)}</button>`).join("")}</div>`:""}
-        ${d.recommendation&&(p.mode===d.recommendation.mode)?`<small style="display:block;color:var(--accent);font-weight:500;">✦ ${esc(L(d.recommendation.summary_zh||"",d.recommendation.summary_en||""))}</small>`:""}
+        ${d.recommendation&&(p.mode===d.recommendation.mode)?`<small style="display:block;color:var(--accent);font-weight:500;">✦ ${esc(L(d.recommendation.summary_zh||"",d.recommendation.summary_en||""))}${d.recommendation.confidence_level ? ` (${L("置信度","Confidence")}: ${esc(d.recommendation.confidence_level)})` : ""}</small>`:""}
+        ${pruningEntries.length && p.mode === "relay" ? `<small style="display:block;color:var(--text-secondary);margin-top:2px;">${L("裁剪理由","Pruned")}: ${esc(pruningEntries.map(([sid, rsn]) => stageTitle(sid) + " - " + rsn).join("；"))}</small>` : ""}
         <small>${council?L("独立判断后集中审核 · 只读","Independent reviews · Read only"):p.parallel?L("分别输出结果 · 只读","Separate outputs · Read only"):L("按顺序交接，每一步都能看到上一步的成果。","Each stage receives prior outputs.")}</small>
         <div id="flow">${p.items.map((s,i)=>{
           const m=routeFor(s.ids[0]), backup=routeFor(s.ids[1]);
           const label=m?_channelFull(m):L("请选择渠道","Select channel");
           const displayTitle=stageTitle(s.id,s.title);
+          const qMeta = _quotaMetaText(m);
           return `<button class="node" aria-expanded="${editing?.index===i}" onclick="_editStep(${i})">
             <b title="${esc(displayTitle)}">${council?String.fromCharCode(65+i):i+1} · ${esc(displayTitle)}</b>
             <span title="${esc(label)}">● ${esc(label)}${_isMetered(m) && !/按量|metered/i.test(label) ? ` <span class="billing-chip">${esc(t("metered"))}</span>` : ""}</span><strong title="${esc(_modelDisplay(m))}">${esc(_modelDisplay(m))}</strong>
+            ${qMeta ? `<span style="font-size:10.5px;color:var(--text-muted);" title="${esc(qMeta)}">${esc(qMeta)}</span>` : ""}
             <small class="seat-backup">${backup?L("候补","Backup")+" "+(s.ids.length-1)+" · "+esc(_modelDisplay(backup)):L("仅用主模型","Primary only")} ⌄</small></button>`;
         }).join("")}</div>
         ${editing?flowEditor(p):""}
@@ -2335,7 +2387,7 @@
     // --- Plan Card Handlers ---
     window._toggleRunDetails = () => { state.detailsOpen = !state.detailsOpen; render(); };
     window._planExecute = async (planId) => {
-      if (editing || state.planExecuting || state.data?.task_id) return;
+      if (editing || state.planExecuting || (state.view === "run" && state.data?.task_id)) return;
       if(!flowPlan){
         flowPlan=preset(state.data.workflow_mode || "council",!!state.data.parallel,state.data);
         if(state.planSkipC) flowPlan.items=flowPlan.items.filter(s=>s.id!=="analyst_c");
@@ -2348,12 +2400,17 @@
         const {mode,parallel,items,title}=flowPlan;
         const submitPins=Object.fromEntries(items.map(s=>[s.id,s.ids[0]]));
         if(mode==="council"&&!submitPins.analyst_c) submitPins.analyst_c=SKIP_SENTINEL;
-        const res = await bridge.callTool("hgrid_ui_execute_plan", {
+        const execPayload = {
           plan_id:planId, pinned_routes:submitPins,
           fallback_routes:Object.fromEntries(items.map(s=>[s.id,s.ids.slice(1)])),
           workflow_mode:mode, parallel, workflow_title:title,
           ...(mode==="council"?{}:{custom_stages:items.map(s=>({stage_id:s.id,title:s.title,role_type:s.role}))})
-        });
+        };
+        if(state.data?.task_id) execPayload.task_id = state.data.task_id;
+        if(state.data?.plan_revision != null) execPayload.plan_revision = state.data.plan_revision;
+        if(state.data?.goal_digest) execPayload.goal_digest = state.data.goal_digest;
+        if(state.data?.config_digest) execPayload.config_digest = state.data.config_digest;
+        const res = await bridge.callTool("hgrid_ui_execute_plan", execPayload);
         state.planExecuting = false;
         if (res && res.task_id) {
           const avail = (state.data && state.data.available_models) || [];
@@ -2391,8 +2448,9 @@
           showToast(t("toastStarted", { id: res.task_id }));
         } else {
           const reason = /^[a-z_]{1,60}$/.test(res?.error) ? res.error : "launch_failed";
-          reportOnce(planId + "/failed", `HarnessGrid ${planId} 启动失败 (${reason})，请检查配置与线路后重试。`);
-          showToast(t("toastStartFail", { err: (res && res.error) || "unknown" }));
+          const detailMsg = res?.user_message || (res && res.error) || "unknown";
+          reportOnce(planId + "/failed", `HarnessGrid ${planId} 启动失败 (${reason})：${detailMsg}`);
+          showToast(t("toastStartFail", { err: detailMsg }));
           render();
         }
       } catch (err) {
@@ -2755,7 +2813,7 @@
       }
       if (state.data?.task_id !== sc.task_id) state.detailsOpen = false;
       state.data = sc;
-      restoreOutbox(sc.task_id);
+      if (sc.view !== "plan") restoreOutbox(sc.task_id);
       state.view = sc.view || (sc.task_id ? "run" : "console");
       render();
       if (recoveredTaskId) {
@@ -2776,7 +2834,7 @@
 
     if (typeof document !== "undefined" && document.addEventListener) {
       document.addEventListener("visibilitychange", () => {
-        if (document.hidden || !state.data?.task_id) return;
+        if (document.hidden || state.view === "plan" || !state.data?.task_id) return;
         const taskId = state.data.task_id;
         if (state.notifyChatTaskId === taskId || isPendingNotify(taskId)) restoreOutbox(taskId);
         if (state.data.status === "waiting_quota" && state.notifyChatTaskId === taskId) {

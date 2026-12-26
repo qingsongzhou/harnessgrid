@@ -196,11 +196,15 @@ class SmartPlannerAndQuotaTests(IsolatedEnvTestCase):
                 write_mode="sandbox_write",
                 required_capabilities=("frontend_ui", "backend_code"),
             )
-            ranked_impl = selector.rank_routes(impl_stage)
+            impl_decision = selector.select_routes(impl_stage)
+            ranked_impl = impl_decision.ranked
             self.assertIn(ranked_impl[0].route.model, {"gemini-4-neon", "gemini-4-carbon"})
-            # Scarce Claude models must be ranked well below native abundant Gemini models for routine coding
+            # P0-3 hard filter: scarce Claude models MUST be hard-excluded when healthy non-scarce primary exists
             impl_models = [item.route.model for item in ranked_impl]
-            self.assertLess(impl_models.index("gemini-4-neon"), impl_models.index("claude-sonnet-5-5"))
+            self.assertNotIn("claude-sonnet-5-5", impl_models)
+            self.assertNotIn("claude-opus-5-5", impl_models)
+            excluded_by_model = {ex.route_id.split(":")[-1]: ex.reason for ex in impl_decision.excluded}
+            self.assertEqual(excluded_by_model.get("claude-sonnet-5-5"), "scarce_excluded_healthy_primary_available")
 
             verify_stage = StageRequirement(
                 stage_id="verify",

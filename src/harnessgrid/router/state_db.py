@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import uuid
 from contextlib import contextmanager
@@ -10,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator, Mapping
 
-from ..contracts import BudgetReservation, CostMode, ModelTier, QuotaTier, RouteSpec
+from ..contracts import BudgetReservation, CostMode, ModelTier, PoolLease, QuotaTier, RouteSpec
 from ..security import (
     assert_no_secret_literals,
     canonical_json,
@@ -41,7 +42,13 @@ CREATE TABLE IF NOT EXISTS discovered_routes (
     source TEXT NOT NULL,
     last_seen_at TEXT NOT NULL,
     usable INTEGER NOT NULL DEFAULT 1,
-    quota_tier TEXT NOT NULL DEFAULT 'standard'
+    quota_tier TEXT NOT NULL DEFAULT 'standard',
+    quota_pool_id TEXT NOT NULL DEFAULT '',
+    quota_source TEXT NOT NULL DEFAULT 'static_rule',
+    quota_freshness TEXT NOT NULL DEFAULT 'unknown',
+    remaining_fraction REAL,
+    quota_observed_at TEXT,
+    quota_reset_at TEXT
 );
 
 CREATE TABLE IF NOT EXISTS cooldowns (
@@ -122,6 +129,58 @@ CREATE TABLE IF NOT EXISTS task_chat_notifications (
     terminal_acked_status TEXT,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS quota_pool_states (
+    quota_pool_id TEXT PRIMARY KEY,
+    hysteresis_state TEXT NOT NULL DEFAULT 'normal',
+    remaining_fraction REAL,
+    observed_at TEXT,
+    reset_at TEXT,
+    exhausted INTEGER NOT NULL DEFAULT 0,
+    quota_source TEXT NOT NULL DEFAULT 'static_rule',
+    degrade_reason TEXT,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS pool_leases (
+    lease_id TEXT PRIMARY KEY,
+    quota_pool_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    stage_id TEXT NOT NULL,
+    acquired_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('active', 'released', 'expired'))
+);
+CREATE INDEX IF NOT EXISTS idx_pool_leases_active
+    ON pool_leases (quota_pool_id, status, expires_at);
+
+CREATE TABLE IF NOT EXISTS decision_records (
+    record_id TEXT PRIMARY KEY,
+    plan_id TEXT,
+    task_id TEXT,
+    plan_revision INTEGER NOT NULL DEFAULT 1,
+    rule_version TEXT NOT NULL,
+    goal_digest TEXT NOT NULL,
+    record_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_decision_records_plan
+    ON decision_records (plan_id, plan_revision);
+CREATE INDEX IF NOT EXISTS idx_decision_records_task
+    ON decision_records (task_id);
+
+CREATE TABLE IF NOT EXISTS plan_confirmations (
+    plan_id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL,
+    plan_revision INTEGER NOT NULL,
+    goal_digest TEXT NOT NULL,
+    config_digest TEXT NOT NULL,
+    selection_sha256 TEXT NOT NULL,
+    result_json TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 """
 
 
@@ -139,6 +198,7 @@ class StateDB:
         except OSError as exc:
             raise StateStoreUnavailableError(f"Cannot prepare state directory {state_dir}: {exc}") from exc
         self.db_path = self.state_dir / "state.sqlite3"
+        self._decisions_dir: Path | None = None
         self._initialize()
 
     def _connect(self) -> sqlite3.Connection:
@@ -151,6 +211,7 @@ class StateDB:
             )
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA busy_timeout = 15000;")
+            conn.execute("PRAGMA synchronous = NORMAL;")
             conn.execute("PRAGMA foreign_keys = ON;")
             return conn
         except (sqlite3.Error, OSError) as exc:
@@ -167,8 +228,18 @@ class StateDB:
                 raise StateStoreUnavailableError(f"SQLite quick_check failed: {check_row[0] if check_row else 'empty'}")
             conn.executescript(SCHEMA_SQL)
             cols = {r[1] for r in conn.execute("PRAGMA table_info(discovered_routes);").fetchall()}
-            if "quota_tier" not in cols:
-                conn.execute("ALTER TABLE discovered_routes ADD COLUMN quota_tier TEXT NOT NULL DEFAULT 'standard';")
+            migrations = (
+                ("quota_tier", "ALTER TABLE discovered_routes ADD COLUMN quota_tier TEXT NOT NULL DEFAULT 'standard';"),
+                ("quota_pool_id", "ALTER TABLE discovered_routes ADD COLUMN quota_pool_id TEXT NOT NULL DEFAULT '';"),
+                ("quota_source", "ALTER TABLE discovered_routes ADD COLUMN quota_source TEXT NOT NULL DEFAULT 'static_rule';"),
+                ("quota_freshness", "ALTER TABLE discovered_routes ADD COLUMN quota_freshness TEXT NOT NULL DEFAULT 'unknown';"),
+                ("remaining_fraction", "ALTER TABLE discovered_routes ADD COLUMN remaining_fraction REAL;"),
+                ("quota_observed_at", "ALTER TABLE discovered_routes ADD COLUMN quota_observed_at TEXT;"),
+                ("quota_reset_at", "ALTER TABLE discovered_routes ADD COLUMN quota_reset_at TEXT;"),
+            )
+            for col_name, alter_sql in migrations:
+                if col_name not in cols:
+                    conn.execute(alter_sql)
             ensure_secure_file(self.db_path, mode=0o600)
         except (sqlite3.Error, OSError) as exc:
             raise StateStoreUnavailableError(f"State ledger corrupted or unusable ({self.db_path}): {exc}") from exc
@@ -224,16 +295,44 @@ class StateDB:
     # ------------------------------------------------------------------
     # 1. Discovered Routes
     # ------------------------------------------------------------------
-    def upsert_route(self, route: RouteSpec) -> None:
+    def upsert_routes_batch(self, routes: list[RouteSpec] | tuple[RouteSpec, ...]) -> None:
+        """Batch-upsert routes in a single SQLite transaction for <10ms planning performance."""
+        if not routes:
+            return
         ts = now_utc_iso()
-        caps_json = canonical_json(list(route.capabilities))
+        rows = [
+            (
+                r.route_id,
+                r.node,
+                r.harness,
+                r.account_id,
+                r.family,
+                r.model,
+                r.tier.value,
+                canonical_json(list(r.capabilities)),
+                r.cost_mode.value,
+                r.source,
+                ts,
+                1 if r.usable else 0,
+                r.quota_tier.value,
+                r.quota_pool_id,
+                r.quota_source,
+                r.quota_freshness,
+                r.remaining_fraction,
+                r.quota_observed_at,
+                r.quota_reset_at,
+            )
+            for r in routes
+        ]
         with self.write_tx() as conn:
-            conn.execute(
+            conn.executemany(
                 """
                 INSERT INTO discovered_routes (
                     route_id, node, harness, account_id, family, model,
-                    tier, capabilities_json, cost_mode, source, last_seen_at, usable, quota_tier
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    tier, capabilities_json, cost_mode, source, last_seen_at, usable,
+                    quota_tier, quota_pool_id, quota_source, quota_freshness,
+                    remaining_fraction, quota_observed_at, quota_reset_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(route_id) DO UPDATE SET
                     family = excluded.family,
                     tier = excluded.tier,
@@ -242,24 +341,19 @@ class StateDB:
                     source = excluded.source,
                     last_seen_at = excluded.last_seen_at,
                     usable = excluded.usable,
-                    quota_tier = excluded.quota_tier
+                    quota_tier = excluded.quota_tier,
+                    quota_pool_id = excluded.quota_pool_id,
+                    quota_source = excluded.quota_source,
+                    quota_freshness = excluded.quota_freshness,
+                    remaining_fraction = excluded.remaining_fraction,
+                    quota_observed_at = excluded.quota_observed_at,
+                    quota_reset_at = excluded.quota_reset_at
                 """,
-                (
-                    route.route_id,
-                    route.node,
-                    route.harness,
-                    route.account_id,
-                    route.family,
-                    route.model,
-                    route.tier.value,
-                    caps_json,
-                    route.cost_mode.value,
-                    route.source,
-                    ts,
-                    1 if route.usable else 0,
-                    route.quota_tier.value,
-                ),
+                rows,
             )
+
+    def upsert_route(self, route: RouteSpec) -> None:
+        self.upsert_routes_batch([route])
 
     def list_routes(self, *, only_usable: bool = True) -> list[RouteSpec]:
         sql = "SELECT * FROM discovered_routes"
@@ -268,22 +362,33 @@ class StateDB:
         sql += " ORDER BY route_id ASC"
         with self.read_conn() as conn:
             rows = conn.execute(sql).fetchall()
-        return [
-            RouteSpec(
-                node=row["node"],
-                harness=row["harness"],
-                account_id=row["account_id"],
-                family=row["family"],
-                model=row["model"],
-                tier=ModelTier(row["tier"]),
-                capabilities=tuple(json.loads(row["capabilities_json"])),
-                cost_mode=CostMode(row["cost_mode"]),
-                source=row["source"],
-                usable=bool(row["usable"]),
-                quota_tier=QuotaTier(row["quota_tier"]) if "quota_tier" in row.keys() and row["quota_tier"] in {"abundant", "standard", "scarce"} else QuotaTier.STANDARD,
+        out: list[RouteSpec] = []
+        for row in rows:
+            keys = set(row.keys())
+            q_tier_raw = row["quota_tier"] if "quota_tier" in keys else "standard"
+            q_tier = QuotaTier(q_tier_raw) if q_tier_raw in {"abundant", "standard", "scarce"} else QuotaTier.STANDARD
+            out.append(
+                RouteSpec(
+                    node=row["node"],
+                    harness=row["harness"],
+                    account_id=row["account_id"],
+                    family=row["family"],
+                    model=row["model"],
+                    tier=ModelTier(row["tier"]),
+                    capabilities=tuple(json.loads(row["capabilities_json"])),
+                    cost_mode=CostMode(row["cost_mode"]),
+                    source=row["source"],
+                    usable=bool(row["usable"]),
+                    quota_tier=q_tier,
+                    quota_pool_id=str(row["quota_pool_id"]) if "quota_pool_id" in keys and row["quota_pool_id"] else "",
+                    quota_source=str(row["quota_source"]) if "quota_source" in keys and row["quota_source"] else "static_rule",
+                    quota_freshness=str(row["quota_freshness"]) if "quota_freshness" in keys and row["quota_freshness"] else "unknown",
+                    remaining_fraction=float(row["remaining_fraction"]) if "remaining_fraction" in keys and row["remaining_fraction"] is not None else None,
+                    quota_observed_at=str(row["quota_observed_at"]) if "quota_observed_at" in keys and row["quota_observed_at"] else None,
+                    quota_reset_at=str(row["quota_reset_at"]) if "quota_reset_at" in keys and row["quota_reset_at"] else None,
+                )
             )
-            for row in rows
-        ]
+        return out
 
     # ------------------------------------------------------------------
     # 2. Cooldowns (Route-level & Account-level)
@@ -827,3 +932,586 @@ class StateDB:
                 (task_id,),
             ).fetchone()
         return self._decode_chat_notification_row(saved)
+
+    # ------------------------------------------------------------------
+    # 7. Quota Pool Hysteresis States (P0-2 / P1-2)
+    # ------------------------------------------------------------------
+    def get_routing_snapshot(
+        self,
+        *,
+        now_dt: datetime | None = None,
+        task_category: str = "general",
+        only_usable: bool = True,
+    ) -> dict[str, Any]:
+        """Single-connection snapshot of routes, active cooldowns, pool states, win rates & daily spend.
+
+        Preserves PRAGMA quick_check(1) fail-closed safety while avoiding N+1 SQLite opens during planning.
+        """
+        ref = (now_dt or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        bucket = local_day_bucket()
+        with self.read_conn() as conn:
+            sql = "SELECT * FROM discovered_routes"
+            if only_usable:
+                sql += " WHERE usable = 1"
+            sql += " ORDER BY route_id ASC"
+            route_rows = conn.execute(sql).fetchall()
+            cd_rows = conn.execute("SELECT * FROM cooldowns").fetchall()
+            ps_rows = conn.execute("SELECT * FROM quota_pool_states").fetchall()
+            sb_rows = conn.execute(
+                "SELECT route_id, success_count, repair_needed_count, rate_limit_count "
+                "FROM route_scoreboard WHERE task_category = ?",
+                (task_category,),
+            ).fetchall()
+            spend_rows = conn.execute(
+                """
+                SELECT account_id,
+                    COALESCE(SUM(CASE WHEN status = 'reserved' THEN reserved_amount ELSE 0.0 END), 0.0) AS reserved,
+                    COALESCE(SUM(CASE WHEN status = 'settled' THEN COALESCE(settled_amount, 0.0) ELSE 0.0 END), 0.0) AS settled
+                FROM budget_ledger
+                WHERE day_bucket = ?
+                GROUP BY account_id
+                """,
+                (bucket,),
+            ).fetchall()
+
+        routes: list[RouteSpec] = []
+        for row in route_rows:
+            keys = set(row.keys())
+            q_tier_raw = row["quota_tier"] if "quota_tier" in keys else "standard"
+            q_tier = QuotaTier(q_tier_raw) if q_tier_raw in {"abundant", "standard", "scarce"} else QuotaTier.STANDARD
+            routes.append(
+                RouteSpec(
+                    node=row["node"],
+                    harness=row["harness"],
+                    account_id=row["account_id"],
+                    family=row["family"],
+                    model=row["model"],
+                    tier=ModelTier(row["tier"]),
+                    capabilities=tuple(json.loads(row["capabilities_json"])),
+                    cost_mode=CostMode(row["cost_mode"]),
+                    source=row["source"],
+                    usable=bool(row["usable"]),
+                    quota_tier=q_tier,
+                    quota_pool_id=str(row["quota_pool_id"]) if "quota_pool_id" in keys and row["quota_pool_id"] else "",
+                    quota_source=str(row["quota_source"]) if "quota_source" in keys and row["quota_source"] else "static_rule",
+                    quota_freshness=str(row["quota_freshness"]) if "quota_freshness" in keys and row["quota_freshness"] else "unknown",
+                    remaining_fraction=float(row["remaining_fraction"]) if "remaining_fraction" in keys and row["remaining_fraction"] is not None else None,
+                    quota_observed_at=str(row["quota_observed_at"]) if "quota_observed_at" in keys and row["quota_observed_at"] else None,
+                    quota_reset_at=str(row["quota_reset_at"]) if "quota_reset_at" in keys and row["quota_reset_at"] else None,
+                )
+            )
+
+        cooldowns: dict[str, dict[str, str]] = {}
+        for row in cd_rows:
+            try:
+                reset_dt = datetime.fromisoformat(row["reset_at"])
+                if reset_dt.tzinfo is None:
+                    reset_dt = reset_dt.replace(tzinfo=timezone.utc)
+                if reset_dt <= ref:
+                    continue
+            except ValueError:
+                pass
+            cooldowns[str(row["scope_key"])] = dict(row)
+
+        pool_states: dict[str, dict[str, Any]] = {}
+        for row in ps_rows:
+            d = dict(row)
+            d["exhausted"] = bool(d.get("exhausted"))
+            pool_states[str(d["quota_pool_id"])] = d
+
+        win_rates: dict[str, float] = {}
+        for row in sb_rows:
+            succ = int(row["success_count"])
+            total = succ + int(row["repair_needed_count"]) + int(row["rate_limit_count"])
+            win_rates[str(row["route_id"])] = (succ + 1.0) / (total + 2.0)
+
+        daily_spend: dict[str, dict[str, float]] = {}
+        for row in spend_rows:
+            res = float(row["reserved"])
+            set_amt = float(row["settled"])
+            daily_spend[str(row["account_id"])] = {"reserved": res, "settled": set_amt, "committed": res + set_amt}
+
+        return {
+            "routes": routes,
+            "cooldowns": cooldowns,
+            "pool_states": pool_states,
+            "win_rates": win_rates,
+            "daily_spend": daily_spend,
+        }
+
+    def sync_routes_and_pools_batch(
+        self,
+        *,
+        routes: list[RouteSpec] | tuple[RouteSpec, ...],
+        pool_state_rows: list[tuple[Any, ...]] = (),
+        pool_cooldown_rows: list[tuple[Any, ...]] = (),
+    ) -> None:
+        """Persist discovered routes, pool hysteresis states, and exhausted pool cooldowns in ONE transaction."""
+        ts = now_utc_iso()
+        with self.write_tx() as conn:
+            if routes:
+                conn.executemany(
+                    """
+                    INSERT INTO discovered_routes (
+                        route_id, node, harness, account_id, family, model,
+                        tier, capabilities_json, cost_mode, source, last_seen_at, usable,
+                        quota_tier, quota_pool_id, quota_source, quota_freshness,
+                        remaining_fraction, quota_observed_at, quota_reset_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(route_id) DO UPDATE SET
+                        family = excluded.family,
+                        tier = excluded.tier,
+                        capabilities_json = excluded.capabilities_json,
+                        cost_mode = excluded.cost_mode,
+                        source = excluded.source,
+                        last_seen_at = excluded.last_seen_at,
+                        usable = excluded.usable,
+                        quota_tier = excluded.quota_tier,
+                        quota_pool_id = excluded.quota_pool_id,
+                        quota_source = excluded.quota_source,
+                        quota_freshness = excluded.quota_freshness,
+                        remaining_fraction = excluded.remaining_fraction,
+                        quota_observed_at = excluded.quota_observed_at,
+                        quota_reset_at = excluded.quota_reset_at
+                    """,
+                    [
+                        (
+                            r.route_id,
+                            r.node,
+                            r.harness,
+                            r.account_id,
+                            r.family,
+                            r.model,
+                            r.tier.value,
+                            canonical_json(list(r.capabilities)),
+                            r.cost_mode.value,
+                            r.source,
+                            ts,
+                            1 if r.usable else 0,
+                            r.quota_tier.value,
+                            r.quota_pool_id,
+                            r.quota_source,
+                            r.quota_freshness,
+                            r.remaining_fraction,
+                            r.quota_observed_at,
+                            r.quota_reset_at,
+                        )
+                        for r in routes
+                    ],
+                )
+            if pool_state_rows:
+                conn.executemany(
+                    """
+                    INSERT INTO quota_pool_states (
+                        quota_pool_id, hysteresis_state, remaining_fraction, observed_at,
+                        reset_at, exhausted, quota_source, degrade_reason, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(quota_pool_id) DO UPDATE SET
+                        hysteresis_state = excluded.hysteresis_state,
+                        remaining_fraction = excluded.remaining_fraction,
+                        observed_at = excluded.observed_at,
+                        reset_at = excluded.reset_at,
+                        exhausted = excluded.exhausted,
+                        quota_source = excluded.quota_source,
+                        degrade_reason = excluded.degrade_reason,
+                        updated_at = excluded.updated_at
+                    """,
+                    pool_state_rows,
+                )
+            if pool_cooldown_rows:
+                conn.executemany(
+                    """
+                    INSERT INTO cooldowns (scope_key, failure_class, reason, blocked_at, reset_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(scope_key) DO UPDATE SET
+                        failure_class = excluded.failure_class,
+                        reason = excluded.reason,
+                        blocked_at = excluded.blocked_at,
+                        reset_at = excluded.reset_at
+                    """,
+                    pool_cooldown_rows,
+                )
+
+    def get_quota_pool_state(self, quota_pool_id: str) -> dict[str, Any] | None:
+        with self.read_conn() as conn:
+            row = conn.execute(
+                "SELECT * FROM quota_pool_states WHERE quota_pool_id = ?",
+                (quota_pool_id,),
+            ).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        d["exhausted"] = bool(d.get("exhausted"))
+        return d
+
+    def list_quota_pool_states(self) -> dict[str, dict[str, Any]]:
+        with self.read_conn() as conn:
+            rows = conn.execute("SELECT * FROM quota_pool_states ORDER BY quota_pool_id ASC").fetchall()
+        out: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            d = dict(row)
+            d["exhausted"] = bool(d.get("exhausted"))
+            out[str(d["quota_pool_id"])] = d
+        return out
+
+    def upsert_quota_pool_state(
+        self,
+        *,
+        quota_pool_id: str,
+        hysteresis_state: str,
+        remaining_fraction: float | None = None,
+        observed_at: str | None = None,
+        reset_at: str | None = None,
+        exhausted: bool = False,
+        quota_source: str = "static_rule",
+        degrade_reason: str | None = None,
+    ) -> dict[str, Any]:
+        ts = now_utc_iso()
+        with self.write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO quota_pool_states (
+                    quota_pool_id, hysteresis_state, remaining_fraction, observed_at,
+                    reset_at, exhausted, quota_source, degrade_reason, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(quota_pool_id) DO UPDATE SET
+                    hysteresis_state = excluded.hysteresis_state,
+                    remaining_fraction = excluded.remaining_fraction,
+                    observed_at = excluded.observed_at,
+                    reset_at = excluded.reset_at,
+                    exhausted = excluded.exhausted,
+                    quota_source = excluded.quota_source,
+                    degrade_reason = excluded.degrade_reason,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    quota_pool_id,
+                    hysteresis_state,
+                    remaining_fraction,
+                    observed_at,
+                    reset_at,
+                    1 if exhausted else 0,
+                    quota_source,
+                    degrade_reason,
+                    ts,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM quota_pool_states WHERE quota_pool_id = ?",
+                (quota_pool_id,),
+            ).fetchone()
+        d = dict(row)
+        d["exhausted"] = bool(d.get("exhausted"))
+        return d
+
+    # ------------------------------------------------------------------
+    # 8. Shared Quota Pool Atomic Concurrency Leases (P1-7)
+    # ------------------------------------------------------------------
+    def acquire_pool_lease(
+        self,
+        *,
+        quota_pool_id: str,
+        task_id: str,
+        stage_id: str,
+        max_concurrency: int,
+        ttl_seconds: int = 600,
+        now_dt: datetime | None = None,
+    ) -> PoolLease | None:
+        """Atomically reclaim expired leases and reserve a shared pool concurrency slot."""
+        if max_concurrency < 1:
+            raise ValueError("max_concurrency must be >= 1")
+        ref = now_dt or datetime.now(timezone.utc)
+        now_iso = ref.isoformat(timespec="seconds")
+        exp_iso = (ref + timedelta(seconds=max(1, int(ttl_seconds)))).isoformat(timespec="seconds")
+        lease_id = f"lse_{uuid.uuid4().hex[:16]}"
+        with self.write_tx() as conn:
+            # Reclaim expired leases first
+            conn.execute(
+                """
+                UPDATE pool_leases
+                SET status = 'expired'
+                WHERE quota_pool_id = ? AND status = 'active' AND expires_at <= ?
+                """,
+                (quota_pool_id, now_iso),
+            )
+            row = conn.execute(
+                """
+                SELECT COUNT(*) AS cnt FROM pool_leases
+                WHERE quota_pool_id = ? AND status = 'active' AND expires_at > ?
+                """,
+                (quota_pool_id, now_iso),
+            ).fetchone()
+            active = int(row["cnt"]) if row else 0
+            if active >= max_concurrency:
+                return None
+            conn.execute(
+                """
+                INSERT INTO pool_leases (
+                    lease_id, quota_pool_id, task_id, stage_id, acquired_at, expires_at, status
+                ) VALUES (?, ?, ?, ?, ?, ?, 'active')
+                """,
+                (lease_id, quota_pool_id, task_id, stage_id, now_iso, exp_iso),
+            )
+        return PoolLease(
+            lease_id=lease_id,
+            quota_pool_id=quota_pool_id,
+            task_id=task_id,
+            stage_id=stage_id,
+            acquired_at=now_iso,
+            expires_at=exp_iso,
+            status="active",
+        )
+
+    def release_pool_lease(self, lease_id: str) -> bool:
+        """Idempotently release a pool lease; releasing an already released/expired lease succeeds."""
+        with self.write_tx() as conn:
+            conn.execute(
+                "UPDATE pool_leases SET status = 'released' WHERE lease_id = ? AND status = 'active'",
+                (lease_id,),
+            )
+            row = conn.execute("SELECT 1 FROM pool_leases WHERE lease_id = ?", (lease_id,)).fetchone()
+        return row is not None
+
+    def reclaim_expired_pool_leases(self, *, now_dt: datetime | None = None) -> int:
+        ref = now_dt or datetime.now(timezone.utc)
+        now_iso = ref.isoformat(timespec="seconds")
+        with self.write_tx() as conn:
+            cur = conn.execute(
+                "UPDATE pool_leases SET status = 'expired' WHERE status = 'active' AND expires_at <= ?",
+                (now_iso,),
+            )
+            return int(cur.rowcount)
+
+    def count_active_pool_leases(self, quota_pool_id: str, *, now_dt: datetime | None = None) -> int:
+        ref = now_dt or datetime.now(timezone.utc)
+        now_iso = ref.isoformat(timespec="seconds")
+        with self.read_conn() as conn:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) AS cnt FROM pool_leases
+                WHERE quota_pool_id = ? AND status = 'active' AND expires_at > ?
+                """,
+                (quota_pool_id, now_iso),
+            ).fetchone()
+        return int(row["cnt"]) if row else 0
+
+    # ------------------------------------------------------------------
+    # 9. Minimal Decision Records (P0-5 / P1-6 Offline Replay)
+    # ------------------------------------------------------------------
+    def save_decision_record(self, record: Mapping[str, Any]) -> dict[str, Any]:
+        from ..security import sanitize_mapping
+
+        sanitized = sanitize_mapping(dict(record))
+        rec_id = str(sanitized.get("record_id") or f"dec_{uuid.uuid4().hex[:12]}")
+        sanitized["record_id"] = rec_id
+        ts = now_utc_iso()
+        sanitized.setdefault("created_at", ts)
+        sanitized["updated_at"] = ts
+
+        # Keep SQLite state.sqlite3 compact (so PRAGMA quick_check stays <0.1ms even after thousands of plans)
+        # by offloading replay_snapshot into a 0600 sidecar JSON file under state_dir/decisions/.
+        replay_snap = sanitized.get("replay_snapshot")
+        db_record = dict(sanitized)
+        if replay_snap is not None:
+            snap_encoded = canonical_json(replay_snap)
+            assert_no_secret_literals(snap_encoded, context=f"decision_snapshot:{rec_id}")
+            if self._decisions_dir is None or not self._decisions_dir.is_dir():
+                self._decisions_dir = ensure_secure_dir(self.state_dir / "decisions", mode=0o700)
+            snap_path = self._decisions_dir / f"{rec_id}.snapshot.json"
+            snap_path.write_text(snap_encoded, encoding="utf-8")
+            db_record.pop("replay_snapshot", None)
+            db_record["replay_snapshot_ref"] = snap_path.name
+
+        encoded = canonical_json(db_record)
+        assert_no_secret_literals(encoded, context=f"decision_record:{rec_id}")
+        with self.write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO decision_records (
+                    record_id, plan_id, task_id, plan_revision, rule_version,
+                    goal_digest, record_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(record_id) DO UPDATE SET
+                    task_id = COALESCE(excluded.task_id, decision_records.task_id),
+                    plan_revision = excluded.plan_revision,
+                    record_json = excluded.record_json,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    rec_id,
+                    sanitized.get("plan_id"),
+                    sanitized.get("task_id"),
+                    int(sanitized.get("plan_revision", 1)),
+                    str(sanitized.get("rule_version", "v1")),
+                    str(sanitized.get("goal_digest", "")),
+                    encoded,
+                    str(sanitized["created_at"]),
+                    ts,
+                ),
+            )
+        return sanitized
+
+    def _hydrate_decision_record(self, raw_json: str) -> dict[str, Any]:
+        rec = json.loads(raw_json)
+        ref = rec.get("replay_snapshot_ref")
+        if ref and "replay_snapshot" not in rec:
+            snap_path = self.state_dir / "decisions" / str(ref)
+            if snap_path.is_file():
+                try:
+                    rec["replay_snapshot"] = json.loads(snap_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    pass
+        return rec
+
+    def get_decision_record(self, record_id: str) -> dict[str, Any] | None:
+        with self.read_conn() as conn:
+            row = conn.execute(
+                "SELECT record_json FROM decision_records WHERE record_id = ?",
+                (record_id,),
+            ).fetchone()
+        return self._hydrate_decision_record(row["record_json"]) if row else None
+
+    def get_latest_decision_record_for_plan(self, plan_id: str) -> dict[str, Any] | None:
+        with self.read_conn() as conn:
+            row = conn.execute(
+                """
+                SELECT record_json FROM decision_records
+                WHERE plan_id = ?
+                ORDER BY plan_revision DESC, created_at DESC
+                LIMIT 1
+                """,
+                (plan_id,),
+            ).fetchone()
+        return self._hydrate_decision_record(row["record_json"]) if row else None
+
+    def get_latest_decision_record_for_task(self, task_id: str) -> dict[str, Any] | None:
+        with self.read_conn() as conn:
+            row = conn.execute(
+                """
+                SELECT record_json FROM decision_records
+                WHERE task_id = ?
+                ORDER BY plan_revision DESC, created_at DESC
+                LIMIT 1
+                """,
+                (task_id,),
+            ).fetchone()
+        return self._hydrate_decision_record(row["record_json"]) if row else None
+
+    def list_decision_records(self, *, limit: int = 50) -> list[dict[str, Any]]:
+        with self.read_conn() as conn:
+            rows = conn.execute(
+                "SELECT record_json FROM decision_records ORDER BY created_at DESC LIMIT ?",
+                (max(1, min(int(limit), 500)),),
+            ).fetchall()
+        return [self._hydrate_decision_record(r["record_json"]) for r in rows]
+
+    def update_decision_record_execution(
+        self,
+        *,
+        plan_id: str | None = None,
+        task_id: str | None = None,
+        user_overrides: Mapping[str, Any] | None = None,
+        runtime_failover: Mapping[str, Any] | None = None,
+        outcome: str | None = None,
+    ) -> dict[str, Any] | None:
+        rec = (
+            self.get_latest_decision_record_for_task(task_id)
+            if task_id
+            else (self.get_latest_decision_record_for_plan(plan_id) if plan_id else None)
+        )
+        if rec is None and plan_id:
+            rec = self.get_latest_decision_record_for_plan(plan_id)
+        if rec is None:
+            return None
+        if task_id:
+            rec["task_id"] = task_id
+        if user_overrides is not None:
+            rec["user_overrides"] = dict(user_overrides)
+        if runtime_failover is not None:
+            existing = list(rec.get("runtime_failovers") or [])
+            existing.append(dict(runtime_failover))
+            rec["runtime_failovers"] = existing[-50:]
+        if outcome is not None:
+            rec["execution_outcome"] = outcome
+        return self.save_decision_record(rec)
+
+    # ------------------------------------------------------------------
+    # 10. Durable Plan Confirmations (Idempotency & Concurrency Guard)
+    # ------------------------------------------------------------------
+    def get_plan_confirmation(self, plan_id: str) -> dict[str, Any] | None:
+        with self.read_conn() as conn:
+            row = conn.execute(
+                "SELECT * FROM plan_confirmations WHERE plan_id = ?",
+                (plan_id,),
+            ).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        d["result"] = json.loads(d["result_json"]) if d.get("result_json") else None
+        return d
+
+    def reserve_plan_confirmation(
+        self,
+        *,
+        plan_id: str,
+        task_id: str,
+        plan_revision: int,
+        goal_digest: str,
+        config_digest: str,
+        selection_sha256: str,
+    ) -> tuple[str, dict[str, Any]]:
+        """Atomically record a plan confirmation.
+
+        Returns ("created", row), ("replayed", existing_row), or ("conflict", existing_row).
+        """
+        ts = now_utc_iso()
+        with self.write_tx() as conn:
+            row = conn.execute(
+                "SELECT * FROM plan_confirmations WHERE plan_id = ?",
+                (plan_id,),
+            ).fetchone()
+            if row:
+                d = dict(row)
+                d["result"] = json.loads(d["result_json"]) if d.get("result_json") else None
+                if (
+                    int(d["plan_revision"]) == int(plan_revision)
+                    and str(d["goal_digest"]) == str(goal_digest)
+                    and str(d["selection_sha256"]) == str(selection_sha256)
+                ):
+                    return "replayed", d
+                return "conflict", d
+            conn.execute(
+                """
+                INSERT INTO plan_confirmations (
+                    plan_id, task_id, plan_revision, goal_digest, config_digest,
+                    selection_sha256, result_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)
+                """,
+                (
+                    plan_id,
+                    task_id,
+                    int(plan_revision),
+                    goal_digest,
+                    config_digest,
+                    selection_sha256,
+                    ts,
+                    ts,
+                ),
+            )
+            created = conn.execute(
+                "SELECT * FROM plan_confirmations WHERE plan_id = ?",
+                (plan_id,),
+            ).fetchone()
+        d = dict(created)
+        d["result"] = None
+        return "created", d
+
+    def finalize_plan_confirmation(self, plan_id: str, result: Mapping[str, Any]) -> None:
+        from ..security import sanitize_mapping
+
+        encoded = canonical_json(sanitize_mapping(dict(result)))
+        with self.write_tx() as conn:
+            conn.execute(
+                "UPDATE plan_confirmations SET result_json = ?, updated_at = ? WHERE plan_id = ?",
+                (encoded, now_utc_iso(), plan_id),
+            )

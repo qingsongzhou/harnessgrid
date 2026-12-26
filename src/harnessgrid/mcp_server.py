@@ -196,7 +196,12 @@ UI_TOOLS_MANIFEST: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {"tab": {"type": "string", "enum": ["rosters", "pool"]},
-                           "refresh_plan_id": {"type": "string"}, "handoff": {"type": "boolean"}},
+                           "refresh_plan_id": {"type": "string"},
+                           "recompute_plan_id": {"type": "string"},
+                           "workflow_mode": {"type": "string", "enum": ["council", "relay", "custom"]},
+                           "parallel": {"type": "boolean"},
+                           "goal": {"type": "string"},
+                           "handoff": {"type": "boolean"}},
         },
         "_meta": CONSOLE_UI_META,
     },
@@ -298,6 +303,10 @@ UI_TOOLS_MANIFEST: list[dict[str, Any]] = [
             "properties": {
                 **WORKFLOW_FIELDS,
                 "plan_id": {"type": "string"},
+                "task_id": {"type": "string"},
+                "plan_revision": {"type": "integer", "minimum": 1},
+                "goal_digest": {"type": "string"},
+                "config_digest": {"type": "string"},
                 "pinned_routes": {"type": "object", "additionalProperties": {"type": "string"}},
                 "fallback_routes": {
                     "type": "object",
@@ -559,54 +568,178 @@ class HarnessGridMCPServer:
             )
 
         if name == "hgrid_ui_execute_plan":
+            from .security import sha256_json
+
             plan_id = str(arguments["plan_id"])
             plan_rec = self.control.load_plan(plan_id)
             if not plan_rec:
-                return {"ok": False, "error": f"plan_not_found:{plan_id}"}
+                return {
+                    "ok": False,
+                    "error": f"plan_not_found:{plan_id}",
+                    "user_message": "未找到对应的排班计划，请重新预览排班。",
+                    "tech_detail": {"plan_id": plan_id},
+                }
+            task_id = str(plan_rec.get("task_id") or f"tsk_{plan_id.removeprefix('pln_')}")
+            plan_rev = int(plan_rec.get("plan_revision", 1))
+            plan_goal_digest = str(plan_rec.get("goal_digest") or self.control._compute_goal_digest(str(plan_rec.get("goal") or "")))
+            plan_config_digest = str(plan_rec.get("config_digest") or "")
+
+            # Check identity mismatches that must ALWAYS be rejected (even against prior receipts)
+            req_task_id = arguments.get("task_id")
+            if req_task_id is not None and str(req_task_id).strip() != task_id:
+                return {
+                    "ok": False,
+                    "error": "task_id_mismatch",
+                    "user_message": "错卡或串单：确认请求的任务编号与排班计划不一致，已拒绝启动。",
+                    "tech_detail": {"plan_id": plan_id, "expected_task_id": req_task_id, "actual_task_id": task_id},
+                }
+            req_goal_digest = arguments.get("goal_digest")
+            if req_goal_digest is not None and str(req_goal_digest).strip() != plan_goal_digest:
+                return {
+                    "ok": False,
+                    "error": "goal_mismatch",
+                    "user_message": "任务目标已变化，与确认卡片不一致，请重新预览排班。",
+                    "tech_detail": {"plan_id": plan_id, "expected_goal_digest": req_goal_digest, "actual_goal_digest": plan_goal_digest},
+                }
+
+            effective_plan = dict(plan_rec)
             if "workflow_mode" in arguments:
                 from .workflow.playbooks import build_effective_playbook
                 options = workflow_options(arguments)
-                template = workflow_template(options, plan_rec)
+                template = workflow_template(options, effective_plan)
                 effective = build_effective_playbook(template, **options)
                 ids = {s.stage_id for s in effective.stages}
                 pins = arguments.get("pinned_routes") or {}
-                backups = arguments.get("fallback_routes") or {}
-                if set(pins) != ids or any(not pins[k] or (pins[k] != "__skip__" and k not in backups)
+                backups_in = arguments.get("fallback_routes") or {}
+                if set(pins) != ids or any(not pins[k] or (pins[k] != "__skip__" and k not in backups_in)
                                            for k in ids):
-                    return {"ok": False, "error": "incomplete_confirmation"}
-                plan_rec.update(playbook_id=template, workflow=options, pinned_routes={},
-                                roster=[{"stage_id": s.stage_id, "skipped": False} for s in effective.stages])
-            merged_pins = dict(plan_rec.get("pinned_routes") or {})
+                    return {
+                        "ok": False,
+                        "error": "incomplete_confirmation",
+                        "user_message": "排班席位或替补信息不完整，请核对后重新确认。",
+                        "tech_detail": {"plan_id": plan_id, "expected_stages": sorted(ids)},
+                    }
+                effective_plan.update(
+                    playbook_id=template,
+                    workflow=options,
+                    pinned_routes={},
+                    roster=[{"stage_id": s.stage_id, "skipped": False} for s in effective.stages],
+                )
+            merged_pins = dict(effective_plan.get("pinned_routes") or {})
             if isinstance(arguments.get("pinned_routes"), Mapping):
                 merged_pins.update({str(k): str(v) for k, v in arguments["pinned_routes"].items() if v})
-            pins_ok, pins_err = self.control.validate_plan_pins(plan_rec, merged_pins)
+            pins_ok, pins_err = self.control.validate_plan_pins(effective_plan, merged_pins)
             if not pins_ok:
-                return {"ok": False, "error": pins_err or "invalid_pinned_routes"}
+                return {
+                    "ok": False,
+                    "error": pins_err or "invalid_pinned_routes",
+                    "user_message": "选定的节点模型不可用或席位不合法，请重新选择。",
+                    "tech_detail": {"plan_id": plan_id, "code": pins_err},
+                }
             backups = arguments.get("fallback_routes", {})
             if not isinstance(backups, Mapping):
                 return {"ok": False, "error": "invalid_fallback_routes"}
             plans_dir = self.engine.runs_dir / "_plans"
             receipt_path = plans_dir / f"{plan_id}.launch.json"
-            task_id = f"tsk_{plan_id.removeprefix('pln_')}"
-            selection = {"pins": merged_pins, "backups": backups, "workflow": plan_rec.get("workflow")}
+            selection = {"pins": merged_pins, "backups": backups, "workflow": effective_plan.get("workflow")}
+            selection_sha = sha256_json(selection)
+            req_rev = arguments.get("plan_revision")
+            req_cfg_digest = arguments.get("config_digest")
+
             with (plans_dir / f"{plan_id}.lock").open("a") as lock:
                 fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
                 previous = None
                 if receipt_path.is_file():
                     previous = json.loads(receipt_path.read_text(encoding="utf-8"))
-                    # The first worker may already have put a confirmed route on cooldown.
+                    prev_rev = int(previous.get("plan_revision", plan_rev))
+                    if req_rev is not None and int(req_rev) != prev_rev:
+                        return {
+                            "ok": False,
+                            "error": "stale_plan_revision",
+                            "user_message": f"旧版卡片（v{req_rev}）与已确认版本（v{prev_rev}）不一致，已拒绝。",
+                            "tech_detail": {"plan_id": plan_id, "expected_revision": req_rev, "confirmed_revision": prev_rev},
+                        }
+                    # Idempotent replay FIRST: the first worker may already have put a confirmed route on cooldown.
                     if previous.get("selection") == selection and "result" in previous:
                         prev_res = previous["result"]
                         chat_notify = self.control.reconcile_chat_notification(
                             task_id=str(prev_res.get("task_id") or task_id),
                             plan_id=plan_id,
                         )
-                        return {**prev_res, "plan_id": plan_id, "chat_notify": chat_notify, "replayed": True}
-                primaries, confirmed = self.control.confirm_plan_routes(plan_rec, merged_pins, backups)
-                receipt = {"confirmed_routes": confirmed, "pinned_routes": primaries, "workflow": plan_rec.get("workflow")}
+                        return {
+                            **prev_res,
+                            "plan_id": plan_id,
+                            "task_id": str(prev_res.get("task_id") or task_id),
+                            "plan_revision": prev_rev,
+                            "chat_notify": chat_notify,
+                            "replayed": True,
+                        }
+
+                # Check durable SQLite confirmation table as well
+                db_conf = self.state_db.get_plan_confirmation(plan_id)
+                if db_conf is not None:
+                    if req_rev is not None and int(req_rev) != int(db_conf["plan_revision"]):
+                        return {
+                            "ok": False,
+                            "error": "stale_plan_revision",
+                            "user_message": "旧版排班卡片与已确认版本不一致，已拒绝启动。",
+                            "tech_detail": {"plan_id": plan_id, "expected_revision": req_rev, "confirmed_revision": db_conf["plan_revision"]},
+                        }
+                    if db_conf["selection_sha256"] == selection_sha and db_conf.get("result"):
+                        prev_res = db_conf["result"]
+                        chat_notify = self.control.reconcile_chat_notification(
+                            task_id=str(prev_res.get("task_id") or task_id),
+                            plan_id=plan_id,
+                        )
+                        return {
+                            **prev_res,
+                            "plan_id": plan_id,
+                            "task_id": str(prev_res.get("task_id") or task_id),
+                            "plan_revision": int(db_conf["plan_revision"]),
+                            "chat_notify": chat_notify,
+                            "replayed": True,
+                        }
+                    if db_conf["selection_sha256"] != selection_sha:
+                        return {
+                            "ok": False,
+                            "error": "plan_already_confirmed",
+                            "user_message": "该排班已使用其他配置确认启动，拒绝重复修改或串单。",
+                            "tech_detail": {"plan_id": plan_id, "task_id": task_id},
+                        }
+
+                # Validate revision, expiry, and config drift for new confirmation
+                valid_ok, valid_err, valid_msg, valid_detail = self.control.validate_plan_confirmation(
+                    plan_rec,
+                    expected_task_id=req_task_id,
+                    expected_revision=int(req_rev) if req_rev is not None else None,
+                    expected_goal_digest=req_goal_digest,
+                    expected_config_digest=req_cfg_digest,
+                )
+                if not valid_ok:
+                    return {
+                        "ok": False,
+                        "error": valid_err,
+                        "user_message": valid_msg,
+                        "tech_detail": valid_detail,
+                    }
+
+                primaries, confirmed = self.control.confirm_plan_routes(effective_plan, merged_pins, backups)
+                receipt = {
+                    "confirmed_routes": confirmed,
+                    "pinned_routes": primaries,
+                    "workflow": effective_plan.get("workflow"),
+                    "plan_revision": plan_rev,
+                    "goal_digest": plan_goal_digest,
+                    "config_digest": plan_config_digest,
+                }
                 if previous is not None:
-                    if any(previous.get(key) != value for key, value in receipt.items()):
-                        return {"ok": False, "error": "plan_already_confirmed"}
+                    if any(previous.get(key) != value for key, value in receipt.items() if key in previous):
+                        return {
+                            "ok": False,
+                            "error": "plan_already_confirmed",
+                            "user_message": "该排班已确认启动，禁止覆盖已有配置。",
+                            "tech_detail": {"plan_id": plan_id, "task_id": task_id},
+                        }
                     if "result" in previous:
                         prev_res = previous["result"]
                         chat_notify = self.control.reconcile_chat_notification(
@@ -629,19 +762,44 @@ class HarnessGridMCPServer:
                     )
                     if not patch.get("ok"):
                         return patch
+
+                conf_state, _ = self.state_db.reserve_plan_confirmation(
+                    plan_id=plan_id,
+                    task_id=task_id,
+                    plan_revision=plan_rev,
+                    goal_digest=plan_goal_digest,
+                    config_digest=plan_config_digest,
+                    selection_sha256=selection_sha,
+                )
+                if conf_state == "conflict":
+                    return {
+                        "ok": False,
+                        "error": "plan_already_confirmed",
+                        "user_message": "检测到并发重复确认且配置不同，已拒绝启动。",
+                        "tech_detail": {"plan_id": plan_id, "task_id": task_id},
+                    }
+                self.state_db.update_decision_record_execution(
+                    plan_id=plan_id,
+                    task_id=task_id,
+                    user_overrides={
+                        "pinned_routes": primaries,
+                        "fallback_routes": {k: list(v) for k, v in backups.items()},
+                        "workflow": effective_plan.get("workflow"),
+                    },
+                )
                 atomic_write_json(receipt_path, receipt)
                 self.state_db.register_chat_notification(task_id, plan_id=plan_id, notify_pending=True)
                 result = self._call_tool(
                     "hgrid_run",
                     {
-                        "goal": plan_rec["goal"],
-                        "workspace_path": plan_rec["workspace_path"],
-                        "playbook": plan_rec["playbook_id"],
-                        "design_context": plan_rec.get("design_context"),
-                        "strategy": plan_rec.get("strategy_override"),
+                        "goal": effective_plan["goal"],
+                        "workspace_path": effective_plan["workspace_path"],
+                        "playbook": effective_plan["playbook_id"],
+                        "design_context": effective_plan.get("design_context"),
+                        "strategy": effective_plan.get("strategy_override"),
                         "pinned_routes": primaries,
-                        "check_command": plan_rec.get("check_command"),
-                        "workflow": plan_rec.get("workflow"),
+                        "check_command": effective_plan.get("check_command"),
+                        "workflow": effective_plan.get("workflow"),
                         "async_mode": "true",
                     },
                     confirmed_routes=confirmed,
@@ -653,8 +811,15 @@ class HarnessGridMCPServer:
                         plan_id=plan_id,
                         task_status=str(result.get("status") or "running"),
                     )
-                    result = {**result, "plan_id": plan_id, "chat_notify": chat_notify}
+                    result = {
+                        **result,
+                        "plan_id": plan_id,
+                        "plan_revision": plan_rev,
+                        "goal_digest": plan_goal_digest,
+                        "chat_notify": chat_notify,
+                    }
                     atomic_write_json(receipt_path, {**receipt, "selection": selection, "result": result})
+                    self.state_db.finalize_plan_confirmation(plan_id, result)
                 return result
 
         if name == "hgrid_run":
@@ -825,6 +990,13 @@ class HarnessGridMCPServer:
 
         # --- UI / App-only tools (guarded by ui_enabled or explicit call) ---
         if name == "hgrid_ui_open_console":
+            if arguments.get("recompute_plan_id"):
+                return self.control.recompute_plan(
+                    str(arguments["recompute_plan_id"]),
+                    workflow_mode=arguments.get("workflow_mode"),
+                    parallel=bool(arguments.get("parallel", False)),
+                    goal=arguments.get("goal"),
+                )
             if arguments.get("refresh_plan_id"):
                 source = self.control.load_plan(arguments["refresh_plan_id"])
                 if not source:
@@ -1001,12 +1173,14 @@ class HarnessGridMCPServer:
         if not self.ui_enabled or not data.get("ok", True) or "error" in data:
             return data
         if tool_name == "hgrid_plan":
-            if data.get("task_id"):
+            if data.get("view") == "run" and data.get("task_id"):
                 return {k: data.get(k) for k in ("view", "task_id", "playbook_id", "status", "defaults_started")}
             return {
                 "ok": True,
                 "view": "plan",
                 "plan_id": data.get("plan_id"),
+                "task_id": data.get("task_id"),
+                "plan_revision": data.get("plan_revision"),
                 "playbook_id": data.get("playbook_id"),
                 "roster": [
                     {

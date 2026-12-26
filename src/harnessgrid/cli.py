@@ -12,8 +12,9 @@ from . import __version__
 from .config import ConfigError, default_state_dir, load_config
 from .connect import connect_local_hosts
 from .contracts import HarnessRequest, ModelTier, StageRequirement
+from .control import ControlService
 from .demo import run_zero_key_demo
-from .mcp_server import HarnessGridMCPServer
+from .mcp_server import HarnessGridMCPServer, workflow_options, workflow_template
 from .router.discovery import probe_local_harnesses, sync_discovered_routes
 from .router.selector import SmartSelector
 from .router.state_db import StateDB, StateStoreUnavailableError
@@ -49,6 +50,20 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_pbs = sub.add_parser("playbooks", help="List available workflow playbooks")
     p_pbs.add_argument("--json", action="store_true")
+
+    p_plan = sub.add_parser("plan", help="Preview smart workflow plan, stage pruning, and quota-aware routes (0 tokens)")
+    p_plan.add_argument("goal", help="Task goal description")
+    p_plan.add_argument("--workspace", default=".", help="Target repository or folder")
+    p_plan.add_argument("--mode", choices=["council", "relay"], default=None, help="Explicit workflow mode")
+    p_plan.add_argument("--profile", choices=["fast_impl", "arch_impl", "ui_impl", "full_relay"], default=None)
+    p_plan.add_argument("--design-context", default=None)
+    p_plan.add_argument("--strategy", default=None)
+    p_plan.add_argument("--check", nargs="+", default=None)
+    p_plan.add_argument("--json", action="store_true")
+
+    p_replay = sub.add_parser("replay", help="Offline deterministic replay of a saved or exported decision snapshot")
+    p_replay.add_argument("target", help="Decision record ID, plan ID, task ID, or path to a JSON snapshot file")
+    p_replay.add_argument("--json", action="store_true")
 
     p_run = sub.add_parser("run", help="Run a workflow playbook inside an isolated workspace")
     p_run.add_argument("goal", help="Task goal description")
@@ -283,6 +298,48 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     engine = WorkflowEngine(cfg, db)
+
+    if args.command == "plan":
+        ctl = ControlService(cfg, db, engine=engine, config_path=Path(args.config) if args.config else None)
+        plan_args: dict[str, object] = {"goal": args.goal}
+        if args.mode:
+            plan_args["workflow_mode"] = args.mode
+        if args.check:
+            plan_args["check_command"] = args.check
+        opts = workflow_options(plan_args)
+        res = ctl.plan_task(
+            goal=args.goal,
+            workspace_path=args.workspace,
+            playbook_id=workflow_template(opts, plan_args),
+            design_context=args.design_context,
+            strategy_override=args.strategy,
+            check_command=args.check,
+            workflow=opts,
+            host_profile_hint=args.profile,
+        )
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            rec = res.get("recommendation") or {}
+            print(
+                f"Plan {res['plan_id']} (v{res['plan_revision']}, task={res['task_id']}) | "
+                f"mode={rec.get('mode', res.get('workflow_mode'))} | profile={rec.get('profile')}"
+            )
+            for item in res.get("roster") or []:
+                status_tag = "skipped" if item.get("skipped") else f"{item.get('model')} ({item.get('quota_tier')})"
+                print(f"  - {item['stage_id']}: {status_tag}")
+        return 0 if res.get("ok") else 1
+
+    if args.command == "replay":
+        ctl = ControlService(cfg, db, engine=engine, config_path=Path(args.config) if args.config else None)
+        target_path = Path(args.target)
+        if target_path.is_file():
+            snapshot = json.loads(target_path.read_text(encoding="utf-8"))
+            res = ctl.replay_decision(snapshot)
+        else:
+            res = ctl.replay_decision(args.target)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("ok") and res.get("reproducible") else 1
 
     if args.command == "console":
         from .server.console import serve_console

@@ -622,3 +622,115 @@ test("freshly remounted opaque-origin iframe (null history.state + SecurityError
   assert.equal(frame3.state.data.status, "ready_to_apply");
   assert.equal(chatMessages.length, 2, "subsequent remounts must never re-send already acknowledged completion");
 });
+
+test("plan card displays bound goal, revision, quota explainability, recomputes on mode switch, and sends identity on execute", async () => {
+  const toolCalls = [];
+  const context = vm.createContext({
+    window: { addEventListener() {} },
+    document: { documentElement: { dataset: {} }, getElementById() { return null; }, querySelectorAll() { return []; } },
+    navigator: { language: "zh-CN" },
+    setTimeout() {},
+    clearTimeout() {},
+  });
+  vm.runInContext(script, context);
+  const { bridge, state, renderPlanCard } = vm.runInContext("render = showToast = () => {}; ({bridge, state, renderPlanCard})", context);
+  bridge.initialized = true;
+  bridge.hostCapabilities = { message: false };
+
+  const v1Plan = {
+    view: "plan",
+    plan_id: "pln_1234567890",
+    task_id: "tsk_1234567890",
+    plan_revision: 1,
+    goal: "重构后端路由器与配额账本协议",
+    goal_digest: "abcd1234abcd1234",
+    config_digest: "cfg0000111122223",
+    playbook_id: "council_decision",
+    workflow_mode: "council",
+    recommendation: {
+      mode: "council",
+      profile: "council",
+      confidence_level: "high",
+      summary_zh: "智能推荐：并行决策",
+      pruning_reasons: {},
+    },
+    risk_notices: ["低置信度测试提示"],
+    available_models: [
+      {
+        route_id: "r_gem", account_id: "agy", channel_label: "Google AI Pro", model: "gemini-4-neon",
+        family: "gemini", harness: "antigravity", cost_mode: "subscription_quota", tier: "balanced",
+        quota_tier: "abundant", quota_source: "live_probe", quota_freshness: "fresh", remaining_fraction: 0.68,
+        supports_model_selection: true,
+      },
+      {
+        route_id: "r_codex", account_id: "codex", channel_label: "Codex Plus", model: "gpt-6.2-sol",
+        family: "openai", harness: "codex", cost_mode: "subscription_quota", tier: "economy_fast",
+        quota_tier: "abundant", quota_source: "static_rule", quota_freshness: "unknown", remaining_fraction: null,
+        supports_model_selection: true,
+      },
+    ],
+    roster: [
+      { stage_id: "analyst_a", route_id: "r_gem", fallback_route_ids: ["r_codex"], skipped: false },
+      { stage_id: "analyst_b", route_id: "r_codex", fallback_route_ids: ["r_gem"], skipped: false },
+      { stage_id: "analyst_c", skipped: true },
+      { stage_id: "decision", route_id: "r_gem", fallback_route_ids: ["r_codex"], skipped: false },
+    ],
+  };
+
+  bridge.callTool = async (name, args) => {
+    toolCalls.push({ name, args });
+    if (name === "hgrid_ui_open_console" && args.recompute_plan_id) {
+      return {
+        ...v1Plan,
+        ok: true,
+        plan_revision: 2,
+        workflow_mode: "relay",
+        playbook_id: "app_builder",
+        recommendation: {
+          mode: "relay",
+          profile: "arch_impl",
+          confidence_level: "high",
+          summary_zh: "智能推荐：级联实现 · 架构研发",
+          pruning_reasons: { ui_design: "无界面改动已省去" },
+        },
+        roster: [
+          { stage_id: "arch_design", title: "架构设计", route_id: "r_gem", fallback_route_ids: ["r_codex"], skipped: false },
+          { stage_id: "implement", title: "研发实现", route_id: "r_gem", fallback_route_ids: ["r_codex"], skipped: false },
+          { stage_id: "verify", title: "测试", route_id: "r_codex", fallback_route_ids: [], skipped: false },
+        ],
+      };
+    }
+    if (name === "hgrid_ui_execute_plan") {
+      return { ok: true, task_id: "tsk_1234567890", status: "running" };
+    }
+    if (name === "hgrid_ui_poll_events") {
+      return { ok: false, error: "task_not_found:tsk_1234567890" };
+    }
+    return { ok: true };
+  };
+
+  bridge.onToolResult({ structuredContent: v1Plan });
+  const htmlV1 = renderPlanCard(state.data);
+  assert.match(htmlV1, /重构后端路由器与配额账本协议/);
+  assert.match(htmlV1, /tsk_1234567890 · v1/);
+  assert.match(htmlV1, /主力充沛 · 实时探针 · 新鲜 · 68%/);
+  assert.match(htmlV1, /低置信度测试提示/);
+
+  // Switching mode calls server recompute, bumps revision to v2, recomputes seats & backups, and keeps goal displayed!
+  await context.window._mode("relay");
+  assert.equal(state.data.plan_revision, 2);
+  const htmlV2 = renderPlanCard(state.data);
+  assert.match(htmlV2, /重构后端路由器与配额账本协议/);
+  assert.match(htmlV2, /tsk_1234567890 · v2/);
+  assert.match(htmlV2, /裁剪理由/);
+  assert.ok(toolCalls.some(c => c.name === "hgrid_ui_open_console" && c.args.recompute_plan_id === "pln_1234567890" && c.args.workflow_mode === "relay"));
+
+  // Executing binds task_id, plan_revision, goal_digest, config_digest
+  await context.window._planExecute("pln_1234567890");
+  const execCall = toolCalls.find(c => c.name === "hgrid_ui_execute_plan");
+  assert.ok(execCall);
+  assert.equal(execCall.args.task_id, "tsk_1234567890");
+  assert.equal(execCall.args.plan_revision, 2);
+  assert.equal(execCall.args.goal_digest, "abcd1234abcd1234");
+  assert.equal(execCall.args.config_digest, "cfg0000111122223");
+});

@@ -12,6 +12,8 @@ from urllib.parse import urlparse
 
 from .. import __version__
 from ..config import GridConfig
+from ..control import ControlService
+from ..mcp_server import HarnessGridMCPServer, workflow_options, workflow_template
 from ..router.state_db import StateDB
 from ..security import atomic_write_text, ensure_secure_file
 from ..workflow.engine import WorkflowEngine
@@ -51,6 +53,8 @@ class HarnessGridHTTPServer(ThreadingHTTPServer):
         self.grid_config = config
         self.state_db = state_db
         self.engine = engine
+        self.control = ControlService(config, state_db, engine=engine)
+        self.mcp_bridge = HarnessGridMCPServer(config, state_db, engine=engine, ui_enabled=True)
         self.bearer_token = bearer_token
         super().__init__(server_address, HarnessGridRequestHandler)
 
@@ -137,6 +141,19 @@ class HarnessGridRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if parts == ["v1", "decisions"]:
+            records = self.server.state_db.list_decision_records(limit=50)
+            self._send_json(HTTPStatus.OK, {"ok": True, "decisions": records})
+            return
+
+        if len(parts) == 3 and parts[0] == "v1" and parts[1] == "plans":
+            plan = self.server.control.load_plan(parts[2])
+            if not plan:
+                self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": f"plan_not_found:{parts[2]}"})
+                return
+            self._send_json(HTTPStatus.OK, {"ok": True, "plan": plan})
+            return
+
         if parts == ["v1", "playbooks"]:
             pbs = list_playbooks()
             self._send_json(
@@ -195,6 +212,64 @@ class HarnessGridRequestHandler(BaseHTTPRequestHandler):
             body = self._read_json_body()
         except json.JSONDecodeError:
             self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid_json"})
+            return
+
+        if parts == ["v1", "plans"]:
+            goal = str(body.get("goal", "")).strip()
+            workspace_path = str(body.get("workspace_path", "")).strip()
+            if not goal or not workspace_path:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "goal and workspace_path required"})
+                return
+            opts = workflow_options(body)
+            res = self.server.control.plan_task(
+                goal=goal,
+                workspace_path=workspace_path,
+                playbook_id=workflow_template(opts, body),
+                design_context=body.get("design_context"),
+                strategy_override=body.get("strategy"),
+                pinned_routes=body.get("pinned_routes"),
+                check_command=body.get("check_command"),
+                workflow=opts,
+                host_mode_hint=body.get("host_mode_hint"),
+                host_profile_hint=body.get("host_profile_hint"),
+            )
+            self._send_json(HTTPStatus.OK, res)
+            return
+
+        if len(parts) == 4 and parts[0] == "v1" and parts[1] == "plans" and parts[3] == "recompute":
+            res = self.server.control.recompute_plan(
+                parts[2],
+                workflow_mode=body.get("workflow_mode"),
+                parallel=bool(body.get("parallel", False)),
+                custom_stages=body.get("custom_stages"),
+                workflow_title=body.get("workflow_title"),
+                goal=body.get("goal"),
+                strategy_override=body.get("strategy"),
+                pinned_routes=body.get("pinned_routes"),
+                host_profile_hint=body.get("host_profile_hint"),
+            )
+            status_code = HTTPStatus.OK if res.get("ok") else HTTPStatus.CONFLICT
+            self._send_json(status_code, res)
+            return
+
+        if len(parts) == 4 and parts[0] == "v1" and parts[1] == "plans" and parts[3] == "execute":
+            exec_args = {**body, "plan_id": parts[2]}
+            try:
+                res = self.server.mcp_bridge._call_tool("hgrid_ui_execute_plan", exec_args)
+            except ValueError as exc:
+                self._send_json(HTTPStatus.CONFLICT, {"ok": False, "error": str(exc)})
+                return
+            status_code = HTTPStatus.OK if res.get("ok", True) and "error" not in res else HTTPStatus.CONFLICT
+            self._send_json(status_code, res)
+            return
+
+        if parts == ["v1", "decisions", "replay"]:
+            target = body.get("record_id") or body.get("record")
+            if not target:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "record_id or record required"})
+                return
+            res = self.server.control.replay_decision(target)
+            self._send_json(HTTPStatus.OK if res.get("ok") else HTTPStatus.NOT_FOUND, res)
             return
 
         if parts == ["v1", "tasks"]:

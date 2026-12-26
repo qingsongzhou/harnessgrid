@@ -40,6 +40,85 @@ class QuotaTier(str, Enum):
     SCARCE = "scarce"       # Sub-allocated third-party partner pool or high-burn Opus tier
 
 
+class QuotaFreshness(str, Enum):
+    FRESH = "fresh"
+    STALE = "stale"
+    UNKNOWN = "unknown"
+
+
+class QuotaSource(str, Enum):
+    STATIC_RULE = "static_rule"
+    LIVE_PROBE = "live_probe"
+    USER_OVERRIDE = "user_override"
+
+
+class HysteresisState(str, Enum):
+    NORMAL = "normal"
+    DEGRADED = "degraded"
+    EXHAUSTED = "exhausted"
+
+
+@dataclass(frozen=True)
+class QuotaSnapshot:
+    """Normalized quota state for a shared account/channel pool."""
+
+    quota_pool_id: str
+    quota_tier: QuotaTier
+    static_tier: QuotaTier
+    quota_source: str = QuotaSource.STATIC_RULE.value
+    remaining_fraction: float | None = None
+    observed_at: str | None = None
+    freshness: str = QuotaFreshness.UNKNOWN.value
+    reset_at: str | None = None
+    cooldown_until: str | None = None
+    exhausted: bool = False
+    hysteresis_state: str = HysteresisState.NORMAL.value
+    degrade_reason: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "quota_pool_id": self.quota_pool_id,
+            "quota_tier": self.quota_tier.value,
+            "static_tier": self.static_tier.value,
+            "quota_source": self.quota_source,
+            "remaining_fraction": self.remaining_fraction,
+            "observed_at": self.observed_at,
+            "freshness": self.freshness,
+            "reset_at": self.reset_at,
+            "cooldown_until": self.cooldown_until,
+            "exhausted": self.exhausted,
+            "hysteresis_state": self.hysteresis_state,
+            "degrade_reason": self.degrade_reason,
+        }
+
+
+@dataclass(frozen=True)
+class PoolLease:
+    """Atomic SQLite concurrency lease for a shared quota pool."""
+
+    lease_id: str
+    quota_pool_id: str
+    task_id: str
+    stage_id: str
+    acquired_at: str
+    expires_at: str
+    status: str = "active"  # active | released | expired
+
+
+@dataclass(frozen=True)
+class PlanIdentity:
+    """Unified immutable identity binding plan, card, confirmation, and launch."""
+
+    plan_id: str
+    task_id: str
+    plan_revision: int
+    goal_digest: str
+    config_digest: str
+    workflow_mode: str
+    created_at: str
+    expires_at: str
+
+
 @dataclass(frozen=True)
 class RouteSpec:
     """A concrete executable lane: {node}:{harness}:{account_id}:{model}."""
@@ -55,10 +134,22 @@ class RouteSpec:
     source: str = "configured"
     usable: bool = True
     quota_tier: QuotaTier = QuotaTier.STANDARD
+    quota_pool_id: str = ""
+    quota_source: str = QuotaSource.STATIC_RULE.value
+    quota_freshness: str = QuotaFreshness.UNKNOWN.value
+    remaining_fraction: float | None = None
+    quota_observed_at: str | None = None
+    quota_reset_at: str | None = None
 
     @property
     def route_id(self) -> str:
         return f"{self.node}:{self.harness}:{self.account_id}:{self.model}"
+
+    @property
+    def effective_quota_pool_id(self) -> str:
+        if self.quota_pool_id:
+            return self.quota_pool_id
+        return f"{self.harness}:{self.account_id}:default"
 
 
 @dataclass(frozen=True)

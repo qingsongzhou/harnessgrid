@@ -25,6 +25,7 @@ VALID_STRATEGIES = {"balanced", "quota_saver", "quality_first", "speed_first"}
 VALID_EXHAUSTED_POLICIES = {"fail", "wait_reset"}
 VALID_ACCOUNT_KINDS = {"subscription_oauth", "subscription_plan", "metered_api"}
 VALID_WORKSPACE_DRIVERS = {"auto", "git_worktree", "folder_sandbox"}
+VALID_QUOTA_TIERS = {"abundant", "standard", "scarce"}
 
 
 @dataclass(frozen=True)
@@ -47,6 +48,10 @@ class RoutingConfig:
     implementation_timeout_seconds: int = 1800
     review_timeout_seconds: int = 600
     early_synthesis: bool = False
+    plan_ttl_seconds: int = 1800
+    max_pool_concurrency: int = 4
+    verify_context_max_chars: int = 24000
+    verify_context_max_tokens: int = 6000
 
 
 @dataclass(frozen=True)
@@ -70,6 +75,8 @@ class AccountConfig:
     attempt_reserve: float | None = None
     models: tuple[str, ...] = ()
     extra_env: Mapping[str, str] = field(default_factory=dict)
+    model_quotas: Mapping[str, str] = field(default_factory=dict)
+    pool_concurrency: int | None = None
 
 
 @dataclass(frozen=True)
@@ -142,10 +149,20 @@ def parse_config_mapping(raw: Mapping[str, Any]) -> GridConfig:
             raise ConfigError(f"routing.{key} must be an integer between 1 and 7200 seconds")
         return value
 
+    def positive_int(key: str, default: int, *, min_val: int = 1, max_val: int = 86400) -> int:
+        value = rt_raw.get(key, default)
+        if type(value) is not int or not min_val <= value <= max_val:
+            raise ConfigError(f"routing.{key} must be an integer between {min_val} and {max_val}")
+        return value
+
     routing = RoutingConfig(
         implementation_timeout_seconds=timeout("implementation_timeout_seconds", 1800),
         review_timeout_seconds=timeout("review_timeout_seconds", 600),
         early_synthesis=rt_raw.get("early_synthesis") is True,
+        plan_ttl_seconds=positive_int("plan_ttl_seconds", 1800, min_val=5, max_val=86400),
+        max_pool_concurrency=positive_int("max_pool_concurrency", 4, min_val=1, max_val=64),
+        verify_context_max_chars=positive_int("verify_context_max_chars", 24000, min_val=1000, max_val=200000),
+        verify_context_max_tokens=positive_int("verify_context_max_tokens", 6000, min_val=256, max_val=64000),
         mode=mode,
         strategy=strategy,
         enforce_cross_family_review=bool(rt_raw.get("enforce_cross_family_review", True)),
@@ -208,6 +225,25 @@ def parse_config_mapping(raw: Mapping[str, Any]) -> GridConfig:
         if not isinstance(extra_env_raw, Mapping):
             raise ConfigError(f"Account {acc_id!r} extra_env must be a string mapping")
 
+        model_quotas_raw = item.get("model_quotas") or {}
+        if not isinstance(model_quotas_raw, Mapping):
+            raise ConfigError(f"Account {acc_id!r} model_quotas must be a mapping")
+        model_quotas: dict[str, str] = {}
+        for mq_k, mq_v in model_quotas_raw.items():
+            tier_val = str(mq_v).strip().lower()
+            if tier_val not in VALID_QUOTA_TIERS:
+                raise ConfigError(
+                    f"Account {acc_id!r} model_quotas.{mq_k} must be one of {sorted(VALID_QUOTA_TIERS)}, got {mq_v!r}"
+                )
+            model_quotas[str(mq_k).strip()] = tier_val
+
+        pool_conc_raw = item.get("pool_concurrency")
+        pool_concurrency: int | None = None
+        if pool_conc_raw is not None:
+            if type(pool_conc_raw) is not int or not (1 <= pool_conc_raw <= 64):
+                raise ConfigError(f"Account {acc_id!r} pool_concurrency must be an integer between 1 and 64")
+            pool_concurrency = pool_conc_raw
+
         display_name_raw = item.get("display_name")
         display_name = str(display_name_raw).strip() if display_name_raw is not None and str(display_name_raw).strip() else None
 
@@ -224,6 +260,8 @@ def parse_config_mapping(raw: Mapping[str, Any]) -> GridConfig:
             attempt_reserve=attempt_reserve,
             models=tuple(m.strip() for m in models_raw if m.strip()),
             extra_env={str(k): str(v) for k, v in extra_env_raw.items()},
+            model_quotas=model_quotas,
+            pool_concurrency=pool_concurrency,
         )
 
     return GridConfig(
