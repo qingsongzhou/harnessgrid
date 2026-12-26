@@ -32,10 +32,19 @@ DEFAULT_HARNESS_MODELS: dict[str, tuple[str, ...]] = {
     "codex": ("gpt-6.2-sol", "gpt-6.3-astra", "gpt-5.6-luna"),
     "antigravity": ("gemini-4-carbon", "gemini-4-neon"),
     "claude-code": ("claude-sonnet-4-6",),
-    "dsh": ("deepseek-v4-flash", "deepseek-v4-pro"),
+    "dsh": ("profile-default",),
     "grok": ("grok-4.7",),
     "opencode": ("default",),
 }
+
+HARNESS_SUPPORTS_MODEL_SELECTION: dict[str, bool] = {
+    "dsh": False,
+}
+
+
+def harness_supports_model_selection(harness: str) -> bool:
+    """Return False when a harness CLI has no per-invocation model flag (uses local profile config)."""
+    return HARNESS_SUPPORTS_MODEL_SELECTION.get(harness.strip().lower(), True)
 
 HARNESS_BINARIES: dict[str, tuple[str, ...]] = {
     "codex": ("codex",),
@@ -202,14 +211,37 @@ def _codex_models() -> list[str]:
 def discover_live_models(harness: str, *, timeout: int = 8) -> dict[str, Any]:
     """Query a local CLI harness for its live available model list (zero LLM tokens)."""
     harness_key = harness.strip().lower()
+    if not harness_supports_model_selection(harness_key):
+        return {
+            "supported": False,
+            "supports_model_selection": False,
+            "ok": True,
+            "source": "cli_profile_default",
+            "models": list(DEFAULT_HARNESS_MODELS.get(harness_key, ("profile-default",))),
+            "error": None,
+        }
     if harness_key == "codex":
         models = _codex_models()
         if models:
-            return {"supported": True, "ok": True, "source": "codex_cache", "models": models, "error": None}
+            return {
+                "supported": True,
+                "supports_model_selection": True,
+                "ok": True,
+                "source": "codex_cache",
+                "models": models,
+                "error": None,
+            }
     if harness_key == "grok":
         binary = _probe_binary(HARNESS_BINARIES.get("grok", ("grok",))).get("binary")
         if not binary:
-            return {"supported": True, "ok": False, "source": "cli_live", "models": [], "error": "binary_not_found"}
+            return {
+                "supported": True,
+                "supports_model_selection": True,
+                "ok": False,
+                "source": "cli_live",
+                "models": [],
+                "error": "binary_not_found",
+            }
         try:
             proc = subprocess.run(
                 [binary, "models"],
@@ -221,17 +253,26 @@ def discover_live_models(harness: str, *, timeout: int = 8) -> dict[str, Any]:
             parsed = parse_grok_models_output(proc.stdout or "")
             return {
                 "supported": True,
+                "supports_model_selection": True,
                 "ok": proc.returncode == 0 and bool(parsed),
                 "source": "cli_live",
                 "models": parsed,
                 "error": None if parsed else (proc.stderr.strip()[:160] or "empty_model_list"),
             }
         except (OSError, subprocess.SubprocessError) as exc:
-            return {"supported": True, "ok": False, "source": "cli_live", "models": [], "error": str(exc)[:160]}
+            return {
+                "supported": True,
+                "supports_model_selection": True,
+                "ok": False,
+                "source": "cli_live",
+                "models": [],
+                "error": str(exc)[:160],
+            }
 
     fallback = list(DEFAULT_HARNESS_MODELS.get(harness_key, ()))
     return {
         "supported": False,
+        "supports_model_selection": True,
         "ok": True,
         "source": "builtin_fallback",
         "models": fallback,
@@ -247,10 +288,16 @@ def probe_local_harnesses(
     report: dict[str, dict[str, Any]] = {}
     for harness_name, binaries in HARNESS_BINARIES.items():
         if adapters and harness_name in adapters:
-            report[harness_name] = adapters[harness_name].probe_local()
+            info = dict(adapters[harness_name].probe_local())
+            info.setdefault(
+                "supports_model_selection",
+                getattr(adapters[harness_name], "supports_model_selection", harness_supports_model_selection(harness_name)),
+            )
+            report[harness_name] = info
         else:
             info = _probe_binary(binaries, versions=versions)
             info["harness"] = harness_name
+            info["supports_model_selection"] = harness_supports_model_selection(harness_name)
             info["models"] = list(DEFAULT_HARNESS_MODELS.get(harness_name, ())) if info["installed"] else []
             if harness_name == "codex" and info["installed"]:
                 info["models"] = discover_live_models(harness_name)["models"]
@@ -284,7 +331,10 @@ def build_routes_from_config(
         )
         harness_info = probed.get(acc.harness, {})
         installed = harness_info.get("installed", True) if config.routing.auto_discover_harnesses else True
-        models = acc.models or tuple(harness_info.get("models") or DEFAULT_HARNESS_MODELS.get(acc.harness, ("default",)))
+        if not harness_supports_model_selection(acc.harness):
+            models = DEFAULT_HARNESS_MODELS.get(acc.harness, ("profile-default",))
+        else:
+            models = acc.models or tuple(harness_info.get("models") or DEFAULT_HARNESS_MODELS.get(acc.harness, ("default",)))
         for model in models:
             fam, tier, caps = profile_model(model, account_family=acc.family, rules=active_rules)
             spec = RouteSpec(
@@ -308,7 +358,10 @@ def build_routes_from_config(
                 continue
             acc_id = f"auto_{harness_name.replace('-', '_')}"
             default_fam = HARNESS_DEFAULT_FAMILY.get(harness_name, "generic")
-            models = tuple(info.get("models") or DEFAULT_HARNESS_MODELS.get(harness_name, ("default",)))
+            if not harness_supports_model_selection(harness_name):
+                models = DEFAULT_HARNESS_MODELS.get(harness_name, ("profile-default",))
+            else:
+                models = tuple(info.get("models") or DEFAULT_HARNESS_MODELS.get(harness_name, ("default",)))
             for model in models:
                 fam, tier, caps = profile_model(model, account_family=default_fam, rules=active_rules)
                 spec = RouteSpec(

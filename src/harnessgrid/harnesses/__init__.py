@@ -19,7 +19,8 @@ def default_adapter_registry() -> dict[str, HarnessAdapter]:
         "dsh": GenericCLIAdapter(
             "dsh",
             ["dsh", "--profile", "headless", "--approval-policy", "never", "{prompt}"],
-            default_models=("deepseek-v4-flash", "deepseek-v4-pro"),
+            default_models=("profile-default",),
+            supports_model_selection=False,
         ),
         "grok": GenericCLIAdapter(
             "grok",

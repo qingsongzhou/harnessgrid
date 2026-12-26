@@ -13,6 +13,11 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+try:
+    from _env import IsolatedEnvTestCase
+except ImportError:
+    from tests._env import IsolatedEnvTestCase
+
 from harnessgrid.config import AccountConfig, GridConfig, RoutingConfig
 from harnessgrid.contracts import CostMode, FailureBucket, HarnessRequest, ModelTier, RouteSpec, StageRequirement
 from harnessgrid.harnesses import GenericCLIAdapter, MockHarnessAdapter, build_clean_subprocess_env
@@ -22,7 +27,7 @@ from harnessgrid.router.selector import SmartSelector
 from harnessgrid.router.state_db import StateDB
 
 
-class TestM2RouterAndAdapters(unittest.TestCase):
+class TestM2RouterAndAdapters(IsolatedEnvTestCase):
     def test_codex_cache_filters_hidden_and_recovers_from_invalid_json(self):
         with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {"CODEX_HOME": home}):
             cache = Path(home) / "models_cache.json"
@@ -267,6 +272,110 @@ class TestM2RouterAndAdapters(unittest.TestCase):
             ranked_after = selector.rank_routes(stage, strategy_override="balanced")
             self.assertEqual(len(ranked_after), 1)
             self.assertEqual(ranked_after[0].route.route_id, metered_fast.route_id)
+
+    def test_dsh_adapter_discovery_control_and_ui_honestly_report_model_selection_limit(self) -> None:
+        """P0-1: dsh CLI has no --model flag; adapter, discovery, control plane & UI expose profile-default honestly."""
+        from harnessgrid.control import ControlService
+        from harnessgrid.harnesses import default_adapter_registry
+        from harnessgrid.router.discovery import harness_supports_model_selection
+        from harnessgrid.ui_assets import load_app_html
+
+        adapters = default_adapter_registry()
+        dsh = adapters["dsh"]
+        agy = adapters["antigravity"]
+
+        self.assertFalse(dsh.supports_model_selection)
+        self.assertFalse(harness_supports_model_selection("dsh"))
+        self.assertTrue(agy.supports_model_selection)
+        self.assertTrue(harness_supports_model_selection("antigravity"))
+        self.assertEqual(dsh.default_models, ("profile-default",))
+        self.assertFalse(any("{model}" in part for part in dsh.command_template))
+        self.assertIn("--approval-policy", dsh.command_template)
+        self.assertIn("never", dsh.command_template)
+
+        # Verify actual argv passed by dsh (no --model) and agy (read_only vs sandbox_write)
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            dsh_route = RouteSpec("local", "dsh", "ds_acc", "deepseek", "profile-default")
+            with patch("harnessgrid.harnesses.generic_cli.run_subprocess_isolated", return_value=(0, "OK", "", 5, False)) as run:
+                resp = dsh.invoke(HarnessRequest("t1", "s1", dsh_route, "hello", cwd, write_mode="read_only"))
+            self.assertEqual(run.call_args.args[0], ["dsh", "--profile", "headless", "--approval-policy", "never", "hello"])
+            self.assertNotIn("--model", run.call_args.args[0])
+            self.assertEqual(resp.evidence_level, "profile_default")
+            self.assertIsNone(resp.observed_model)
+
+            agy_route = RouteSpec("local", "antigravity", "agy_acc", "gemini", "gemini-4-carbon")
+            with patch("harnessgrid.harnesses.generic_cli.run_subprocess_isolated", return_value=(0, "OK", "", 5, False)) as run:
+                agy.invoke(HarnessRequest("t1", "s1", agy_route, "hello", cwd, write_mode="read_only"))
+            self.assertNotIn("--dangerously-skip-permissions", run.call_args.args[0])
+            self.assertIn("--model", run.call_args.args[0])
+
+            with patch("harnessgrid.harnesses.generic_cli.run_subprocess_isolated", return_value=(0, "OK", "", 5, False)) as run:
+                agy.invoke(HarnessRequest("t1", "s2", agy_route, "edit", cwd, write_mode="sandbox_write"))
+            self.assertIn("--dangerously-skip-permissions", run.call_args.args[0])
+
+        # Discovery collapses legacy DSH model lists to profile-default
+        live = discover_live_models("dsh")
+        self.assertFalse(live["supported"])
+        self.assertFalse(live["supports_model_selection"])
+        self.assertEqual(live["source"], "cli_profile_default")
+        self.assertEqual(live["models"], ["profile-default"])
+
+        cfg = GridConfig(
+            routing=RoutingConfig(auto_discover_harnesses=False),
+            accounts={
+                "deepseek_direct": AccountConfig(
+                    account_id="deepseek_direct",
+                    kind="metered_api",
+                    family="deepseek",
+                    harness="dsh",
+                    models=("deepseek-v4-flash", "deepseek-v4-pro"),
+                ),
+                "codex_sub": AccountConfig(
+                    account_id="codex_sub",
+                    kind="subscription_oauth",
+                    family="openai",
+                    harness="codex",
+                    models=("gpt-6.2-sol",),
+                ),
+            },
+        )
+        routes = build_routes_from_config(cfg, probe_report={})
+        dsh_routes = [r for r in routes if r.harness == "dsh"]
+        self.assertEqual([r.model for r in dsh_routes], ["profile-default"])
+
+        # ControlService snapshot, plan, and sync_channel_models report supports_model_selection accurately
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = StateDB(root / "state")
+            svc = ControlService(cfg, db, config_path=root / "config.toml")
+            fake_probe = {
+                "dsh": {"installed": True, "binary": "/usr/bin/dsh", "version": "0.2", "harness": "dsh", "models": ["profile-default"], "supports_model_selection": False},
+                "codex": {"installed": True, "binary": "/usr/bin/codex", "version": "1.0", "harness": "codex", "models": ["gpt-6.2-sol"], "supports_model_selection": True},
+            }
+            with patch("harnessgrid.control.probe_local_harnesses", return_value=fake_probe):
+                snap = svc.get_console_snapshot()
+                plan = svc.plan_task(goal="review", workspace_path=str(root), playbook_id="council_decision")
+            acc_by_id = {a["account_id"]: a for a in snap["accounts"]}
+            self.assertFalse(acc_by_id["deepseek_direct"]["supports_model_selection"])
+            self.assertEqual(acc_by_id["deepseek_direct"]["models"], ["profile-default"])
+            self.assertTrue(acc_by_id["codex_sub"]["supports_model_selection"])
+
+            avail_by_harness = {m["harness"]: m for m in plan["available_models"]}
+            self.assertFalse(avail_by_harness["dsh"]["supports_model_selection"])
+            self.assertEqual(avail_by_harness["dsh"]["model"], "profile-default")
+            self.assertTrue(avail_by_harness["codex"]["supports_model_selection"])
+
+            sync_res = svc.sync_channel_models(account_id="deepseek_direct")
+            self.assertFalse(sync_res["supports_model_selection"])
+            self.assertEqual(sync_res["discovered_models"], ["profile-default"])
+            self.assertEqual(sync_res["removed_models"], ["deepseek-v4-flash", "deepseek-v4-pro"])
+
+        html = load_app_html()
+        self.assertIn("function _supportsModelSelection(", html)
+        self.assertIn("supports_model_selection !== false", html)
+        self.assertIn("该 CLI 不支持 --model 参数", html)
+        self.assertIn("This CLI has no --model flag", html)
 
 
 if __name__ == "__main__":

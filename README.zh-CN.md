@@ -54,7 +54,9 @@ HarnessGrid 帮你把这些 AI 组织成一支听你指挥的小团队：**重�
 
 如果你使用的工具**未安装可视化插件**（例如 DeepSeek Harness、Claude Code，或只安装了 CLI 与通用 Skill `hgrid connect --target skills`），对话中不会弹出排班卡，直接用自然语言说明每个阶段要用的渠道、模型与替补即可：
 
-> `请用 HarnessGrid 接力实现登录页验证码倒计时：架构设计用 Antigravity 的 gemini-4-carbon，编码实现用 Codex 的 gpt-6.2-astra（替补用 DeepSeek Harness 的 deepseek-v4-flash），验收用 Antigravity 的 claude-opus-5-5。先列出文字排班方案等我确认，再执行。`
+> `请用 HarnessGrid 接力实现登录页验证码倒计时：架构设计用 Antigravity 的 gemini-4-carbon，编码实现用 Codex 的 gpt-6.2-astra（替补用 DeepSeek Harness 本机配置模型 profile-default），验收用 Antigravity 的 gemini-4-neon。先列出文字排班方案等我确认，再执行。`
+
+*注：`dsh --profile headless` 当前不提供 `--model` 参数，因此 DeepSeek Harness 渠道不支持逐阶段切换模型，始终使用本机 DSH 配置中的默认模型。*
 
 Agent 会以文字方式列出排班、渠道和计费类型供你确认，随后调用 `hgrid` 完成全流程；如果需要图形界面统一调整全局默认排班或同步模型，也可以随时在终端运行 `hgrid console` 在本机浏览器打开控制台。
 
@@ -76,6 +78,7 @@ Agent 会以文字方式列出排班、渠道和计费类型供你确认，随�
 
 - **会不会偷偷花钱？** 不会。默认排班与“按默认配置直启”都只使用你已有的订阅渠道；**只有你在排班卡上主动选择了「按量计费」渠道**（如 DeepSeek Harness 按量 API）并确认启动，才会产生按量费用。
 - **支持无人值守自动执行吗？** 支持。只要在指令中明确说明“按默认配置执行”（或开启相应默认规则），HarnessGrid 就会按你在全局配置中预设的订阅排班直接启动执行，同时依然保留独立副本隔离与防越权护栏。
+- **子 CLI 会跳过权限确认吗？Git worktree 等于操作系统沙箱吗？** 不等于。Git worktree 与目录副本只提供**文件编辑隔离**（保护主分支/原目录不被直接改写），**并非操作系统/内核/虚拟机沙箱**，子进程仍拥有当前宿主账号的系统权限。为了在非交互模式下运行，Antigravity（`agy`）会在写入阶段（`sandbox_write`）追加 `--dangerously-skip-permissions`，而 DeepSeek Harness（`dsh`）当前在所有调用阶段都会传入 `--approval-policy never`（不限于写入阶段）。切勿在宿主环境直接对不可信仓库或提示词执行写操作，请放在容器或虚拟机中运行；详见 [SECURITY.md](SECURITY.md)。
 - **我的数据会发到哪里？** HarnessGrid 在你本机调度任务，本身不收集或上传任何遥测数据；你的提问、相关文件和阶段成果只会发送给**你在本轮任务中选定的 AI 服务商**。
 - **不懂编程也能用吗？** 做方案评审、资料对比、内容撰写这类「并行决策」或「自定义文档流程」，全程用日常中文提问即可。首次安装需要本机具备 Python 与 Git，推荐直接用下方「交给你的 AI 助手代装」。
 - **HarnessGrid 自带免费 AI 额度吗？ / 多个 AI 意见一致就一定对吗？** 它本身是本地协作调度工具，真实任务调用你自己的 AI 账号/渠道；多 AI 交叉评审能明显减少单一模型的盲区，但仍可能存在共同误判，关键决策请人工把关。
@@ -152,7 +155,7 @@ hgrid routes --role verifier
 | --- | --- | --- |
 | **可视化插件宿主（已适配验证）** | Codex、Antigravity | 安装本地插件后自带 MCP Apps 可视化排班卡与任务卡（插件已集成 Skill，无需重复配置） |
 | **纯自然语言 / Skill / CLI 宿主** | DeepSeek Harness、Claude Code 及其他支持 Agent Skills 或命令行的工具 | 暂未开发或验证专用可视化插件；通过通用 Skill（`hgrid connect --target skills`）、文本 MCP 或 `hgrid run` 以纯自然语言全流程使用，可随时用 `hgrid console` 打开浏览器控制台 |
-| **可被调度的干活渠道（底层 CLI）** | Codex、Antigravity、Claude Code、Grok Build、DeepSeek Harness（`dsh`）等 | 作为后端执行引擎被调度（支持订阅与显式授权的按量渠道） |
+| **可被调度的干活渠道（底层 CLI）** | Codex、Antigravity、Claude Code、Grok Build、DeepSeek Harness（`dsh`）等 | 作为后端执行引擎被调度（默认订阅，按量需显式授权）；注：`dsh` 无 `--model` 参数，始终使用本机配置模型（`profile-default`）且传入 `--approval-policy never` |
 
 > 发现本地 CLI 不代表拥有可用额度；模型核实能力、账号权限与卡片支持程度因渠道而异，跨家族评审取决于实际排班。详见[验证范围](docs/release.md)。
 
@@ -172,7 +175,7 @@ hgrid routes --role verifier
 
 ## 费用、安全与卸载
 
-- **费用与数据边界**：AI 服务商可能收到你的提示词、上一步阶段成果及相关项目文件，请提前确认所选订阅或 API 的使用条款。工作区隔离（Git worktree / 文件夹沙盒）保护主目录不被直接改写，但子进程仍具备当前系统账号权限。详见[安全说明](SECURITY.md)。
+- **费用与数据边界**：AI 服务商可能收到你的提示词、上一步阶段成果及相关项目文件，请提前确认所选订阅或 API 的使用条款。工作区隔离（Git worktree / 文件夹沙盒）仅保护主目录不被直接改写，并非 OS/VM 沙箱，子进程仍具备当前系统账号权限；且非交互调用时 `agy` 写入阶段会追加 `--dangerously-skip-permissions`，`dsh` 所有阶段均传入 `--approval-policy never`。详见[安全说明](SECURITY.md)。
 - **干净卸载**：先按[桌面安装指南](docs/hosts.md)移除插件与一键安装的 CLI；仅 pip 安装用户执行 `python -m pip uninstall harnessgrid`。本地配置、任务记录与备份会保留供你检查。
 
 [验收清单](docs/release.md) · [参与贡献](CONTRIBUTING.md) · 采用 [Apache-2.0](LICENSE) 许可证。

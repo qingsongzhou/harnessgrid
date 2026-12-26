@@ -15,9 +15,26 @@
 
 ## Before promoting a candidate
 
-1. Run [the build and tests](../CONTRIBUTING.md) from the same commit as the candidate. Verify the version, license, resources and checksums. Run `gitleaks git --redact --log-opts="--all --full-history"` and scan extracted distribution contents. Check private paths, network identifiers, fixture data, author metadata, documentation and demo frames manually. Do not attach raw findings.
-2. On **each** desktop client, use a clean profile and a synthetic repository. Record versions, package hash, first-run timing, redacted screenshots, observed routes and verdict. Use approved test channels only. Simulate rate limits with test adapters, never spend live quota to cause them.
-3. Keep a separate record per scenario below. Mark any skipped or unobserved item explicitly. Require passing CI, no unapproved charges, no unapproved substitutions, no false success, no user file loss and owner approval before public visibility or publishing artifacts.
+1. Run [the build and tests](../CONTRIBUTING.md) from the same commit as the candidate in **both** a clean shell and a worker-polluted shell (`HGRID_CHILD_WORKER=1 HGRID_MCP_UI=1 PYTHONPATH=src python3 -m unittest discover -s tests -v`), plus `node --test tests/card_launch.test.mjs` and the inline card `<script>` `node --check`. Verify the version, license, resources (`docs/demo.cast`, `docs/harnessgrid.mp4`, screenshots), and checksums via `python -m build` and `python scripts/check_wheel.py dist/*.whl`.
+2. Run secret & clean-room hygiene scans on the **final** release commit and extracted distribution archives:
+   ```bash
+   gitleaks git --redact --log-opts="--all --full-history"
+   # Also extract sdist (.tar.gz) and wheel (.whl) into a temporary directory and run:
+   gitleaks dir --redact <extracted-dist-dir>
+   ```
+   Check private paths, usernames, hostnames, network identifiers, fixture data, author metadata, documentation, and demo frames manually. Do not attach raw findings.
+3. Verify adapter & security disclosures stay truthful:
+   - `dsh` (`dsh --profile headless`) exposes `profile-default` (`supports_model_selection = false`) with no unfulfillable per-stage model picker.
+   - `README.md`, `README.zh-CN.md`, and `SECURITY.md` accurately disclose `agy --dangerously-skip-permissions` (`sandbox_write`), `dsh --approval-policy never` (all invocations), and that Git worktrees / folder copies isolate edits rather than providing an OS/VM sandbox.
+4. On **each** desktop client (Codex and Antigravity), use a clean profile and a synthetic repository. Record versions, package hash, first-run timing, redacted screenshots, observed routes, and verdict in the table below. Use approved test channels only. Simulate rate limits with test adapters; never spend live quota to cause them.
+5. Keep a separate record per scenario below. Mark any skipped or unobserved item explicitly. Require passing CI on the final candidate commit, zero gitleaks findings, no unapproved charges, no unapproved substitutions, no false success, no user file loss, and owner approval before public visibility or publishing artifacts.
+
+### Native host clean-environment acceptance · 原生宿主干净环境验收（P0-4）
+
+| Host | Client / CLI version & OS | Package SHA-256 | Install & uninstall | Council (2/3 & missing seat) | Relay (edit / verify / apply / rollback) | Failover (Primary → Standby → Rescue) | Verdict |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Codex (clean profile) | Pending | — | Pending | Pending | Pending | Pending | Hold |
+| Antigravity (clean profile) | Pending | — | Pending | Pending | Pending | Pending | Hold |
 
 | Scenario | Steps and pass criteria |
 | --- | --- |

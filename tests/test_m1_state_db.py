@@ -10,6 +10,11 @@ import sys
 import tempfile
 import threading
 import unittest
+
+try:
+    from _env import IsolatedEnvTestCase
+except ImportError:
+    from tests._env import IsolatedEnvTestCase
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -18,7 +23,7 @@ from harnessgrid.router.state_db import StateDB, StateStoreUnavailableError
 from harnessgrid.security import SecretLeakError
 
 
-class TestM1StateDB(unittest.TestCase):
+class TestM1StateDB(IsolatedEnvTestCase):
     def test_concurrent_budget_reservations_never_overspend(self) -> None:
         """AC-06: 20 concurrent threads racing on daily_budget=1.50, reserve=0.50 admit strictly 3."""
         with tempfile.TemporaryDirectory() as tmp:

@@ -7,6 +7,11 @@ import os
 import sys
 import tempfile
 import unittest
+
+try:
+    from _env import IsolatedEnvTestCase
+except ImportError:
+    from tests._env import IsolatedEnvTestCase
 from pathlib import Path
 from unittest import mock
 
@@ -29,7 +34,7 @@ def _synthetic_api_token() -> str:
     return "s" + "k-proj-" + ("A9b8C7d6" * 3)
 
 
-class TestM1SecurityAndConfig(unittest.TestCase):
+class TestM1SecurityAndConfig(IsolatedEnvTestCase):
     def test_atomic_write_json_sets_0600_and_blocks_secrets(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "nested" / "artifact.json"

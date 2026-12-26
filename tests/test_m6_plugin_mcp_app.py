@@ -6,6 +6,11 @@ import json
 import stat
 import tempfile
 import unittest
+
+try:
+    from _env import IsolatedEnvTestCase
+except ImportError:
+    from tests._env import IsolatedEnvTestCase
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
@@ -21,7 +26,7 @@ from harnessgrid.ui_assets import APP_HTML_MIME, APP_HTML_URI
 from harnessgrid.workflow.engine import WorkflowEngine
 
 
-class TestM6PluginMCPApp(unittest.TestCase):
+class TestM6PluginMCPApp(IsolatedEnvTestCase):
     def test_token_efficiency_p0_p1_p2_overhaul(self) -> None:
         from dataclasses import replace
         from threading import Event

@@ -19,7 +19,13 @@ from typing import Any, Mapping, Sequence
 from . import __version__
 from .config import ConfigError, GridConfig, default_config_path, load_config, parse_config_mapping
 from .contracts import CostMode, HarnessRequest, ModelTier, StageRequirement
-from .router.discovery import discover_live_models, probe_local_harnesses, sync_discovered_routes
+from .router.discovery import (
+    DEFAULT_HARNESS_MODELS,
+    discover_live_models,
+    harness_supports_model_selection,
+    probe_local_harnesses,
+    sync_discovered_routes,
+)
 from .router.selector import SmartSelector
 from .router.state_db import StateDB
 from .security import sanitize_mapping, sanitize_text, sha256_bytes
@@ -442,6 +448,7 @@ class ControlService:
                     "tier": r.tier.value,
                     "cost_mode": r.cost_mode.value,
                     "usable": r.usable,
+                    "supports_model_selection": harness_supports_model_selection(r.harness),
                     "cooldown": cd,
                 }
             )
@@ -450,6 +457,12 @@ class ControlService:
         budgets_view: list[dict[str, Any]] = []
         for acc_id, acc in sorted(self.config.accounts.items()):
             probe_info = probed.get(acc.harness)
+            supports_model_sel = harness_supports_model_selection(acc.harness)
+            effective_models = (
+                list(acc.models)
+                if supports_model_sel
+                else list(DEFAULT_HARNESS_MODELS.get(acc.harness, ("profile-default",)))
+            )
             accounts_view.append(
                 {
                     "account_id": acc_id,
@@ -464,7 +477,8 @@ class ControlService:
                     "broken_path": probe_info.get("broken_path") if isinstance(probe_info, Mapping) else None,
                     "credential_type": _credential_type_for_account(acc.kind, acc.secret_uri),
                     "is_configured": bool(acc.kind == "subscription_oauth" or acc.secret_uri),
-                    "models": list(acc.models),
+                    "supports_model_selection": supports_model_sel,
+                    "models": effective_models,
                 }
             )
             if acc.kind == "metered_api":
@@ -982,6 +996,7 @@ class ControlService:
                 "harness": r.harness,
                 "cost_mode": r.cost_mode.value,
                 "tier": r.tier.value,
+                "supports_model_selection": harness_supports_model_selection(r.harness),
             }
             for r in synced
             if r.usable
@@ -997,6 +1012,7 @@ class ControlService:
             harness_name = str(item.get("harness") or (spec.harness if spec else ""))
             copy_item["account_id"] = acc_id
             copy_item["channel_label"] = self._channel_label(harness_name, acc_id) if acc_id else harness_name
+            copy_item["supports_model_selection"] = harness_supports_model_selection(harness_name) if harness_name else True
             copy_item["selection_mode"] = "pinned" if sid in explicit_pins else "auto"
             copy_item["fallback_route_ids"] = (fallback_routes or {}).get(sid, copy_item.get("fallback_route_ids", [])[:2])
             enriched_roster.append(copy_item)
@@ -1103,19 +1119,25 @@ class ControlService:
         acc = self.config.accounts.get(account_id)
         if not acc:
             return {"ok": False, "schema": CONTROL_SCHEMA_VERSION, "error": f"account_not_found:{account_id}"}
+        supports_model_sel = harness_supports_model_selection(acc.harness)
         live = discover_live_models(acc.harness)
         configured = list(acc.models)
         live_models = list(live.get("models") or [])
-        authoritative_live = bool(live.get("supported")) and bool(live.get("ok"))
-        if authoritative_live:
-            discovered = list(dict.fromkeys(live_models))
-            discovered_set = set(discovered)
-            removed_models = [m for m in configured if m not in discovered_set]
+        if not supports_model_sel:
+            discovered = list(dict.fromkeys(live_models or list(DEFAULT_HARNESS_MODELS.get(acc.harness, ("profile-default",)))))
+            removed_models = [m for m in configured if m not in set(discovered)]
+            new_models: list[str] = []
         else:
-            discovered = list(dict.fromkeys(live_models + configured))
-            removed_models = []
-        configured_set = set(configured)
-        new_models = [m for m in discovered if m not in configured_set]
+            authoritative_live = bool(live.get("supported")) and bool(live.get("ok"))
+            if authoritative_live:
+                discovered = list(dict.fromkeys(live_models))
+                discovered_set = set(discovered)
+                removed_models = [m for m in configured if m not in discovered_set]
+            else:
+                discovered = list(dict.fromkeys(live_models + configured))
+                removed_models = []
+            configured_set = set(configured)
+            new_models = [m for m in discovered if m not in configured_set]
         return enforce_response_size_guard(
             {
                 "ok": bool(live.get("ok", True)),
@@ -1124,6 +1146,7 @@ class ControlService:
                 "harness": acc.harness,
                 "channel_label": self._channel_label(acc.harness, account_id),
                 "supported": bool(live.get("supported", False)),
+                "supports_model_selection": supports_model_sel,
                 "source": str(live.get("source", "builtin_fallback")),
                 "configured_models": configured,
                 "discovered_models": discovered,

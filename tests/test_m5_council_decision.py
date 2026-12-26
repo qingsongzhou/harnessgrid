@@ -7,6 +7,11 @@ import tempfile
 import threading
 import time
 import unittest
+
+try:
+    from _env import IsolatedEnvTestCase
+except ImportError:
+    from tests._env import IsolatedEnvTestCase
 from pathlib import Path
 
 from harnessgrid.config import GridConfig, RoutingConfig
@@ -54,7 +59,7 @@ def _seed_three_families(db: StateDB) -> tuple[RouteSpec, RouteSpec, RouteSpec]:
     return r_gemini, r_openai, r_deepseek
 
 
-class TestCouncilDecision(unittest.TestCase):
+class TestCouncilDecision(IsolatedEnvTestCase):
     def test_parallel_blind_analysts_diverse_families_and_fanin_synthesis(self) -> None:
         """A/B/C run in parallel across 3 distinct families without seeing each other; D synthesizes all 3."""
         with tempfile.TemporaryDirectory() as tmp:

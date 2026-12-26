@@ -10,6 +10,11 @@ import sys
 import tempfile
 import threading
 import unittest
+
+try:
+    from _env import IsolatedEnvTestCase
+except ImportError:
+    from tests._env import IsolatedEnvTestCase
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -25,7 +30,7 @@ from harnessgrid.server.app import create_daemon_server
 from harnessgrid.workflow.engine import WorkflowEngine
 
 
-class TestM4DaemonMCPConnectDemo(unittest.TestCase):
+class TestM4DaemonMCPConnectDemo(IsolatedEnvTestCase):
     def test_daemon_http_sse_enforces_bearer_token_and_origin_csrf(self) -> None:
         """AC-08: Reject missing token (401) and cross-origin browser requests (403); stream SSE events."""
         with tempfile.TemporaryDirectory() as tmp:

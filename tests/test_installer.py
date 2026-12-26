@@ -5,9 +5,15 @@ import sys
 import tempfile
 import unittest
 
+try:
+    from _env import IsolatedEnvTestCase
+except ImportError:
+    from tests._env import IsolatedEnvTestCase
 
-class InstallerTests(unittest.TestCase):
+
+class InstallerTests(IsolatedEnvTestCase):
     def setUp(self):
+        super().setUp()
         home = tempfile.TemporaryDirectory(prefix="installer test ")
         self.addCleanup(home.cleanup)
         self.home = Path(home.name)

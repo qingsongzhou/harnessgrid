@@ -123,7 +123,7 @@ class HarnessResponse:
     stderr: str
     requested_model: str
     observed_model: str | None = None
-    evidence_level: str = "cli_accepted"  # cli_accepted | observed_metadata | rollout_verified
+    evidence_level: str = "cli_accepted"  # cli_accepted | observed_metadata | rollout_verified | profile_default
     input_tokens: int | None = None
     output_tokens: int | None = None
     actual_cost: float | None = None
@@ -134,6 +134,7 @@ class HarnessAdapter(ABC):
     """Pluggable adapter interface for Codex, Claude Code, Antigravity, DSH, ACP, etc."""
 
     harness_name: str
+    supports_model_selection: bool = True
 
     @abstractmethod
     def probe_local(self) -> dict[str, Any]:

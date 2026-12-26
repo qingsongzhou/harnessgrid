@@ -20,6 +20,12 @@ jobs:
         env:
           PYTHONPATH: src
         run: python -m unittest discover -s tests -v
+      - name: Run offline tests under polluted worker env
+        env:
+          PYTHONPATH: src
+          HGRID_CHILD_WORKER: "1"
+          HGRID_MCP_UI: "1"
+        run: python -m unittest discover -s tests -v
       - name: Build sdist, build wheel from sdist and check fresh installation
         run: |
           python -m pip install build

@@ -54,7 +54,9 @@ When using the Codex or Antigravity plugin, HarnessGrid opens an interactive ros
 
 If your host **does not have a visual plugin installed** (such as DeepSeek Harness, Claude Code, or a CLI + universal Skill setup via `hgrid connect --target skills`), no visual card pops up. Instead, simply describe the workflow and the channel/model/backups you want for each stage in plain language:
 
-> `Use HarnessGrid Relay to add a login verification countdown: use Antigravity gemini-4-carbon for architecture, Codex gpt-6.2-astra for implementation (with DeepSeek Harness deepseek-v4-flash as backup), and Antigravity claude-opus-5-5 for verification. Show me the text plan for approval before running.`
+> `Use HarnessGrid Relay to add a login verification countdown: use Antigravity gemini-4-carbon for architecture, Codex gpt-6.2-astra for implementation (with DeepSeek Harness profile-default as backup), and Antigravity gemini-4-neon for verification. Show me the text plan for approval before running.`
+
+*(Note: `dsh --profile headless` does not currently expose a `--model` flag, so DeepSeek Harness always runs the model configured in your local DSH profile rather than switching models per stage.)*
 
 Your assistant presents the text roster and billing modes for approval, then executes the full workflow via `hgrid`. Whenever you want a graphical UI to manage global default rosters or sync models, run `hgrid console` to open the local browser console.
 
@@ -76,6 +78,7 @@ Once started, each AI completes its assigned stage with live progress tracking:
 
 - **Will it cause surprise API bills?** No. Both default rosters and "run with defaults now" use your existing subscription channels only; **metered (pay-as-you-go) channels** (such as DeepSeek Harness API) are used only when you explicitly select them on the roster card.
 - **Does it support hands-off / unattended execution?** Yes. When you explicitly instruct it to "run with defaults now", HarnessGrid starts immediately using your pre-configured subscription roster—while still keeping workspace isolation and safety guardrails intact.
+- **What permissions do child CLIs run with, and is a worktree an OS sandbox?** No—a Git worktree or copied sandbox folder isolates file edits from your primary branch/directory, but is **not** a kernel/VM OS sandbox; child CLIs still run under your OS user account permissions. To run non-interactively, Antigravity (`agy`) appends `--dangerously-skip-permissions` during `sandbox_write` stages, and DeepSeek Harness (`dsh`) currently passes `--approval-policy never` on all `dsh` invocations (both read and write stages). Only run untrusted repositories or prompts inside an OS sandbox, container, or VM. See [SECURITY.md](SECURITY.md).
 - **Where does my data go?** HarnessGrid orchestrates tasks locally on your machine with zero telemetry. Prompts, relevant files, and hand-offs are sent only to **the AI providers you select for that run**.
 - **Do I need to know how to code?** No coding is required for **Council** reviews, research, or custom writing workflows in plain language. Initial setup requires Python and Git—use "Ask your AI assistant to set it up" below for the easiest path.
 - **Does HarnessGrid include free AI quota, or guarantee accuracy?** No—it coordinates your own connected AI tools/accounts. Multiple AIs reduce single-model blind spots, but can still agree on mistakes; always verify critical decisions.
@@ -152,7 +155,7 @@ hgrid routes --role verifier
 | --- | --- | --- |
 | **Visual Plugin Hosts (tested)** | Codex, Antigravity | Local plugins include MCP Apps visual roster/task cards and bundled Skill support |
 | **Plain-language / Skill / CLI Hosts** | DeepSeek Harness, Claude Code, and other Agent Skills or terminal hosts | No dedicated visual plugin developed or verified yet; run full workflows in plain language via the universal Skill (`hgrid connect --target skills`), text MCP, or `hgrid run`, plus `hgrid console` in a browser for global settings |
-| **Worker Channels (underlying CLIs)** | Codex, Antigravity, Claude Code, Grok Build, DeepSeek Harness (`dsh`), etc. | Dispatched as backend workers (subscriptions by default; metered channels only when explicitly selected) |
+| **Worker Channels (underlying CLIs)** | Codex, Antigravity, Claude Code, Grok Build, DeepSeek Harness (`dsh`), etc. | Dispatched as backend workers (subscriptions by default; metered channels only when explicitly selected). Note: `dsh` has no `--model` flag and uses your local DSH profile model (`profile-default`) with `--approval-policy never`. |
 
 > Detecting a CLI does not guarantee quota or entitlements. Model verification, permissions, and card support vary by channel. See [tested combinations](docs/release.md).
 
@@ -172,7 +175,7 @@ Open HarnessGrid from the sidebar plugin panel—or click **⚙ Settings** on an
 
 ## Costs, security & removal
 
-- **Data & spend boundaries**: selected AI providers may receive your prompts, intermediate hand-offs, and relevant project files. Check provider terms before running on sensitive repositories. Worktrees/sandboxes isolate edits, while child CLIs retain your OS account permissions. See [SECURITY.md](SECURITY.md).
+- **Data & spend boundaries**: selected AI providers may receive your prompts, intermediate hand-offs, and relevant project files. Check provider terms before running on sensitive repositories. Worktrees/sandboxes isolate edits rather than acting as an OS/VM sandbox; child CLIs retain your OS account permissions, and non-interactive stages pass `--dangerously-skip-permissions` (`agy` in `sandbox_write`) or `--approval-policy never` (`dsh` on all invocations). See [SECURITY.md](SECURITY.md).
 - **Clean removal**: remove host integrations and the one-command CLI via [docs/hosts.md](docs/hosts.md); pip-only users can run `python -m pip uninstall harnessgrid`. Local config, task logs, and backups remain for your review.
 
 [Release checks](docs/release.md) · [Contributing](CONTRIBUTING.md) · [Apache-2.0](LICENSE).

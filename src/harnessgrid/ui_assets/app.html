@@ -890,6 +890,22 @@
     function _isMetered(m) {
       return Boolean(m && (m.cost_mode === "metered_api" || m.kind === "metered_api"));
     }
+    function _supportsModelSelection(m) {
+      return !m || m.supports_model_selection !== false;
+    }
+    function _modelDisplay(m) {
+      if (!m) return "—";
+      if (!_supportsModelSelection(m)) {
+        return localText("由本机配置决定 (profile-default)", "CLI profile default (profile-default)");
+      }
+      return m.model || "—";
+    }
+    function _modelSelectionLimitNote() {
+      return localText(
+        "该 CLI 不支持 --model 参数，始终使用本机配置中的默认模型。",
+        "This CLI has no --model flag; it always uses the model configured in its local profile."
+      );
+    }
 
     function _groupChannels(routes) {
       const map = new Map();
@@ -1344,12 +1360,14 @@
     function routePicker(id,i) {
       const current=routeFor(id), key=_channelKey(current);
       const channels=[...new Map(routes().map(m=>[_channelKey(m),m])).values()];
+      const channelRoutes=routes().filter(m=>_channelKey(m)===key);
+      const locked=current && !_supportsModelSelection(current);
       const option=(v,text,selected)=>`<option value="${esc(v)}" ${selected?"selected":""}>${esc(text)}</option>`;
       return `<div class="grid"><label>${localText("渠道","Channel")}
         <select onchange="_pickChannel(${i},this.value)">${current?"":option("","—",true)}
         ${channels.map(m=>option(_channelKey(m),_planChannelOptionText(m),_channelKey(m)===key)).join("")}</select></label>
-        <label>${localText("模型","Model")}<select onchange="_pickRoute(${i},this.value)">
-        ${routes().filter(m=>_channelKey(m)===key).map(m=>option(m.route_id,m.model,m.route_id===id)).join("")}</select></label></div>`;
+        <label>${localText("模型","Model")}<select ${locked?"disabled":""} onchange="_pickRoute(${i},this.value)">
+        ${channelRoutes.map(m=>option(m.route_id,_modelDisplay(m),m.route_id===id)).join("")}</select></label></div>${locked?`<small style="display:block;margin:-2px 0 6px;color:var(--text-muted);">${esc(_modelSelectionLimitNote())}</small>`:""}`;
     }
     function flowEditor(p) {
       const {index,dest,step}=editing, ids=step.ids, council=p.mode==="council";
@@ -1400,8 +1418,8 @@
           const displayTitle=stageTitle(s.id,s.title);
           return `<button class="node" aria-expanded="${editing?.index===i}" onclick="_editStep(${i})">
             <b title="${esc(displayTitle)}">${council?String.fromCharCode(65+i):i+1} · ${esc(displayTitle)}</b>
-            <span title="${esc(label)}">● ${esc(label)}${_isMetered(m) && !/按量|metered/i.test(label) ? ` <span class="billing-chip">${esc(t("metered"))}</span>` : ""}</span><strong title="${esc(m?.model)}">${esc(m?.model || "—")}</strong>
-            <small class="seat-backup">${backup?L("候补","Backup")+" "+(s.ids.length-1)+" · "+esc(backup.model):L("仅用主模型","Primary only")} ⌄</small></button>`;
+            <span title="${esc(label)}">● ${esc(label)}${_isMetered(m) && !/按量|metered/i.test(label) ? ` <span class="billing-chip">${esc(t("metered"))}</span>` : ""}</span><strong title="${esc(_modelDisplay(m))}">${esc(_modelDisplay(m))}</strong>
+            <small class="seat-backup">${backup?L("候补","Backup")+" "+(s.ids.length-1)+" · "+esc(_modelDisplay(backup)):L("仅用主模型","Primary only")} ⌄</small></button>`;
         }).join("")}</div>
         ${editing?flowEditor(p):""}
         ${!council?`<div class="line"><input id="flowName" maxlength="80" placeholder="${L("流程名称","Name")}" value="${esc(p.title)}" oninput="flowPlan.title=this.value">
@@ -1723,13 +1741,14 @@
 
           <div class="ed-row">
             <span class="ed-label">${esc(t("modelLabel"))}</span>
-            <select class="clean" onchange="window._setPrimary('${group}','${seat}',this.value)">
+            <select class="clean" ${chRoutes.length && !_supportsModelSelection(chRoutes[0]) ? "disabled" : ""} onchange="window._setPrimary('${group}','${seat}',this.value)">
               ${chRoutes.map(m => {
                 const isSel = primaryRoute ? (primaryRoute.route_id === m.route_id) : (m.route_id === primary);
-                return `<option value="${esc(m.route_id)}" ${isSel ? "selected" : ""}>${esc(m.model)} (${esc(m.family)})</option>`;
+                return `<option value="${esc(m.route_id)}" ${isSel ? "selected" : ""}>${esc(_modelDisplay(m))} (${esc(m.family)})</option>`;
               }).join("")}
             </select>
           </div>
+          ${chRoutes.length && !_supportsModelSelection(chRoutes[0]) ? `<div style="font-size:11.5px;color:var(--text-muted);margin:-2px 0 8px 64px;">${esc(_modelSelectionLimitNote())}</div>` : ""}
 
           <div style="margin-top:4px;">
             <button class="btn-tertiary" onclick="window._toggleGlobalFb()">
@@ -1946,12 +1965,13 @@
                             ${a.kind === "metered_api" ? `<span class="billing-chip">${esc(t("metered"))}</span>` : `<span class="auto-badge">${esc(t("subscription"))}</span>`}
                             <span style="font-size:11px;font-weight:400;color:var(--text-muted);">${esc(a.account_id)} · ${esc(a.harness)}</span>
                           </div>
-                          <div style="font-size:11.5px;color:var(--text-secondary);margin-top:2px;">${esc((a.models || []).join(" · ") || t("noModelsCfg"))}</div>
+                          <div style="font-size:11.5px;color:var(--text-secondary);margin-top:2px;">${a.supports_model_selection === false ? esc(_modelDisplay({ supports_model_selection: false, model: "profile-default" })) : esc((a.models || []).join(" · ") || t("noModelsCfg"))}</div>
+                          ${a.supports_model_selection === false ? `<div style="font-size:11px;color:var(--text-muted);margin-top:2px;">${esc(_modelSelectionLimitNote())}</div>` : ""}
                           ${a.enabled && a.harness_installed === false ? `<div style="font-size:11.5px;color:var(--dot-amber);margin-top:3px;">⚠ ${esc(a.probe_issue === "broken_symlink" ? localText("CLI 软链损坏（目标文件缺失）：" + (a.broken_path || a.harness), "Broken CLI symlink (missing target): " + (a.broken_path || a.harness)) : localText("未检测到本地 CLI（" + a.harness + "），当前不可用", "Local CLI not detected (" + a.harness + "); currently unavailable"))}</div>` : ""}
                         </div>
                       </div>
                       <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
-                        ${a.enabled ? `<button class="btn-secondary" style="height:26px;font-size:11.5px;" onclick="window._syncChannelModels('${esc(a.account_id)}')">${esc(sp && sp.loading ? t("syncingModels") : t("syncModelsBtn"))}</button>` : ""}
+                        ${a.enabled && a.supports_model_selection !== false ? `<button class="btn-secondary" style="height:26px;font-size:11.5px;" onclick="window._syncChannelModels('${esc(a.account_id)}')">${esc(sp && sp.loading ? t("syncingModels") : t("syncModelsBtn"))}</button>` : ""}
                         <label class="toggle"><input type="checkbox" ${a.enabled ? "checked" : ""} onchange="window._toggleAcc('${esc(a.account_id)}', this.checked)" /><span></span></label>
                       </div>
                     </div>

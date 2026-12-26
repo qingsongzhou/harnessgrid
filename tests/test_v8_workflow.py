@@ -3,6 +3,11 @@ import time
 import unittest
 from pathlib import Path
 
+try:
+    from _env import IsolatedEnvTestCase
+except ImportError:
+    from tests._env import IsolatedEnvTestCase
+
 from harnessgrid.config import ConfigError, load_config, parse_config_mapping
 from harnessgrid.contracts import HarnessResponse, RouteSpec, CostMode
 from harnessgrid.harnesses.mock import MockHarnessAdapter
@@ -11,8 +16,9 @@ from harnessgrid.router.state_db import StateDB
 from harnessgrid.workflow.engine import WorkflowEngine
 
 
-class WorkflowCardTest(unittest.TestCase):
+class WorkflowCardTest(IsolatedEnvTestCase):
     def setUp(self):
+        super().setUp()
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
@@ -305,20 +311,23 @@ class WorkflowCardTest(unittest.TestCase):
             cfg_path.write_text("version = 1\n[routing]\nauto_discover_harnesses = false\n")
             cfg = load_config(cfg_path)
             db = StateDB(root / "state")
-            primary = RouteSpec("local", "mock", "acc_a", "xai", "bad-model", cost_mode=CostMode.SUBSCRIPTION_QUOTA,
-                                capabilities=("reasoning", "architecture", "backend_code", "verification"))
+            primary_a = RouteSpec("local", "mock", "acc_a", "xai", "bad-model-a", cost_mode=CostMode.SUBSCRIPTION_QUOTA,
+                                  capabilities=("reasoning", "architecture", "backend_code", "verification"))
+            primary_b = RouteSpec("local", "mock", "acc_a2", "xai", "bad-model-b", cost_mode=CostMode.SUBSCRIPTION_QUOTA,
+                                  capabilities=("reasoning", "architecture", "backend_code", "verification"))
             backup = RouteSpec("local", "mock", "acc_b", "gemini", "good-model", cost_mode=CostMode.SUBSCRIPTION_QUOTA,
                                capabilities=("reasoning", "architecture", "backend_code", "verification"))
-            db.upsert_route(primary)
+            db.upsert_route(primary_a)
+            db.upsert_route(primary_b)
             db.upsert_route(backup)
             seen = []
 
             def invoke(req, attempt):
                 seen.append((req.stage_id, req.route.route_id))
-                if req.route.route_id == primary.route_id:
-                    if req.stage_id == "analyst_b":
-                        raise PermissionError("not executable")
+                if req.route.route_id == primary_a.route_id:
                     return HarnessResponse(exit_code=1, stdout="", stderr="unexpected CLI crash", requested_model=req.route.model)
+                if req.route.route_id == primary_b.route_id:
+                    raise PermissionError("not executable")
                 return HarnessResponse(exit_code=0, stdout="Detailed recommendation and plan.\nVERDICT:PASS", stderr="", requested_model=req.route.model)
 
             eng = WorkflowEngine(cfg, db, adapters={"mock": MockHarnessAdapter(invoke)})
@@ -326,7 +335,7 @@ class WorkflowCardTest(unittest.TestCase):
             plan = call("hgrid_plan", dict(goal="评估方案", workspace_path=str(work), workflow_mode="council"))
             res = call("hgrid_ui_execute_plan", dict(
                 plan_id=plan["plan_id"],
-                pinned_routes={"analyst_a": primary.route_id, "analyst_b": primary.route_id, "analyst_c": "__skip__", "decision": backup.route_id},
+                pinned_routes={"analyst_a": primary_a.route_id, "analyst_b": primary_b.route_id, "analyst_c": "__skip__", "decision": backup.route_id},
                 fallback_routes={"analyst_a": [backup.route_id], "analyst_b": [backup.route_id], "analyst_c": [], "decision": []},
             ))
             self.assertIn("task_id", res, res)
@@ -336,9 +345,9 @@ class WorkflowCardTest(unittest.TestCase):
                     break
                 time.sleep(0.025)
             self.assertIn(st.get("status"), {"completed", "ready_to_apply"}, str(st)[:400])
-            self.assertIn(("analyst_a", primary.route_id), seen)
+            self.assertIn(("analyst_a", primary_a.route_id), seen)
             self.assertIn(("analyst_a", backup.route_id), seen)
-            self.assertIn(("analyst_b", primary.route_id), seen)
+            self.assertIn(("analyst_b", primary_b.route_id), seen)
             self.assertIn(("analyst_b", backup.route_id), seen)
 
     def test_sync_channel_models_filters_stale_models_on_authoritative_live_probe(self):
@@ -397,3 +406,39 @@ class WorkflowCardTest(unittest.TestCase):
                 res_fb = svc.sync_channel_models(account_id="gemini_sub")
             self.assertEqual(res_fb["discovered_models"], ["gemini-4-carbon", "gemini-4-neon", "custom-model"])
             self.assertEqual(res_fb["removed_models"], [])
+
+    def test_failed_status_includes_blocker_summary_in_llm_payload(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work = root / "work"
+            work.mkdir()
+            cfg_path = root / "config.toml"
+            cfg_path.write_text("version = 1\n[routing]\nauto_discover_harnesses = false\n")
+            cfg = load_config(cfg_path)
+            db = StateDB(root / "state")
+            route = RouteSpec("local", "mock", "acc_a", "openai", "m1", cost_mode=CostMode.SUBSCRIPTION_QUOTA,
+                              capabilities=("reasoning", "architecture", "backend_code", "verification"))
+            db.upsert_route(route)
+
+            def invoke(req, attempt):
+                return HarnessResponse(exit_code=1, stdout="", stderr="fatal model failure", requested_model=req.route.model)
+
+            eng = WorkflowEngine(cfg, db, adapters={"mock": MockHarnessAdapter(invoke)})
+            srv = HarnessGridMCPServer(cfg, db, engine=eng, config_path=cfg_path, ui_enabled=True)
+            plan = srv._call_tool("hgrid_plan", dict(goal="评估", workspace_path=str(work), workflow_mode="council"))
+            res = srv._call_tool("hgrid_ui_execute_plan", dict(
+                plan_id=plan["plan_id"],
+                pinned_routes={"analyst_a": route.route_id, "analyst_b": route.route_id, "analyst_c": "__skip__", "decision": route.route_id},
+                fallback_routes={"analyst_a": [], "analyst_b": [], "analyst_c": [], "decision": []},
+            ))
+            for _ in range(200):
+                st = srv._call_tool("hgrid_status", {"task_id": res["task_id"]})
+                if st.get("status") == "failed":
+                    break
+                time.sleep(0.025)
+            self.assertEqual(st.get("status"), "failed")
+            llm_view = srv._project_llm_text_payload("hgrid_status", st)
+            self.assertNotIn("events", llm_view)
+            self.assertIn("blocker", llm_view)
+            self.assertTrue(llm_view["blocker"].get("user_message") or llm_view["blocker"].get("detail_excerpt"))
+            self.assertIn("fatal model failure", llm_view["blocker"].get("detail_excerpt") or "")

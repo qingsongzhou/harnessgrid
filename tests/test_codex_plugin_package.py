@@ -11,10 +11,15 @@ import tempfile
 import unittest
 from pathlib import Path
 
+try:
+    from _env import IsolatedEnvTestCase, clean_hgrid_env
+except ImportError:
+    from tests._env import IsolatedEnvTestCase, clean_hgrid_env
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
-class CodexPluginPackageTest(unittest.TestCase):
+class CodexPluginPackageTest(IsolatedEnvTestCase):
     def test_installed_bundle_contains_shared_skill_playbooks_and_app(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -50,7 +55,7 @@ class CodexPluginPackageTest(unittest.TestCase):
                     "playbook": "council_decision",
                 }}},
             ]
-            env = dict(os.environ)
+            env = clean_hgrid_env()
             env.pop("PYTHONPATH", None)
             env.update(server["env"])
             env.update({

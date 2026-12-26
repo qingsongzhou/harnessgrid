@@ -15,10 +15,16 @@ class GenericCLIAdapter(HarnessAdapter):
         command_template: Sequence[str],
         *,
         default_models: Sequence[str] = ("default",),
+        supports_model_selection: bool | None = None,
     ) -> None:
         self.harness_name = harness_name
         self.command_template = tuple(command_template)
         self.default_models = tuple(default_models)
+        self.supports_model_selection = (
+            any("{model}" in part for part in self.command_template)
+            if supports_model_selection is None
+            else bool(supports_model_selection)
+        )
 
     def probe_local(self) -> dict[str, Any]:
         exe = self.command_template[0] if self.command_template else ""
@@ -28,6 +34,7 @@ class GenericCLIAdapter(HarnessAdapter):
             "installed": bool(located),
             "binary": located,
             "models": list(self.default_models) if located else [],
+            "supports_model_selection": self.supports_model_selection,
         }
 
     def invoke(self, request: HarnessRequest) -> HarnessResponse:
@@ -55,6 +62,6 @@ class GenericCLIAdapter(HarnessAdapter):
             stderr=stderr,
             requested_model=request.route.model,
             observed_model=None,
-            evidence_level="cli_accepted",
+            evidence_level="cli_accepted" if self.supports_model_selection else "profile_default",
             duration_ms=duration_ms,
         )

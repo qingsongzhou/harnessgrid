@@ -757,6 +757,10 @@ class HarnessGridMCPServer:
             payload["council_decision_markdown"] = council_decision_md[:65536] if council_decision_md else None
             if council_decision_md:
                 payload["decision_truncated"] = len(council_decision_md) > 65536
+            if task["status"] in {"failed", "waiting_quota"}:
+                blocker = self._build_blocker_summary(task_id, task["status"], all_events)
+                if blocker:
+                    payload["blocker"] = blocker
             return enforce_response_size_guard(payload)
 
         if name == "hgrid_wait":
@@ -851,6 +855,63 @@ class HarnessGridMCPServer:
             return self.control.sync_channel_models(account_id=str(arguments["account_id"]))
 
         raise ValueError(f"Unknown MCP tool: {name}")
+
+    def _build_blocker_summary(
+        self,
+        task_id: str,
+        status: str,
+        all_events: list[dict[str, Any]],
+    ) -> dict[str, Any] | None:
+        """Extract concise failure/pause diagnostics so chat hosts can report why a task blocked."""
+        stage_id: str | None = None
+        code: str | None = None
+        user_message: str | None = None
+        for ev in reversed(all_events):
+            ev_type = str(ev.get("event_type") or "")
+            if ev_type in {"stage_failed", "task_failed_closed", "task_waiting_quota", "route_failover", "task_failed"}:
+                stage_id = ev.get("stage_id") or stage_id
+                user_message = str(ev.get("user_message") or "").strip() or user_message
+                tech = ev.get("tech_detail")
+                if isinstance(tech, Mapping) and tech.get("code"):
+                    code = str(tech["code"])
+                if ev_type != "route_failover":
+                    break
+        if not user_message and all_events:
+            last = all_events[-1]
+            stage_id = stage_id or last.get("stage_id")
+            user_message = str(last.get("user_message") or "").strip() or None
+            tech = last.get("tech_detail")
+            if not code and isinstance(tech, Mapping) and tech.get("code"):
+                code = str(tech["code"])
+
+        detail_excerpt: str | None = None
+        run_dir = self.engine.runs_dir / task_id
+        candidates: list[Path] = []
+        if stage_id:
+            candidates.append(run_dir / "stages" / f"{stage_id}.rejected.md")
+        stages_dir = run_dir / "stages"
+        if stages_dir.is_dir():
+            candidates.extend(sorted(stages_dir.glob("*.rejected.md")))
+        candidates.append(run_dir / "stage_errors.log")
+        for path in candidates:
+            if path.is_file():
+                try:
+                    raw = path.read_text(encoding="utf-8", errors="replace").strip()
+                except OSError:
+                    continue
+                if raw:
+                    detail_excerpt = sanitize_text(raw)[-1500:]
+                    break
+
+        if not any((stage_id, code, user_message, detail_excerpt)):
+            return None
+        return {
+            "status": status,
+            "stage_id": stage_id,
+            "code": code,
+            "user_message": sanitize_text(user_message) if user_message else None,
+            "detail_excerpt": detail_excerpt,
+        }
 
     def _project_llm_text_payload(self, tool_name: str, data: Mapping[str, Any]) -> Mapping[str, Any]:
         if not self.ui_enabled or not data.get("ok", True) or "error" in data:

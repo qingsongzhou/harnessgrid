@@ -9,6 +9,11 @@ import subprocess
 import sys
 import tempfile
 import unittest
+
+try:
+    from _env import IsolatedEnvTestCase
+except ImportError:
+    from tests._env import IsolatedEnvTestCase
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -66,7 +71,7 @@ def _seed_dual_family_routes(db: StateDB) -> tuple[RouteSpec, RouteSpec]:
     return r_primary, r_secondary
 
 
-class TestM3WorkflowAndWorkspaces(unittest.TestCase):
+class TestM3WorkflowAndWorkspaces(IsolatedEnvTestCase):
     def test_strict_without_check_rejects_before_spending(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
