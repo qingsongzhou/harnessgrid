@@ -4,20 +4,18 @@
 
 You may already use **Codex, Antigravity, Claude, Grok, or DeepSeek Harness**, yet still spend your day copying prompts across windows and repeating context by hand.
 
-HarnessGrid turns the AI tools you already have into one coordinated team: **some review independently, some do the work, another checks the result, and you can build custom workflows with the exact model you want for every step.** Everything starts from a visual roster card inside your desktop host (such as Codex or Antigravity)—**you decide who joins, how they collaborate, and whether any paid channel may be used.**
+HarnessGrid turns the AI tools you already have into one coordinated team: **get independent reviews for big decisions, hand off multi-step work with cross-checks, or build custom workflows with the exact channel and model you want for every stage.** Everything runs right inside your desktop host (such as Codex or Antigravity)—confirm the roster before starting, or explicitly launch with your saved defaults for hands-off runs.
 
 [简体中文](README.zh-CN.md) · [What it does](#what-it-does) · [How to use it](#how-to-use-it) · [Get started in 3 minutes](#get-started-in-3-minutes) · [FAQ](#faq) · [Desktop setup](docs/hosts.md)
 
 > 🚧 **Alpha status (0.2.2rc1)**: Start with the built-in zero-key simulation or try it on non-critical projects first.
-
-![Choosing workflow mode, per-step channels/models, and backups on the roster card](docs/plan-en.png)
 
 ## What it does
 
 | Scenario | Without HarnessGrid | With HarnessGrid |
 |---|---|---|
 | 🧑‍⚖️ **Council (Independent Reviews)**<br>Get balanced second opinions | Paste the same prompt into 3 windows and compare walls of text yourself | 2–3 AIs review **independently**, and a synthesis seat summarizes consensus, disagreements, and blind spots—explicitly flagging any missing seat |
-| 🤝 **Relay (Staged Work & Cross-Checks)**<br>Split complex work with verification | One AI plans, edits your files directly, and grades its own homework | One AI plans, another works in an **isolated copy** with tests, and a **different AI family verifies the result**; apply when happy or roll back in one click |
+| 🤝 **Relay (Staged Work & Cross-Checks)**<br>Split complex work with verification | One AI plans, edits your files directly, and grades its own homework | Work progresses stage by stage (e.g., UI Design → Architecture → Implement → Verify) inside an **isolated copy** with automated checks and cross-family verification; apply when ready or roll back anytime |
 | 🧩 **Custom Workflows**<br>Match your own steps and favorite models | Manually shepherd different AIs step by step with no reusable template | Add, remove, and reorder stages freely in **Parallel** or **Sequential** mode; **pick any channel (subscription or metered) and model per stage**, and save workflows for reuse |
 | 🔄 **Approved Backup Hand-off**<br>Keep moving through limits or errors | Switch tools manually and re-explain everything from scratch | Automatically hands saved progress to your pre-approved backup when a model hits a usage limit, becomes unavailable, or fails to launch |
 
@@ -27,42 +25,50 @@ No complex CLI commands to memorize—everyday use takes **3 steps**:
 
 ### Step 1: Describe your goal in plain language
 
-Inside Codex or Antigravity, mention `@HarnessGrid` and describe what you want (strategy reviews, research, writing, or coding):
+Inside Codex or Antigravity, mention `@HarnessGrid` and describe what you want—HarnessGrid picks the right collaboration flow automatically:
 
-> `@HarnessGrid Evaluate whether this project is ready to open-source, and list the top risks and improvements.`
+- **Major decisions & reviews (Council)**:
+  > `@HarnessGrid Evaluate whether this project is ready to open-source, and list the top risks and improvements.`
+- **Multi-step feature implementation (Relay)**:
+  > `@HarnessGrid Add a 60-second verification code countdown and duplicate-submit guard to the login page with unit tests, using Relay.`
+- **Hands-off launch with saved defaults**:
+  > `@HarnessGrid Run with defaults now: summarize the key change risks in this repository.` *(When explicitly authorized, HarnessGrid starts immediately using your saved subscription defaults—no manual card confirmation required.)*
 
-### Step 2: Review the Roster Card & pick your models
+### Step 2: Pick your mode, channels, and per-step models on the Roster Card
 
-HarnessGrid opens an interactive roster card first (shown at the top)—**nothing runs, spends quota, or touches files until you confirm**:
+For normal runs, HarnessGrid opens an interactive roster card first—**nothing runs, spends quota, or touches your files until you confirm**:
 
-- **Pick a workflow mode**: switch between **Council**, **Relay**, or **Custom** (add/reorder stages freely and save your own reusable workflows).
-- **Choose channel & model per stage**: click any stage card to pick its channel (Antigravity, Codex, Claude, Grok Build, DeepSeek Harness, etc.—subscription or metered), exact model, and up to 4 ordered backups.
-- **Confirm and start**: click **Confirm and start** and watch each stage run live.
+- **Council**: choose 2 or 3 independent reviewers plus 1 synthesis seat, click any seat to switch channels/models or arrange up to 4 ordered backups, or click **⚡ Light** to save quota.
 
-### Step 3: Review one structured result, then apply if you like it
+![Council roster card showing reviewer count, per-seat channel/model, and ordered backups](docs/plan-en.png)
 
-When finished, everything lands cleanly in one result card (below):
+- **Relay & Custom Workflows**: switch to **Relay** or **Custom** at the top to add or reorder stages freely, **pick any channel (Antigravity, Codex, Claude, Grok Build, DeepSeek Harness—subscription or metered) and exact model per step**, and save the layout as a reusable custom workflow.
 
-- **Decisions & research**: read consensus, key disagreements, any missing seat notices, and recommended next steps—or click **Hand off to relay** to turn the decision into action.
-- **Code & file changes**: edits happen inside an isolated copy first; click **Apply** only after reviewing the diff, or roll back anytime.
+![Relay roster card showing sequential hand-off stages, per-stage model selection, and save as custom workflow](docs/relay-en.png)
 
-![Structured synthesis card showing consensus, disagreements, and missing seats](docs/result-en.png)
+*Shown above: local simulated mode—try both cards without configuring any real API keys.*
 
-*Shown above: local simulated mode—try the full experience without spending real AI quota.*
+### Step 3: Review structured results, then apply or hand off
 
-## Who it's for (and who it isn't)
+Once started, each AI completes its assigned stage with live progress tracking:
+
+- **Council runs**: get a structured summary of consensus, key disagreements, any missing seat notices, and recommended next steps—or click **Hand off to relay** to move straight into implementation.
+- **Relay runs**: code and file changes stay inside an isolated copy until checks pass; review the diff and click **Apply** to merge, or roll back anytime.
+
+## Who it's for
 
 - ✅ **Anyone using multiple AI tools or channels** (Codex, Antigravity, Claude, Grok Build, DeepSeek Harness, etc.) who wants them working together instead of tab-juggling
 - ✅ **Creators, researchers, and developers** who want per-step model control and reusable custom workflows
-- 💡 **Just exploring?** Try the local zero-key simulation below—no multiple subscriptions required
-- ❌ **Not an unsupervised autonomous bot**: HarnessGrid never edits your main branch or uses paid metered APIs unless you explicitly choose them on the card
+- ✅ **Users who want both interactive control and hands-off default runs** depending on how critical the task is
+- 💡 **Just exploring?** Try the local zero-key preview below—no multiple subscriptions required
 
 ## FAQ
 
-- **Will it cause surprise API bills?** By default, it prioritizes your existing subscriptions. **Metered (pay-as-you-go) channels** (such as DeepSeek Harness API) are used only when you explicitly select them on the roster card.
-- **Where does my data go?** HarnessGrid runs locally on your machine with no telemetry. Prompts, relevant files, and hand-offs are sent only to **the AI providers you select for that run**.
+- **Will it cause surprise API bills?** No. Both default rosters and "run with defaults now" use your existing subscription channels only; **metered (pay-as-you-go) channels** (such as DeepSeek Harness API) are used only when you explicitly select them on the roster card.
+- **Does it support hands-off / unattended execution?** Yes. When you explicitly instruct it to "run with defaults now", HarnessGrid starts immediately using your pre-configured subscription roster—while still keeping workspace isolation and safety guardrails intact.
+- **Where does my data go?** HarnessGrid orchestrates tasks locally on your machine with zero telemetry. Prompts, relevant files, and hand-offs are sent only to **the AI providers you select for that run**.
 - **Do I need to know how to code?** No coding is required for **Council** reviews, research, or custom writing workflows in plain language. Initial setup requires Python and Git—use "Ask your AI assistant to set it up" below for the easiest path.
-- **Does HarnessGrid include free AI quota, or guarantee accuracy?** No—it coordinates your own connected AI tools/accounts. Multiple AIs reduce blind spots, but can still agree on mistakes; always verify critical decisions.
+- **Does HarnessGrid include free AI quota, or guarantee accuracy?** No—it coordinates your own connected AI tools/accounts. Multiple AIs reduce single-model blind spots, but can still agree on mistakes; always verify critical decisions.
 
 ## Get started in 3 minutes
 
@@ -92,7 +98,7 @@ Requires only Python 3.11–3.14. From the extracted source folder, run:
 PYTHONPATH=src python3 scripts/preview_card.py
 ```
 
-Open the local URL printed in your terminal, click Seat A, add **Standby** then **Rescue** as backups, and click **Confirm and start** to reproduce both screenshots above. Press `Ctrl+C` to stop.
+Open the local URL printed in your terminal to explore the **Council**, **Relay**, and **Custom** roster cards directly—or click Seat A, add **Standby** then **Rescue** as backups, and click **Confirm and start** to watch automatic quota failover in action. Press `Ctrl+C` to stop.
 
 <details>
 <summary>🔧 Advanced installation (pip, offline wheel & system requirements)</summary>
@@ -143,7 +149,7 @@ hgrid routes --role verifier
 
 - **Council (`council_decision`)**: runs 2 or 3 independent reviews and synthesizes once at least 2 valid reports arrive; filters empty replies and common preambles, while factual accuracy still requires human verification.
 - **Relay templates**: `code_strict` (requires a clean Git repo and explicit check command `--check` / `check_command`), `app_builder` (may initialize Git in the target folder), and `research_ops` (copies the folder for drafting and verification).
-- **Explicit default launch**: in interactive hosts, explicit `@HarnessGrid` tasks open the roster card first; saying "run with defaults now" starts a subscription workflow immediately and shows progress.
+- **Hands-off default launch**: in interactive hosts, explicit `@HarnessGrid` tasks open the roster card first; saying "run with defaults now" starts a subscription workflow immediately and shows progress.
 - **CLI status & rollback**: inspect with `hgrid status TASK_ID`, apply with `hgrid apply TASK_ID`, undo with `hgrid rollback TASK_ID`, and retry paused tasks with `hgrid resume TASK_ID`. See [configuration example](examples/harnessgrid.example.toml); `hgrid doctor --smoke` runs live concurrent subscription probes.
 
 ### Global settings
