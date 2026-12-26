@@ -32,6 +32,14 @@ class ModelTier(str, Enum):
     ECONOMY_FAST = "economy_fast"
 
 
+class QuotaTier(str, Enum):
+    """Auto-sensed per-route subscription quota abundance tier."""
+
+    ABUNDANT = "abundant"   # Native channel workhorse / generous shared pool
+    STANDARD = "standard"   # Normal 5h/weekly rolling limit flagship
+    SCARCE = "scarce"       # Sub-allocated third-party partner pool or high-burn Opus tier
+
+
 @dataclass(frozen=True)
 class RouteSpec:
     """A concrete executable lane: {node}:{harness}:{account_id}:{model}."""
@@ -46,6 +54,7 @@ class RouteSpec:
     cost_mode: CostMode = CostMode.SUBSCRIPTION_QUOTA
     source: str = "configured"
     usable: bool = True
+    quota_tier: QuotaTier = QuotaTier.STANDARD
 
     @property
     def route_id(self) -> str:

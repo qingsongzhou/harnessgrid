@@ -23,6 +23,7 @@ from .router.state_db import StateDB
 from .security import atomic_write_json, sanitize_text
 from .ui_assets import APP_HTML_MIME, APP_HTML_URI, load_app_html
 from .workflow.engine import WorkflowEngine
+from .workflow.planner import looks_like_council_goal as _looks_like_council_goal
 from .workflow.playbooks import list_playbooks
 
 INLINE_UI_META = {
@@ -54,26 +55,6 @@ WORKFLOW_FIELDS = {
             "role_type": {"type": "string", "enum": ["architect", "implementer", "verifier"]},
         }}},
 }
-
-
-_COUNCIL_INTENT_RE = re.compile(
-    r"并行决策|路评审|独立评审|多视角|多模型.{0,4}(?:评审|对比|分析|建议|优化)"
-    r"|(?:优化|改进|润色|重构|升级).{0,12}(?:描述|简介|文案|方案|建议|文档|说明|介绍|README|About)"
-    r"|给出.{0,8}(?:优化|改进|对比|评审|设计|选型)?方案"
-    r"|评估|评测|对比|比较|评审|诊断|选型|决策|利弊|权衡"
-    r"|\b(?:council|compare|comparison|evaluat\w*|assess\w*|review|audit|propos\w*|recommend\w*|optimi[sz]\w*)\b",
-    re.IGNORECASE,
-)
-_RELAY_OVERRIDE_RE = re.compile(
-    r"接力实现|串行实现|按顺序实现|直接修改代码|直接写代码|动手实现|修\s*bug|修复\s*bug",
-    re.IGNORECASE,
-)
-
-
-def _looks_like_council_goal(goal: str) -> bool:
-    if not goal or _RELAY_OVERRIDE_RE.search(goal):
-        return False
-    return bool(_COUNCIL_INTENT_RE.search(goal))
 
 
 def workflow_options(args):

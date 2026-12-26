@@ -297,3 +297,50 @@ test("reloaded plan card recovers active run polling when task notify is pending
   assert.equal(state.notifyChatTaskId, "tsk_abcdef0123");
   assert.deepEqual(polls, ["tsk_abcdef0123"]);
 });
+
+test("relay card displays auto-pruned stages and allows one-click stage toggle restore", () => {
+  const context = vm.createContext({
+    window: { addEventListener() {} },
+    document: { documentElement: { dataset: {} }, getElementById() { return null; }, querySelectorAll() { return []; } },
+    navigator: { language: "zh-CN" }, setTimeout() {}, clearTimeout() {},
+  });
+  vm.runInContext(script, context);
+  const { bridge, renderPlanCard } = vm.runInContext("showToast = () => {}; ({bridge, renderPlanCard})", context);
+  const planPayload = {
+    view: "plan",
+    plan_id: "pln_1122334455",
+    playbook_id: "app_builder",
+    workflow_mode: "relay",
+    recommendation: {
+      mode: "relay",
+      profile: "arch_impl",
+      summary_zh: "智能推荐：级联实现 · 架构/后端逻辑任务，无界面改动已自动省去 UI 设计（3 节点）",
+      summary_en: "Recommended: Relay · Backend task (3 stages)",
+    },
+    available_models: [
+      { route_id: "r_gem", account_id: "g", channel_label: "Google AI Pro", model: "gemini-4-carbon", family: "gemini", harness: "antigravity", cost_mode: "subscription_quota", tier: "flagship", quota_tier: "abundant", supports_model_selection: true },
+      { route_id: "r_claude", account_id: "g", channel_label: "Google AI Pro", model: "claude-sonnet-5-5", family: "anthropic", harness: "antigravity", cost_mode: "subscription_quota", tier: "balanced", quota_tier: "scarce", supports_model_selection: true },
+    ],
+    roster: [
+      { stage_id: "arch_design", title: "架构设计", role_type: "architect", route_id: "r_gem", fallback_route_ids: [] },
+      { stage_id: "implement", title: "研发实现", role_type: "implementer", route_id: "r_gem", fallback_route_ids: [] },
+      { stage_id: "verify", title: "测试", role_type: "verifier", route_id: "r_claude", fallback_route_ids: [] },
+    ],
+    full_relay_roster: [
+      { stage_id: "ui_design", title: "UI 交互设计", role_type: "architect", route_id: "r_gem", fallback_route_ids: [] },
+      { stage_id: "arch_design", title: "架构设计", role_type: "architect", route_id: "r_gem", fallback_route_ids: [] },
+      { stage_id: "implement", title: "研发实现", role_type: "implementer", route_id: "r_gem", fallback_route_ids: [] },
+      { stage_id: "verify", title: "测试", role_type: "verifier", route_id: "r_claude", fallback_route_ids: [] },
+    ],
+  };
+  vm.runInContext("render = () => {}", context);
+  bridge.onToolResult({ structuredContent: planPayload });
+  const html1 = renderPlanCard(planPayload);
+  assert.match(html1, /智能推荐：级联实现/);
+  assert.equal(vm.runInContext("flowPlan.items.map(s => s.id).join(',')", context), "arch_design,implement,verify");
+
+  // One-click restore of auto-skipped ui_design inserts it cleanly at canonical index 0
+  context.window._toggleRelayStage("ui_design");
+  assert.equal(vm.runInContext("flowPlan.items.map(s => s.id).join(',')", context), "ui_design,arch_design,implement,verify");
+  assert.equal(vm.runInContext("flowPlan.items[0].ids[0]", context), "r_gem");
+});

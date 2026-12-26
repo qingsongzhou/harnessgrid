@@ -1375,6 +1375,27 @@
       if(skip && p.items.length===4) p.extraC=p.items.splice(2,1)[0];
       if(!skip && p.items.length===3) p.items.splice(2,0,p.extraC || makeStep("analyst_c","独立决策",2));
     });
+    window._toggleRelayStage = stageId=>changeFlow(()=>{
+      const p=flowPlan;
+      if(!p || p.mode!=="relay") return;
+      const idx=p.items.findIndex(s=>s.id===stageId);
+      if(idx!==-1){
+        if(p.items.length<=1) return showToast(localText("至少保留一个执行环节","Keep at least one stage"));
+        p.savedRelaySteps=Object.assign({},p.savedRelaySteps,{[stageId]:p.items[idx]});
+        p.items.splice(idx,1);
+        return;
+      }
+      const saved=p.savedRelaySteps?.[stageId];
+      const fullRef=(state.data?.full_relay_roster || []).find(r=>r.stage_id===stageId);
+      const step=saved || makeStep(stageId,stageTitle(stageId,fullRef?.title),relayIds.indexOf(stageId),fullRef);
+      const order=relayIds.indexOf(stageId);
+      let insertAt=p.items.length;
+      for(let i=0;i<p.items.length;i++){
+        const curOrder=relayIds.indexOf(p.items[i].id);
+        if(curOrder!==-1 && curOrder>order){ insertAt=i; break; }
+      }
+      p.items.splice(insertAt,0,step);
+    });
     window._planApplyLightPreset = ()=>{
       flowPlan ||= preset("council");
       changeFlow(()=>{
@@ -1383,6 +1404,7 @@
       const used=new Set();
       p.items.forEach(s=>{
         const score=m=>Number(used.has(m.account_id))*10 +
+          Number(m.quota_tier==="scarce")*20 +
           (s.id==="decision" ? Number(m.tier!=="flagship") : ["economy_fast","balanced","flagship"].indexOf(m.tier));
         const best=subRoutes().slice().sort((a,b)=>score(a)-score(b))[0];
         if(best){used.add(best.account_id); s.ids=[best.route_id];}
@@ -1458,6 +1480,13 @@
       }
       return full;
     }
+    function _modelOptionLabel(m) {
+      const base = _modelDisplay(m);
+      if (!m) return base;
+      if (m.quota_tier === "scarce") return base + " (" + localText("稀缺配额", "Scarce quota") + ")";
+      if (m.quota_tier === "abundant") return base + " (" + localText("主力充沛", "Abundant") + ")";
+      return base;
+    }
     function routePicker(id,i) {
       const current=routeFor(id), key=_channelKey(current);
       const channels=[...new Map(routes().map(m=>[_channelKey(m),m])).values()];
@@ -1468,7 +1497,7 @@
         <select onchange="_pickChannel(${i},this.value)">${current?"":option("","—",true)}
         ${channels.map(m=>option(_channelKey(m),_planChannelOptionText(m),_channelKey(m)===key)).join("")}</select></label>
         <label>${localText("模型","Model")}<select ${locked?"disabled":""} onchange="_pickRoute(${i},this.value)">
-        ${channelRoutes.map(m=>option(m.route_id,_modelDisplay(m),m.route_id===id)).join("")}</select></label></div>${locked?`<small style="display:block;margin:-2px 0 6px;color:var(--text-muted);">${esc(_modelSelectionLimitNote())}</small>`:""}`;
+        ${channelRoutes.map(m=>option(m.route_id,_modelOptionLabel(m),m.route_id===id)).join("")}</select></label></div>${locked?`<small style="display:block;margin:-2px 0 6px;color:var(--text-muted);">${esc(_modelSelectionLimitNote())}</small>`:""}`;
     }
     function flowEditor(p) {
       const {index,dest,step}=editing, ids=step.ids, council=p.mode==="council";
@@ -1507,11 +1536,13 @@
         ${council?`${L("独立评审","Reviews")} ${toggle(L("2 人","2"),count===3,"_planSetSkipC(true)")}
         ${toggle(L("3 人","3"),count===4,"_planSetSkipC(false)")} + 1 ${L("审核","synthesis")}
         <button onclick="_planApplyLightPreset()">⚡ ${L("轻量省流","Light")}</button>`:""}
+        ${p.mode==="relay"?`${L("标准环节","Stages")} ${relayIds.map(sid=>toggle(stageTitle(sid),p.items.some(s=>s.id===sid),`_toggleRelayStage('${sid}')`)).join(" ")}`:""}
         ${custom?toggle(L("同时进行","Parallel"),p.parallel,"_mode('custom',true)")+toggle(L("依次接力","Sequential"),!p.parallel,"_mode('custom')"):""}
         ${!council&&count<(p.parallel?2:12)?`<button onclick="_editStep(${count})">＋ ${p.parallel?L("第二个模型","Second model"):L("添加环节","Stage")}</button>`:""}
         ${p.parallel&&!council&&count===2?`<button onclick="changeFlow(()=>flowPlan.items.pop())">${L("保留一个模型","Keep one")}</button>`:""}
         ${historyStack.length?`<button onclick="_undoFlow()">↶ ${L("撤销","Undo")}</button>`:""}</div>
         ${custom&&library().length?`<div class="line">${L("我的流程","My workflows")} ${library().map((f,i)=>`<button onclick="_loadFlow(${i})">${esc(f.title)}</button>`).join("")}</div>`:""}
+        ${d.recommendation&&(p.mode===d.recommendation.mode)?`<small style="display:block;color:var(--accent);font-weight:500;">✦ ${esc(L(d.recommendation.summary_zh||"",d.recommendation.summary_en||""))}</small>`:""}
         <small>${council?L("独立判断后集中审核 · 只读","Independent reviews · Read only"):p.parallel?L("分别输出结果 · 只读","Separate outputs · Read only"):L("按顺序交接，每一步都能看到上一步的成果。","Each stage receives prior outputs.")}</small>
         <div id="flow">${p.items.map((s,i)=>{
           const m=routeFor(s.ids[0]), backup=routeFor(s.ids[1]);

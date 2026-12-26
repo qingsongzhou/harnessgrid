@@ -8,13 +8,16 @@ import os
 import re
 import shutil
 import subprocess
+import time
 import tomllib
+import urllib.error
+import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from ..config import AccountConfig, GridConfig
-from ..contracts import CostMode, HarnessAdapter, ModelTier, RouteSpec
+from ..contracts import CostMode, HarnessAdapter, ModelTier, QuotaTier, RouteSpec
 from .state_db import StateDB
 
 
@@ -118,6 +121,254 @@ def profile_model(
             return fam, rule.tier, rule.capabilities
 
     return recognized_fam or account_family or "generic", ModelTier.BALANCED, DEFAULT_FALLBACK_CAPABILITIES
+
+
+OFFICIAL_QUOTA_DOC_SOURCES: dict[str, tuple[str, ...]] = {
+    "antigravity": (
+        "https://antigravity.google/docs/plans.md",
+        "https://antigravity.google/docs/models.md",
+    ),
+}
+
+
+def parse_agy_usage_json(raw_text: str) -> dict[str, dict[str, Any]]:
+    """Parse `agy usage --json` output into normalized per-pool remaining quota fractions.
+
+    Returns a dict keyed by pool ('gemini' and/or 'third_party') containing:
+      - min_remaining: float in [0.0, 1.0] across 5h and weekly windows
+      - reset_time: ISO-8601 reset timestamp of the tightest bucket (or None)
+      - models_hint: raw group description string
+    """
+    if not raw_text or not raw_text.strip():
+        return {}
+    try:
+        payload = json.loads(raw_text)
+    except ValueError:
+        return {}
+    groups = (((payload.get("command") or {}).get("data") or {}).get("groups")) or []
+    if not isinstance(groups, list):
+        return {}
+    parsed: dict[str, dict[str, Any]] = {}
+    for grp in groups:
+        if not isinstance(grp, Mapping):
+            continue
+        gname = str(grp.get("name", "")).strip().lower()
+        desc = str(grp.get("description", ""))
+        buckets = grp.get("buckets") or []
+        if not isinstance(buckets, list) or not buckets:
+            continue
+        pool_key = "gemini" if "gemini" in gname else ("third_party" if ("claude" in gname or "gpt" in gname or "3p" in gname) else gname)
+        min_rem: float | None = None
+        tightest_reset: str | None = None
+        for b in buckets:
+            if not isinstance(b, Mapping):
+                continue
+            rem = b.get("remaining_fraction")
+            if isinstance(rem, (int, float)):
+                rem_f = max(0.0, min(1.0, float(rem)))
+                if min_rem is None or rem_f < min_rem:
+                    min_rem = rem_f
+                    rst = b.get("reset_time")
+                    tightest_reset = str(rst) if isinstance(rst, str) and rst else None
+        if min_rem is not None:
+            parsed[pool_key] = {
+                "min_remaining": round(min_rem, 4),
+                "reset_time": tightest_reset,
+                "models_hint": desc[:240],
+            }
+    return parsed
+
+
+def parse_official_quota_docs(harness: str, markdown_texts: Sequence[str]) -> dict[str, Any]:
+    """Extract native shared-pool vs third-party partner model rules from official docs markdown."""
+    joined = "\n".join(markdown_texts)
+    lower = joined.lower()
+    if harness == "antigravity":
+        has_shared_gemini = "shared gemini quota" in lower or "frontier gemini models" in lower
+        has_separate_3p = "third-party" in lower or "claude" in lower
+        native_families = ["gemini"] if has_shared_gemini else ["gemini"]
+        scarce_families = ["anthropic", "openai"] if has_separate_3p else ["anthropic", "openai"]
+        return {
+            "harness": "antigravity",
+            "native_abundant_families": native_families,
+            "partner_scarce_families": scarce_families,
+            "supports_live_usage_cli": "agy usage" in lower,
+        }
+    return {"harness": harness}
+
+
+def refresh_official_quota_profiles(
+    state_dir: Path | None = None,
+    *,
+    timeout: float = 4.0,
+    fetcher: Any = None,
+) -> dict[str, Any]:
+    """Fetch official public quota documentation (zero auth, stdlib urllib) and cache extracted rules."""
+    profiles: dict[str, Any] = {}
+    for harness, urls in OFFICIAL_QUOTA_DOC_SOURCES.items():
+        texts: list[str] = []
+        for url in urls:
+            try:
+                if fetcher is not None:
+                    body = fetcher(url, timeout)
+                else:
+                    req = urllib.request.Request(url, headers={"User-Agent": "HarnessGrid-QuotaProbe/1.0"})
+                    with urllib.request.urlopen(req, timeout=timeout) as resp:
+                        body = resp.read(262144).decode("utf-8", errors="replace")
+                if body:
+                    texts.append(body)
+            except (OSError, urllib.error.URLError, ValueError):
+                continue
+        if texts:
+            profiles[harness] = parse_official_quota_docs(harness, texts)
+    result = {"updated_at": int(time.time()), "profiles": profiles}
+    if state_dir is not None and profiles:
+        try:
+            state_dir.mkdir(parents=True, exist_ok=True)
+            (state_dir / "official_quota_profiles.json").write_text(
+                json.dumps(result, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
+    return result
+
+
+def load_cached_official_quota_profiles(state_dir: Path | None) -> dict[str, Any]:
+    if state_dir is None:
+        return {}
+    path = state_dir / "official_quota_profiles.json"
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return dict(data.get("profiles") or {}) if isinstance(data, Mapping) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def probe_live_quota_usage(
+    state_dir: Path | None = None,
+    *,
+    ttl_seconds: int = 300,
+    allow_exec: bool = True,
+    timeout: float = 3.0,
+) -> dict[str, dict[str, Any]]:
+    """Read cached or zero-token CLI live quota snapshots (e.g. `agy usage --json`)."""
+    cache_path = (state_dir / "live_quota_usage.json") if state_dir is not None else None
+    now_ts = int(time.time())
+    if cache_path is not None and cache_path.is_file():
+        try:
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(cached, Mapping) and (now_ts - int(cached.get("updated_at", 0))) < ttl_seconds:
+                snap = cached.get("harnesses")
+                if isinstance(snap, Mapping):
+                    return {str(k): dict(v) for k, v in snap.items() if isinstance(v, Mapping)}
+        except (OSError, ValueError):
+            pass
+    if not allow_exec:
+        return {}
+    harnesses_usage: dict[str, dict[str, Any]] = {}
+    agy_bin = shutil.which("agy")
+    if agy_bin:
+        try:
+            proc = subprocess.run(
+                [agy_bin, "usage", "--json"],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                parsed = parse_agy_usage_json(proc.stdout)
+                if parsed:
+                    harnesses_usage["antigravity"] = parsed
+        except (OSError, subprocess.SubprocessError):
+            pass
+    if cache_path is not None:
+        try:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            cache_path.write_text(
+                json.dumps({"updated_at": now_ts, "harnesses": harnesses_usage}, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
+    return harnesses_usage
+
+
+def infer_quota_tier(
+    *,
+    harness: str,
+    account_family: str,
+    model_name: str,
+    model_family: str,
+    model_tier: ModelTier,
+    cost_mode: CostMode,
+    official_profiles: Mapping[str, Any] | None = None,
+    live_quota: Mapping[str, Mapping[str, Any]] | None = None,
+) -> QuotaTier:
+    """Auto-sense a subscription model's quota abundance tier from channel affinity,
+    official documentation rules, and live CLI quota telemetry.
+    """
+    if cost_mode == CostMode.METERED_API:
+        return QuotaTier.STANDARD
+    h_key = harness.strip().lower()
+    if h_key == "mock":
+        return QuotaTier.STANDARD
+
+    native_fam = HARNESS_DEFAULT_FAMILY.get(h_key) or account_family.strip().lower() or "generic"
+    m_fam = model_family.strip().lower()
+    lower = model_name.strip().lower()
+
+    # 1. Official doc profile overrides if synced
+    doc_prof = (official_profiles or {}).get(h_key)
+    if isinstance(doc_prof, Mapping):
+        scarce_fams = {str(x).lower() for x in (doc_prof.get("partner_scarce_families") or ())}
+        abundant_fams = {str(x).lower() for x in (doc_prof.get("native_abundant_families") or ())}
+        if m_fam in scarce_fams:
+            base = QuotaTier.SCARCE
+        elif m_fam in abundant_fams:
+            base = QuotaTier.ABUNDANT
+        else:
+            base = QuotaTier.STANDARD
+    # 2. Built-in channel-native affinity & official subscription structure baseline
+    elif native_fam not in {"generic", ""} and m_fam not in {"generic", ""} and m_fam != native_fam:
+        # Cross-provider partner models inside a host subscription (e.g. Claude inside Google AI Pro / Grok)
+        # draw from separate, tighter sub-allocated partner pools.
+        base = QuotaTier.SCARCE
+    elif h_key in {"antigravity", "grok"}:
+        # Native Gemini on Antigravity (Google AI Pro/Ultra) & native Grok on Grok Build are primary workhorses.
+        base = QuotaTier.ABUNDANT
+    elif h_key == "codex" or native_fam == "openai":
+        if model_tier == ModelTier.ECONOMY_FAST or any(tok in lower for tok in ("-sol", "-mini", "-luna", "fast")):
+            base = QuotaTier.ABUNDANT
+        else:
+            base = QuotaTier.STANDARD
+    elif h_key == "claude-code" or native_fam == "anthropic":
+        if "opus" in lower:
+            base = QuotaTier.SCARCE
+        elif model_tier == ModelTier.ECONOMY_FAST or "haiku" in lower:
+            base = QuotaTier.ABUNDANT
+        else:
+            base = QuotaTier.STANDARD
+    else:
+        base = QuotaTier.ABUNDANT if model_tier == ModelTier.ECONOMY_FAST else QuotaTier.STANDARD
+
+    # 3. Live CLI quota telemetry adjustment (e.g. `agy usage --json` remaining_fraction)
+    h_live = (live_quota or {}).get(h_key)
+    if isinstance(h_live, Mapping) and h_key == "antigravity":
+        pool_key = "gemini" if m_fam == "gemini" else "third_party"
+        bucket = h_live.get(pool_key)
+        if isinstance(bucket, Mapping):
+            rem = bucket.get("min_remaining")
+            if isinstance(rem, (int, float)):
+                if rem < 0.15:
+                    return QuotaTier.SCARCE
+                if rem < 0.30 and base == QuotaTier.ABUNDANT:
+                    return QuotaTier.STANDARD
+
+    return base
 
 
 def _sanitize_home(path_str: str) -> str:
@@ -311,6 +562,8 @@ def build_routes_from_config(
     probe_report: Mapping[str, Mapping[str, Any]] | None = None,
     rules: Sequence[CapabilityRule] | None = None,
     node: str = "local",
+    official_profiles: Mapping[str, Any] | None = None,
+    live_quota: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> list[RouteSpec]:
     """Generate dynamic RouteSpec entries from configured accounts + auto-discovered harnesses."""
     active_rules = rules if rules is not None else load_capability_rules()
@@ -337,6 +590,16 @@ def build_routes_from_config(
             models = acc.models or tuple(harness_info.get("models") or DEFAULT_HARNESS_MODELS.get(acc.harness, ("default",)))
         for model in models:
             fam, tier, caps = profile_model(model, account_family=acc.family, rules=active_rules)
+            q_tier = infer_quota_tier(
+                harness=acc.harness,
+                account_family=acc.family,
+                model_name=model,
+                model_family=fam,
+                model_tier=tier,
+                cost_mode=cost_mode,
+                official_profiles=official_profiles,
+                live_quota=live_quota,
+            )
             spec = RouteSpec(
                 node=node,
                 harness=acc.harness,
@@ -348,6 +611,7 @@ def build_routes_from_config(
                 cost_mode=cost_mode,
                 source="configured",
                 usable=bool(installed),
+                quota_tier=q_tier,
             )
             routes[spec.route_id] = spec
 
@@ -364,6 +628,16 @@ def build_routes_from_config(
                 models = tuple(info.get("models") or DEFAULT_HARNESS_MODELS.get(harness_name, ("default",)))
             for model in models:
                 fam, tier, caps = profile_model(model, account_family=default_fam, rules=active_rules)
+                q_tier = infer_quota_tier(
+                    harness=harness_name,
+                    account_family=default_fam,
+                    model_name=model,
+                    model_family=fam,
+                    model_tier=tier,
+                    cost_mode=CostMode.SUBSCRIPTION_QUOTA,
+                    official_profiles=official_profiles,
+                    live_quota=live_quota,
+                )
                 spec = RouteSpec(
                     node=node,
                     harness=harness_name,
@@ -375,6 +649,7 @@ def build_routes_from_config(
                     cost_mode=CostMode.SUBSCRIPTION_QUOTA,
                     source="auto_discovered",
                     usable=True,
+                    quota_tier=q_tier,
                 )
                 routes[spec.route_id] = spec
 
@@ -387,7 +662,17 @@ def sync_discovered_routes(
     *,
     probe_report: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> list[RouteSpec]:
-    routes = build_routes_from_config(config, probe_report=probe_report)
+    official_profiles = load_cached_official_quota_profiles(state_db.state_dir)
+    live_quota = probe_live_quota_usage(
+        state_db.state_dir,
+        allow_exec=bool(config.routing.auto_discover_harnesses and probe_report is None),
+    )
+    routes = build_routes_from_config(
+        config,
+        probe_report=probe_report,
+        official_profiles=official_profiles,
+        live_quota=live_quota,
+    )
     active_ids = {r.route_id for r in routes}
     for route in routes:
         state_db.upsert_route(route)
@@ -406,6 +691,7 @@ def sync_discovered_routes(
                     cost_mode=existing.cost_mode,
                     source=existing.source,
                     usable=False,
+                    quota_tier=existing.quota_tier,
                 )
             )
     return routes

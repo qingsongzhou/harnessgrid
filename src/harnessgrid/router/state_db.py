@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator, Mapping
 
-from ..contracts import BudgetReservation, CostMode, ModelTier, RouteSpec
+from ..contracts import BudgetReservation, CostMode, ModelTier, QuotaTier, RouteSpec
 from ..security import (
     assert_no_secret_literals,
     canonical_json,
@@ -40,7 +40,8 @@ CREATE TABLE IF NOT EXISTS discovered_routes (
     cost_mode TEXT NOT NULL,
     source TEXT NOT NULL,
     last_seen_at TEXT NOT NULL,
-    usable INTEGER NOT NULL DEFAULT 1
+    usable INTEGER NOT NULL DEFAULT 1,
+    quota_tier TEXT NOT NULL DEFAULT 'standard'
 );
 
 CREATE TABLE IF NOT EXISTS cooldowns (
@@ -155,6 +156,9 @@ class StateDB:
             if not check_row or check_row[0] != "ok":
                 raise StateStoreUnavailableError(f"SQLite quick_check failed: {check_row[0] if check_row else 'empty'}")
             conn.executescript(SCHEMA_SQL)
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(discovered_routes);").fetchall()}
+            if "quota_tier" not in cols:
+                conn.execute("ALTER TABLE discovered_routes ADD COLUMN quota_tier TEXT NOT NULL DEFAULT 'standard';")
             ensure_secure_file(self.db_path, mode=0o600)
         except (sqlite3.Error, OSError) as exc:
             raise StateStoreUnavailableError(f"State ledger corrupted or unusable ({self.db_path}): {exc}") from exc
@@ -218,8 +222,8 @@ class StateDB:
                 """
                 INSERT INTO discovered_routes (
                     route_id, node, harness, account_id, family, model,
-                    tier, capabilities_json, cost_mode, source, last_seen_at, usable
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    tier, capabilities_json, cost_mode, source, last_seen_at, usable, quota_tier
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(route_id) DO UPDATE SET
                     family = excluded.family,
                     tier = excluded.tier,
@@ -227,7 +231,8 @@ class StateDB:
                     cost_mode = excluded.cost_mode,
                     source = excluded.source,
                     last_seen_at = excluded.last_seen_at,
-                    usable = excluded.usable
+                    usable = excluded.usable,
+                    quota_tier = excluded.quota_tier
                 """,
                 (
                     route.route_id,
@@ -242,6 +247,7 @@ class StateDB:
                     route.source,
                     ts,
                     1 if route.usable else 0,
+                    route.quota_tier.value,
                 ),
             )
 
@@ -264,6 +270,7 @@ class StateDB:
                 cost_mode=CostMode(row["cost_mode"]),
                 source=row["source"],
                 usable=bool(row["usable"]),
+                quota_tier=QuotaTier(row["quota_tier"]) if "quota_tier" in row.keys() and row["quota_tier"] in {"abundant", "standard", "scarce"} else QuotaTier.STANDARD,
             )
             for row in rows
         ]

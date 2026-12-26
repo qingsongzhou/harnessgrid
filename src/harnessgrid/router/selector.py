@@ -7,7 +7,7 @@ from datetime import datetime
 from typing import Mapping, Sequence
 
 from ..config import AccountConfig, GridConfig
-from ..contracts import CostMode, ModelTier, RouteSpec, StageRequirement
+from ..contracts import CostMode, ModelTier, QuotaTier, RouteSpec, StageRequirement
 from .state_db import StateDB
 
 
@@ -83,6 +83,50 @@ class SmartSelector:
             return max(0.2, 1.0 - (idx * 0.2))
         return 0.0
 
+    def _score_role_chain(self, route: RouteSpec, stage: StageRequirement) -> float:
+        chains = self.config.routing.role_chains
+        if not chains:
+            return 0.0
+        chain = chains.get(stage.stage_id) or chains.get(stage.role_type) or ()
+        if route.route_id in chain:
+            idx = chain.index(route.route_id)
+            return round(max(0.5, 3.0 - idx * 0.5), 2)
+        return 0.0
+
+    @staticmethod
+    def _score_quota_affinity(
+        route: RouteSpec,
+        stage: StageRequirement,
+        strategy: str,
+        *,
+        has_non_scarce_diverse: bool,
+    ) -> float:
+        """Protect scarce sub-allocated subscription models (e.g. Claude inside Google AI Pro)
+        on routine implementation/UI steps while exempting them for high-leverage cross-family
+        verification or heterogeneous council review when no abundant alternative exists.
+        """
+        if route.cost_mode != CostMode.SUBSCRIPTION_QUOTA or strategy == "quality_first":
+            return 0.0
+        q = route.quota_tier
+        if q == QuotaTier.STANDARD:
+            return 0.0
+        if q == QuotaTier.ABUNDANT:
+            if stage.role_type == "implementer" or stage.write_mode == "sandbox_write":
+                return 6.0
+            return 4.0
+        # QuotaTier.SCARCE
+        needs_diversity = bool(stage.exclude_families) and (
+            stage.role_type in {"verifier", "reviewer"} or stage.diversify_within_group
+        )
+        if needs_diversity and route.family not in set(stage.exclude_families) and not has_non_scarce_diverse:
+            # High-leverage exemption: use scarce cross-family model when it is the only diverse choice
+            return 0.0
+        if stage.role_type == "implementer" or stage.write_mode == "sandbox_write":
+            return -16.0
+        if "frontend_ui" in stage.required_capabilities and "architecture" not in stage.required_capabilities:
+            return -12.0
+        return -8.0
+
     def rank_routes(
         self,
         stage: StageRequirement,
@@ -133,6 +177,12 @@ class SmartSelector:
         )
         excluded_set = set(stage.exclude_families)
         has_diverse_candidate = any(r.family not in excluded_set for r in eligible)
+        has_non_scarce_diverse = any(
+            r.family not in excluded_set
+            and r.cost_mode == CostMode.SUBSCRIPTION_QUOTA
+            and r.quota_tier != QuotaTier.SCARCE
+            for r in eligible
+        )
         prefer_sub = self.config.routing.prefer_subscription_over_metered
         avoid_accs = set(stage.avoid_accounts)
         has_alt_account = False
@@ -165,6 +215,10 @@ class SmartSelector:
                 s_div = 1.0
 
             account_spread = -6.0 if (has_alt_account and r.account_id in avoid_accs) else 0.0
+            quota_affinity = self._score_quota_affinity(
+                r, stage, strategy, has_non_scarce_diverse=has_non_scarce_diverse
+            )
+            role_chain_bonus = self._score_role_chain(r, stage)
 
             total = (
                 40.0 * s_cap
@@ -173,6 +227,8 @@ class SmartSelector:
                 + 10.0 * s_pref
                 + 5.0 * s_hist
                 + account_spread
+                + quota_affinity
+                + role_chain_bonus
             )
             ranked.append(
                 RankedRoute(
@@ -185,6 +241,8 @@ class SmartSelector:
                         "preference": round(10.0 * s_pref, 2),
                         "history": round(5.0 * s_hist, 2),
                         "account_spread": account_spread,
+                        "quota_affinity": quota_affinity,
+                        "role_chain": role_chain_bonus,
                     },
                     single_family_fallback=single_family_fallback,
                 )

@@ -17,7 +17,37 @@ capabilities = ["reasoning", "architecture", "frontend_ui", "backend_code", "mul
 pattern = "gemini-4-neon*"
 family = "gemini"
 tier = "balanced"
-capabilities = ["frontend_ui", "backend_code", "fast_edit", "multimodal", "verification"]
+capabilities = ["reasoning", "frontend_ui", "backend_code", "fast_edit", "multimodal", "verification"]
+
+[[rules]]
+pattern = "gemini-4-hydrogen*"
+family = "gemini"
+tier = "economy_fast"
+capabilities = ["reasoning", "backend_code", "fast_edit", "verification"]
+
+[[rules]]
+pattern = "gemini-*helium*"
+family = "gemini"
+tier = "economy_fast"
+capabilities = ["reasoning", "backend_code", "fast_edit", "verification"]
+
+[[rules]]
+pattern = "grok-*fast*"
+family = "xai"
+tier = "economy_fast"
+capabilities = ["reasoning", "backend_code", "fast_edit", "verification"]
+
+[[rules]]
+pattern = "grok-4*"
+family = "xai"
+tier = "balanced"
+capabilities = ["reasoning", "architecture", "backend_code", "fast_edit", "verification"]
+
+[[rules]]
+pattern = "claude-haiku*"
+family = "anthropic"
+tier = "economy_fast"
+capabilities = ["fast_edit", "backend_code", "verification"]
 
 [[rules]]
 pattern = "gpt-*-astra*"

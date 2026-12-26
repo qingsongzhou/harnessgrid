@@ -960,17 +960,41 @@ class ControlService:
         fallback_routes: Mapping[str, list[str]] | None = None,
     ) -> dict[str, Any]:
         """Compute upfront collaboration roster & persist a pre-flight plan (0 tokens, 0 workspace mutation)."""
+        from .workflow.planner import build_council_recommendation, recommend_relay_stages
         from .workflow.playbooks import build_effective_playbook
 
         self._reload_config_if_present()
         if self.config.routing.auto_discover_harnesses or self.config.accounts:
             # The roster only needs executable paths and local model metadata.
-            probed = probe_local_harnesses(versions=False)
+            if set(self.engine.adapters) == {"mock"} and not self.config.accounts:
+                probed: dict[str, dict[str, Any]] = {}
+            else:
+                probed = probe_local_harnesses(versions=False)
             sync_discovered_routes(self.config, self.state_db, probe_report=probed)
         synced = [r for r in self.state_db.list_routes(only_usable=True)
                   if self.engine.selector._is_eligible(r)[0]]
         synced.sort(key=lambda r: (0 if r.cost_mode == CostMode.SUBSCRIPTION_QUOTA else 1, r.route_id))
-        playbook = build_effective_playbook(playbook_id, **(workflow or {}))
+
+        effective_workflow = dict(workflow) if workflow else None
+        recommendation: dict[str, Any] | None = None
+        full_relay_playbook = None
+        wf_mode = (effective_workflow or {}).get("workflow_mode")
+        if wf_mode == "relay" and not (effective_workflow or {}).get("custom_stages"):
+            recommendation = recommend_relay_stages(
+                goal,
+                workspace_path=workspace_path,
+                design_context=design_context,
+                pinned_routes=pinned_routes,
+            )
+            full_relay_playbook = build_effective_playbook(playbook_id, workflow_mode="relay")
+            if recommendation["auto_pruned"]:
+                effective_workflow = {
+                    **(effective_workflow or {}),
+                    "workflow_mode": "relay",
+                    "custom_stages": recommendation["custom_stages"],
+                }
+
+        playbook = build_effective_playbook(playbook_id, **(effective_workflow or {}))
         if pinned_routes is None:
             pinned_routes = {}
             if playbook_id == "council_decision" and re.search(r"[2两二]\s*[路人位席]", goal):
@@ -987,6 +1011,23 @@ class ControlService:
             has_frozen_design=bool(design_context),
             subscriptions_only=True,
         )
+        full_relay_roster: list[dict[str, Any]] = []
+        if full_relay_playbook is not None:
+            raw_full = self.engine._build_execution_roster(
+                full_relay_playbook,
+                pinned_routes=dict(pinned_routes or {}),
+                strategy_override=strategy_override,
+                has_frozen_design=False,
+                subscriptions_only=True,
+            )
+            for f_item in raw_full:
+                fc = dict(f_item)
+                fc["fallback_route_ids"] = list(fc.get("fallback_route_ids", [])[:2])
+                full_relay_roster.append(fc)
+
+        if recommendation is None and (playbook_id == "council_decision" or wf_mode == "council"):
+            c_skipped = any(r.get("stage_id") == "analyst_c" and r.get("skipped") for r in roster)
+            recommendation = build_council_recommendation(skip_c=c_skipped)
         route_by_id = {r.route_id: r for r in synced}
         available_models = [
             {
@@ -999,6 +1040,7 @@ class ControlService:
                 "harness": r.harness,
                 "cost_mode": r.cost_mode.value,
                 "tier": r.tier.value,
+                "quota_tier": r.quota_tier.value,
                 "supports_model_selection": harness_supports_model_selection(r.harness),
             }
             for r in synced
@@ -1015,6 +1057,7 @@ class ControlService:
             harness_name = str(item.get("harness") or (spec.harness if spec else ""))
             copy_item["account_id"] = acc_id
             copy_item["channel_label"] = self._channel_label(harness_name, acc_id) if acc_id else harness_name
+            copy_item["quota_tier"] = spec.quota_tier.value if spec else "standard"
             copy_item["supports_model_selection"] = harness_supports_model_selection(harness_name) if harness_name else True
             copy_item["selection_mode"] = "pinned" if sid in explicit_pins else "auto"
             copy_item["fallback_route_ids"] = (fallback_routes or {}).get(sid, copy_item.get("fallback_route_ids", [])[:2])
@@ -1024,7 +1067,7 @@ class ControlService:
         plans_dir = self.engine.runs_dir / "_plans"
         plans_dir.mkdir(parents=True, exist_ok=True)
         plan_record = {
-            "workflow": workflow,
+            "workflow": effective_workflow,
             "plan_id": plan_id,
             "goal": goal,
             "workspace_path": str(Path(workspace_path).resolve()),
@@ -1034,6 +1077,7 @@ class ControlService:
             "pinned_routes": dict(pinned_routes or {}),
             "check_command": list(check_command) if check_command else None,
             "roster": enriched_roster,
+            "recommendation": recommendation,
             "available_route_ids": [m["route_id"] for m in available_models],
             "route_cost_modes": {m["route_id"]: m["cost_mode"] for m in available_models},
             "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -1050,10 +1094,12 @@ class ControlService:
                 "plan_id": plan_id,
                 "playbook_id": playbook_id,
                 "playbook_title": playbook.title,
-                **(workflow or {}),
+                **(effective_workflow or {}),
                 "goal": goal[:300],
                 "workspace_path": plan_record["workspace_path"],
                 "roster": enriched_roster,
+                "full_relay_roster": full_relay_roster,
+                "recommendation": recommendation,
                 "available_models": available_models,
                 "config_etag": self.patcher.compute_etag(),
                 "prefer_subscription_over_metered": self.config.routing.prefer_subscription_over_metered,
@@ -1124,6 +1170,11 @@ class ControlService:
             return {"ok": False, "schema": CONTROL_SCHEMA_VERSION, "error": f"account_not_found:{account_id}"}
         supports_model_sel = harness_supports_model_selection(acc.harness)
         live = discover_live_models(acc.harness)
+        if acc.harness == "antigravity":
+            from .router.discovery import probe_live_quota_usage, refresh_official_quota_profiles
+            refresh_official_quota_profiles(self.state_db.state_dir, timeout=3.0)
+            probe_live_quota_usage(self.state_db.state_dir, ttl_seconds=0, allow_exec=True, timeout=3.0)
+            sync_discovered_routes(self.config, self.state_db)
         configured = list(acc.models)
         live_models = list(live.get("models") or [])
         if not supports_model_sel:
