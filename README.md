@@ -1,24 +1,80 @@
 # HarnessGrid
 
-**Turn your AI subscriptions into one coordinated team.**
+### Put your AIs on one roster—to make better decisions and get work done.
 
-Use Codex, Claude, Gemini and other AI assistants together. Choose your team, get independent reviews, and automatically switch when a model hits its limit — right inside the tools you already use.
+You may already use **Codex, Antigravity, Claude, Grok, or DeepSeek Harness**, yet still spend your day copying prompts across windows and repeating context by hand.
 
-[简体中文](README.zh-CN.md) · [Desktop setup](docs/hosts.md) · [Release checks](docs/release.md) · [Contributing](CONTRIBUTING.md)
+HarnessGrid turns the AI tools you already have into one coordinated team: **some review independently, some do the work, another checks the result, and you can build custom workflows with the exact model you want for every step.** Everything starts from a visual roster card inside your desktop host (such as Codex or Antigravity)—**you decide who joins, how they collaborate, and whether any paid channel may be used.**
 
-**0.2.2rc1 · Alpha** · Python 3.11–3.14 · Git · macOS and Linux target · No required third-party Python runtime packages · [Let your agent install it](#let-your-agent-install-it)
+[简体中文](README.zh-CN.md) · [What it does](#what-it-does) · [How to use it](#how-to-use-it) · [Get started in 3 minutes](#get-started-in-3-minutes) · [FAQ](#faq) · [Desktop setup](docs/hosts.md)
 
-## What it solves
+> 🚧 **Alpha status (0.2.2rc1)**: Start with the built-in zero-key simulation or try it on non-critical projects first.
 
-If you already hold two or more AI subscriptions and keep copying context between windows, HarnessGrid handles three everyday workflows in one place:
+![Choosing workflow mode, per-step channels/models, and backups on the roster card](docs/plan-en.png)
 
-- **Automatic quota failover without re-explaining** — When your primary model hits a usage limit mid-task, HarnessGrid hands the saved stage output to the next subscription backup you approved, without manual copy-paste or unauthorized paid API calls.
-- **Independent multi-AI reviews (`council_decision`)** — Assign two or three blind reviewers and a separate synthesizer to weigh evidence, flag missing perspectives, and preserve real disagreements.
-- **Isolated coding with independent verification (`code_strict` / `app_builder` / `research_ops`)** — One model builds in an isolated Git worktree or folder sandbox, deterministic tests run, and a separate model family reviews the diff before you apply or roll back.
+## What it does
 
-## One-command setup
+| Scenario | Without HarnessGrid | With HarnessGrid |
+|---|---|---|
+| 🧑‍⚖️ **Council (Independent Reviews)**<br>Get balanced second opinions | Paste the same prompt into 3 windows and compare walls of text yourself | 2–3 AIs review **independently**, and a synthesis seat summarizes consensus, disagreements, and blind spots—explicitly flagging any missing seat |
+| 🤝 **Relay (Staged Work & Cross-Checks)**<br>Split complex work with verification | One AI plans, edits your files directly, and grades its own homework | One AI plans, another works in an **isolated copy** with tests, and a **different AI family verifies the result**; apply when happy or roll back in one click |
+| 🧩 **Custom Workflows**<br>Match your own steps and favorite models | Manually shepherd different AIs step by step with no reusable template | Add, remove, and reorder stages freely in **Parallel** or **Sequential** mode; **pick any channel (subscription or metered) and model per stage**, and save workflows for reuse |
+| 🔄 **Approved Backup Hand-off**<br>Keep moving through limits or errors | Switch tools manually and re-explain everything from scratch | Automatically hands saved progress to your pre-approved backup when a model hits a usage limit, becomes unavailable, or fails to launch |
 
-Extract a trusted source ZIP and open a terminal in the folder containing `install.py`. With Python 3.11+ and Git installed, **pick one line**.
+## How to use it
+
+No complex CLI commands to memorize—everyday use takes **3 steps**:
+
+### Step 1: Describe your goal in plain language
+
+Inside Codex or Antigravity, mention `@HarnessGrid` and describe what you want (strategy reviews, research, writing, or coding):
+
+> `@HarnessGrid Evaluate whether this project is ready to open-source, and list the top risks and improvements.`
+
+### Step 2: Review the Roster Card & pick your models
+
+HarnessGrid opens an interactive roster card first (shown at the top)—**nothing runs, spends quota, or touches files until you confirm**:
+
+- **Pick a workflow mode**: switch between **Council**, **Relay**, or **Custom** (add/reorder stages freely and save your own reusable workflows).
+- **Choose channel & model per stage**: click any stage card to pick its channel (Antigravity, Codex, Claude, Grok Build, DeepSeek Harness, etc.—subscription or metered), exact model, and up to 4 ordered backups.
+- **Confirm and start**: click **Confirm and start** and watch each stage run live.
+
+### Step 3: Review one structured result, then apply if you like it
+
+When finished, everything lands cleanly in one result card (below):
+
+- **Decisions & research**: read consensus, key disagreements, any missing seat notices, and recommended next steps—or click **Hand off to relay** to turn the decision into action.
+- **Code & file changes**: edits happen inside an isolated copy first; click **Apply** only after reviewing the diff, or roll back anytime.
+
+![Structured synthesis card showing consensus, disagreements, and missing seats](docs/result-en.png)
+
+*Shown above: local simulated mode—try the full experience without spending real AI quota.*
+
+## Who it's for (and who it isn't)
+
+- ✅ **Anyone using multiple AI tools or channels** (Codex, Antigravity, Claude, Grok Build, DeepSeek Harness, etc.) who wants them working together instead of tab-juggling
+- ✅ **Creators, researchers, and developers** who want per-step model control and reusable custom workflows
+- 💡 **Just exploring?** Try the local zero-key simulation below—no multiple subscriptions required
+- ❌ **Not an unsupervised autonomous bot**: HarnessGrid never edits your main branch or uses paid metered APIs unless you explicitly choose them on the card
+
+## FAQ
+
+- **Will it cause surprise API bills?** By default, it prioritizes your existing subscriptions. **Metered (pay-as-you-go) channels** (such as DeepSeek Harness API) are used only when you explicitly select them on the roster card.
+- **Where does my data go?** HarnessGrid runs locally on your machine with no telemetry. Prompts, relevant files, and hand-offs are sent only to **the AI providers you select for that run**.
+- **Do I need to know how to code?** No coding is required for **Council** reviews, research, or custom writing workflows in plain language. Initial setup requires Python and Git—use "Ask your AI assistant to set it up" below for the easiest path.
+- **Does HarnessGrid include free AI quota, or guarantee accuracy?** No—it coordinates your own connected AI tools/accounts. Multiple AIs reduce blind spots, but can still agree on mistakes; always verify critical decisions.
+
+## Get started in 3 minutes
+
+### Option 1: Ask your AI assistant to set it up (Easiest)
+
+Open the trusted source folder in Codex, Antigravity, or Claude Code and paste this request (for manual setup, see the [Codex](docs/hosts.md#codex) or [Antigravity](docs/hosts.md#antigravity) guide):
+
+> Install HarnessGrid from this checkout. Read README.md and docs/hosts.md. Check Git and Python 3.11–3.14, run `python3 install.py` and run both offline demos. Ask which desktop app to connect if unclear. Check for existing integrations, show me the changes and wait for approval before configuring the plugin. Preserve existing settings. Do not read secrets, call live models or enable paid routes. Report the version, demo results, how to open the card in a new chat and how to uninstall.
+
+### Option 2: One-command terminal setup
+
+Click **Code → Download ZIP** on GitHub, extract the archive, and open a terminal in the folder containing `install.py` (requires Python 3.11+ and Git). **Pick one line**:
 
 ```bash
 python3 install.py               # Offline CLI only
@@ -26,35 +82,24 @@ python3 install.py codex         # CLI + Codex plugin, requires Codex CLI
 python3 install.py antigravity   # CLI + Antigravity plugin
 ```
 
-Run `~/.local/bin/hgrid demo --council` for a simulated review without keys. For plugins, restart the app and [open the card in a new chat](docs/hosts.md). Reruns reuse the CLI without upgrading it. Skip the pip instructions below.
+Run `~/.local/bin/hgrid demo --council` for a simulated review without keys. For plugins, restart the app and [open the card in a new chat](docs/hosts.md). Reruns reuse the CLI without upgrading it.
 
-## See the plugin in action
+### Option 3: Zero-key local preview (no installation needed)
 
-**1. Choose the team.** For a release review, click a seat to set its model and backups. Check the cost mode before confirming. Light Mode uses two reviewers and a separate synthesis step.
-
-![Confirmation card with three reviewers, backups for A and a synthesis seat](docs/plan-en.png)
-
-**2. Check what counted.** Here A reached its second backup, Rescue. C sent an empty report. The final recommendation flags the missing UX review and draws on two valid reports.
-
-![Result card showing two valid reviews and a missing perspective](docs/result-en.png)
-
-These screenshots show the shared plugin card in a browser with simulated models. To try it **without installing**, choose **Code → Download ZIP** on GitHub. Extract the archive, open the folder containing `pyproject.toml` and run this command with Python 3.11–3.14.
+Requires only Python 3.11–3.14. From the extracted source folder, run:
 
 ```bash
 PYTHONPATH=src python3 scripts/preview_card.py
 ```
 
-Open the local URL it prints. Click A, add **Standby** then **Rescue**, and confirm. Stop the preview with Ctrl+C.
+Open the local URL printed in your terminal, click Seat A, add **Standby** then **Rescue** as backups, and click **Confirm and start** to reproduce both screenshots above. Press `Ctrl+C` to stop.
 
-## Let your agent install it
+<details>
+<summary>🔧 Advanced installation (pip, offline wheel & system requirements)</summary>
 
-Open the trusted source folder in your agent and paste this request. For manual setup, follow the [Codex](docs/hosts.md#codex) or [Antigravity](docs/hosts.md#antigravity) guide after installing the CLI below.
+- **Requirements**: Python 3.11–3.14 · Git · macOS and Linux target · Zero mandatory third-party Python runtime packages
 
-> Install HarnessGrid from this checkout. Read README.md and docs/hosts.md. Check Git and Python 3.11–3.14, run `python3 install.py` and run both offline demos. Ask which desktop app to connect if unclear. Check for existing integrations, show me the changes and wait for approval before configuring the plugin. Preserve existing settings. Do not read secrets, call live models or enable paid routes. Report the version, demo results, how to open the card in a new chat and how to uninstall.
-
-## Install the CLI yourself
-
-From the source archive or checkout, open a terminal at the folder containing `pyproject.toml`. Source installation may download build tools. The demos run offline with simulated models in a temporary Git repository.
+From the folder containing `pyproject.toml` (source installation may download build tools; both demos run offline with simulated models in a temporary Git repository):
 
 ```bash
 python3 -m venv .venv
@@ -64,7 +109,7 @@ hgrid demo
 hgrid demo --council
 ```
 
-**Offline install** · The GitHub source ZIP does not include a wheel. If you have a trusted wheel, place it next to `pyproject.toml` and replace `python -m pip install .` with `python -m pip install --no-index --no-deps ./harnessgrid-0.2.2rc1-py3-none-any.whl`.
+**Offline install**: The GitHub source ZIP does not include a wheel. If you have a trusted wheel, place it next to `pyproject.toml` and replace `python -m pip install .` with `python -m pip install --no-index --no-deps ./harnessgrid-0.2.2rc1-py3-none-any.whl`.
 
 | Try | What to watch for |
 | --- | --- |
@@ -74,9 +119,11 @@ hgrid demo --council
 
 [Replay the terminal demo](docs/demo.cast) with `asciinema play docs/demo.cast`.
 
-## Connect a real assistant
+</details>
 
-Use a trusted, disposable project first. Sign in through an installed CLI. Inspect available routes before running a task.
+## Connect real AIs & advanced controls
+
+Use a trusted, disposable project first. Sign in through your installed CLIs, then inspect available routes locally (zero prompts sent):
 
 ```bash
 hgrid --version
@@ -85,32 +132,30 @@ hgrid doctor --json
 hgrid routes --role verifier
 ```
 
-[Install the Codex or Antigravity integration](docs/hosts.md). In a new chat ask **“Use HarnessGrid to plan a release readiness review of this folder with council_decision. Wait for me to confirm.”** Select the channel, model and ordered subscription backups for each seat. The card starts work on confirmation. Exhausted backups pause the task. Inspect the task before resuming.
-
 | Where you start | What it can call |
 | --- | --- |
-| Codex local plugin, Antigravity plugin, or `hgrid mcp` in a compatible host | Available local CLI adapters for Codex, Claude Code and Antigravity. Generic Grok and DSH commands depend on the installed CLI. |
-| Terminal via `hgrid run` | The configured routes. This command executes immediately. |
+| Codex local plugin, Antigravity plugin, or `hgrid mcp` in a compatible host | Installed local CLIs for Codex, Antigravity, Claude Code, Grok Build, and DeepSeek Harness (`dsh`) |
+| Terminal via `hgrid run` | Configured routes immediately (no interactive confirmation card) |
 
-Host support, subscription entitlements and model reporting vary. An installed CLI does not establish quota or access. Model diversity depends on the selected routes. See [tested combinations](docs/release.md).
+> Detecting a CLI does not guarantee quota or entitlements. Model verification, permissions, and card support vary by channel. See [tested combinations](docs/release.md).
 
-## Workflows and controls
+### Internal playbooks & task management
 
-- `council_decision` runs two or three independent reviews, then a synthesis with at least two valid reports. The filter catches empty replies and common preambles. It cannot verify factual accuracy.
-- In interactive hosts, explicit @HarnessGrid tasks open the model picker first, including evaluations and diagnostics. Pure status, configuration and capability lookups return directly. Explicitly say “run with defaults now” to start a subscription workflow immediately and show progress. Custom rosters require confirmation.
-- `code_strict` requires a clean Git repository and a check command (`--check` or `check_command`). `app_builder` may initialize Git in the selected folder. `research_ops` copies a folder for drafting and verification.
-- Example live command, which may consume quota: `hgrid run "Review the release checklist" --playbook council_decision --workspace .`
-- Inspect `hgrid status TASK_ID` and the diff before `hgrid apply TASK_ID`. Use `hgrid rollback TASK_ID` only after applying. Conflicts require review. `hgrid resume TASK_ID` retries a waiting task.
-- See [configuration](examples/harnessgrid.example.toml). Run `hgrid run --help` for route pins and deterministic checks. Use `hgrid doctor --smoke` only when you intend to send real prompts.
+- **Council (`council_decision`)**: runs 2 or 3 independent reviews and synthesizes once at least 2 valid reports arrive; filters empty replies and common preambles, while factual accuracy still requires human verification.
+- **Relay templates**: `code_strict` (requires a clean Git repo and explicit check command `--check` / `check_command`), `app_builder` (may initialize Git in the target folder), and `research_ops` (copies the folder for drafting and verification).
+- **Explicit default launch**: in interactive hosts, explicit `@HarnessGrid` tasks open the roster card first; saying "run with defaults now" starts a subscription workflow immediately and shows progress.
+- **CLI status & rollback**: inspect with `hgrid status TASK_ID`, apply with `hgrid apply TASK_ID`, undo with `hgrid rollback TASK_ID`, and retry paused tasks with `hgrid resume TASK_ID`. See [configuration example](examples/harnessgrid.example.toml); `hgrid doctor --smoke` runs live concurrent subscription probes.
 
 ### Global settings
 
-Open ⚙ Settings from a plan or task card in an MCP Apps host. Alternatively run `hgrid console` and open the tokenized loopback URL printed in the terminal. Keep the terminal open, press Ctrl+C to stop, or choose a different port with `--port`. Use a trusted machine because anyone with the URL token can change settings.
+Open HarnessGrid from the sidebar plugin panel—or click **⚙ Settings** on any plan or task card (or run `hgrid console` and open the tokenized loopback URL printed in your terminal; press `Ctrl+C` to stop).
 
-Use Sync Models on the Codex account and save your selection for future plans. Discovery reads `$CODEX_HOME/models_cache.json` (default `~/.codex/models_cache.json`) with a built-in fallback. Explicit account selections take precedence.
+- **Default Rosters**: configure defaults cleanly under separate **Council** and **Relay** tabs.
+- **Pool & Budgets**: click **Sync Models** on a channel to query live CLI models and automatically filter out stale entries; click **Smoke Test (Sub only)** to concurrently verify subscription routes with clear skip reasons.
 
-## Costs, data and removal
+## Costs, security & removal
 
-Providers may receive prompts, earlier stage outputs and project files. Check your plan and provider terms. A metered primary can cost money. Reservations are estimates. Worktrees isolate edits, but child tools retain the operating system permissions of your account. Use synthetic data for trials. [Security and disclosure](SECURITY.md).
+- **Data & spend boundaries**: selected AI providers may receive your prompts, intermediate hand-offs, and relevant project files. Check provider terms before running on sensitive repositories. Worktrees/sandboxes isolate edits, while child CLIs retain your OS account permissions. See [SECURITY.md](SECURITY.md).
+- **Clean removal**: remove host integrations and the one-command CLI via [docs/hosts.md](docs/hosts.md); pip-only users can run `python -m pip uninstall harnessgrid`. Local config, task logs, and backups remain for your review.
 
-[Remove integrations first](docs/hosts.md), follow the same guide for one-command removal. Only pip users should run `python -m pip uninstall harnessgrid`. Configuration, task records, worktrees and backups remain local for your review. [Apache-2.0](LICENSE).
+[Release checks](docs/release.md) · [Contributing](CONTRIBUTING.md) · [Apache-2.0](LICENSE).

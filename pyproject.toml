@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "harnessgrid"
 version = "0.2.2rc1"
-description = "Turn your AI subscriptions into one coordinated team."
+description = "Coordinate Codex, Antigravity, Claude & DeepSeek Harness in Council, Relay, or custom flows."
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
@@ -13,7 +13,7 @@ requires-python = ">=3.11"
 authors = [
   { name = "HarnessGrid Contributors" }
 ]
-keywords = ["ai-agents", "coding-agents", "orchestration", "mcp", "git-worktree", "failover"]
+keywords = ["ai-agents", "multi-agent", "codex", "antigravity", "claude-code", "deepseek-harness", "mcp", "code-review", "failover"]
 classifiers = [
   "Development Status :: 3 - Alpha",
   "Intended Audience :: Developers",
