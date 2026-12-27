@@ -40,7 +40,7 @@ def build(destination: Path, *, overwrite: bool = False) -> None:
         write_json(plugin / ".codex-plugin" / "plugin.json", {
             "name": "harnessgrid",
             "version": version,
-            "description": "Open the model picker immediately for @HarnessGrid tasks, including evaluations. Pure lookups return directly. Run defaults only on explicit request.",
+            "description": "Preview @HarnessGrid tasks immediately, including evaluations. Use chat on mobile or without visible cards. Pure lookups return directly. Run defaults only on explicit request.",
             "requires_local_executor": True,
             "skills": "./skills/",
             "mcpServers": "./.mcp.json",

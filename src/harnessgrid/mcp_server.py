@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Mapping, TextIO
 
 from . import __version__
+from .chat_plan import CHAT_TOOL, handle_chat
 from .config import GridConfig
 from .control import ControlService, MAX_MCP_PAYLOAD_BYTES, enforce_response_size_guard
 from .router.discovery import probe_local_harnesses, sync_discovered_routes
@@ -85,6 +86,7 @@ def workflow_template(options, args):
 
 
 TOOLS_MANIFEST: list[dict[str, Any]] = [
+    CHAT_TOOL,
     {
         "name": "hgrid_capabilities",
         "description": "Inspect available AI harness batteries, discovered routes, and playbooks.",
@@ -92,7 +94,7 @@ TOOLS_MANIFEST: list[dict[str, Any]] = [
     },
     {
         "name": "hgrid_plan",
-        "description": "FIRST action for explicit @HarnessGrid tasks including evaluation, comparison, copy/description optimization, proposals and diagnostics. Use council_decision for evaluations, comparisons, reviews, diagnostics, optimization proposals and recommendations. Show picker before work. Keep constraints in goal. Never substitute chat answers or host subagents. Wait for confirmation unless user explicitly requests execution with defaults.",
+        "description": "FIRST action for explicit @HarnessGrid tasks including evaluation, comparison, copy/description optimization, proposals and diagnostics. Use council_decision for evaluations, comparisons, reviews, diagnostics, optimization proposals and recommendations. Show picker before work. If cards are unavailable or invisible, present the text preview or call hgrid_chat_plan show with this plan_id. Keep constraints in goal. Never substitute chat answers or host subagents. Wait for confirmation unless user explicitly requests execution with defaults.",
         "inputSchema": {
             "type": "object",
             "required": ["goal", "workspace_path"],
@@ -124,7 +126,7 @@ TOOLS_MANIFEST: list[dict[str, Any]] = [
     },
     {
         "name": "hgrid_run",
-        "description": "Direct execution for text-only MCP clients. In MCP App clients, use hgrid_plan and wait for the user to confirm the roster on the card.",
+        "description": "Legacy direct execution for noninteractive automation only. In conversations use hgrid_plan and confirm via card or hgrid_chat_plan.",
         "inputSchema": {
             "type": "object",
             "required": ["goal", "workspace_path"],
@@ -353,6 +355,7 @@ INTERACTIVE_CORE_TOOLS: tuple[str, ...] = (
     "hgrid_status",
 )
 INTERACTIVE_LAZY_UI_TOOLS: tuple[str, ...] = (
+    "hgrid_chat_plan",
     "hgrid_capabilities",
     "hgrid_wait",
     "hgrid_apply",
@@ -408,6 +411,7 @@ class HarnessGridMCPServer:
         self.state_db = state_db
         self._starting: dict[str, tuple[float, str]] = {}
         self._launches: dict[str, Any] = {}
+        self._chat_confirmation_required = False
         self.engine = engine or WorkflowEngine(config, state_db)
         self.control = ControlService(config, state_db, engine=self.engine, config_path=config_path)
         env_mode = os.environ.get("HGRID_MCP_UI", "auto").strip().lower()
@@ -528,7 +532,11 @@ class HarnessGridMCPServer:
         self, name: str, arguments: Mapping[str, Any], *,
         confirmed_routes: dict[str, list[str]] | None = None,
         confirmed_task_id: str | None = None,
+        chat_snapshot: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
+        if name == "hgrid_chat_plan":
+            self._chat_confirmation_required = True
+            return handle_chat(self, arguments)
         if name == "hgrid_capabilities":
             probed = probe_local_harnesses()
             synced = sync_discovered_routes(self.config, self.state_db, probe_report=probed)
@@ -559,7 +567,7 @@ class HarnessGridMCPServer:
                     return {"ok": False, "error": "plan_confirmation_required"}
                 return self._launch_once(arguments)
             options = workflow_options(arguments)
-            return self.control.plan_task(
+            plan = self.control.plan_task(
                 goal=str(arguments["goal"]),
                 workspace_path=str(arguments["workspace_path"]),
                 playbook_id=workflow_template(options, arguments),
@@ -572,6 +580,13 @@ class HarnessGridMCPServer:
                 pinned_routes=arguments.get("pinned_routes"),
                 check_command=arguments.get("check_command"),
             )
+            if not self.ui_enabled and plan.get("ok"):
+                self._chat_confirmation_required = True
+                chat = handle_chat(self, {"action": "show", "plan_id": plan["plan_id"]})
+                if not chat.get("ok"):
+                    return chat
+                return {**plan, **chat}
+            return plan
 
         if name == "hgrid_ui_execute_plan":
             from .security import sha256_json
@@ -585,6 +600,10 @@ class HarnessGridMCPServer:
                     "user_message": "未找到对应的排班计划，请重新预览排班。",
                     "tech_detail": {"plan_id": plan_id},
                 }
+            if plan_rec.get("cancelled"):
+                return {"ok": False, "error": "plan_cancelled", "user_message": "排班已取消，请重新预览。"}
+            if chat_snapshot is not None and chat_snapshot != plan_rec:
+                return {"ok": False, "error": "stale_chat_preview", "user_message": "排班已变更，请重新确认。"}
             task_id = str(plan_rec.get("task_id") or f"tsk_{plan_id.removeprefix('pln_')}")
             plan_rev = int(plan_rec.get("plan_revision", 1))
             plan_goal_digest = str(plan_rec.get("goal_digest") or self.control._compute_goal_digest(str(plan_rec.get("goal") or "")))
@@ -853,7 +872,7 @@ class HarnessGridMCPServer:
                 return result
 
         if name == "hgrid_run":
-            if self.ui_enabled and confirmed_routes is None:
+            if (self.ui_enabled or self._chat_confirmation_required) and confirmed_routes is None:
                 return {"ok": False, "error": "plan_confirmation_required"}
             async_mode = str(arguments.get("async_mode", "auto"))
             run_async = async_mode == "true" or (async_mode == "auto" and self.ui_enabled)
@@ -1200,6 +1219,9 @@ class HarnessGridMCPServer:
         }
 
     def _project_llm_text_payload(self, tool_name: str, data: Mapping[str, Any]) -> Mapping[str, Any]:
+        if data.get("interaction") == "chat":
+            return {k: data[k] for k in ("ok", "interaction", "plan_id", "preview_id", "plan_revision",
+                                        "user_message", "requires_metered_approval", "routes")}
         if not self.ui_enabled or not data.get("ok", True) or "error" in data:
             return data
         if tool_name == "hgrid_plan":
@@ -1274,17 +1296,17 @@ class HarnessGridMCPServer:
                 "result": {
                     "protocolVersion": "2024-11-05",
                     "serverInfo": {"name": "harnessgrid", "version": __version__},
-                    "capabilities": {"tools": {}, "resources": {}},
+                    "capabilities": {"tools": {}, **({"resources": {}} if self.ui_enabled else {})},
                 },
             }
 
         if method == "resources/list":
-            return {"jsonrpc": "2.0", "id": req_id, "result": {"resources": RESOURCES_MANIFEST}}
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"resources": RESOURCES_MANIFEST if self.ui_enabled else []}}
 
         if method == "resources/read":
             params = msg.get("params") or {}
             uri = str(params.get("uri", ""))
-            if uri != APP_HTML_URI:
+            if not self.ui_enabled or uri != APP_HTML_URI:
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -1314,6 +1336,9 @@ class HarnessGridMCPServer:
             params = msg.get("params") or {}
             tool_name = str(params.get("name", ""))
             args = params.get("arguments") or {}
+            if not self.ui_enabled and tool_name.startswith("hgrid_ui_"):
+                return {"jsonrpc": "2.0", "id": req_id,
+                        "error": {"code": -32601, "message": "Use hgrid_chat_plan for text confirmation"}}
             try:
                 data = enforce_response_size_guard(self._call_tool(tool_name, args))
                 # Keep wire envelope strictly <= MAX_MCP_PAYLOAD_BYTES (512 KiB)

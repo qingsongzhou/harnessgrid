@@ -61,6 +61,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_plan.add_argument("--check", nargs="+", default=None)
     p_plan.add_argument("--json", action="store_true")
 
+    chat = sub.add_parser("chat", help="Review or confirm an existing plan without a plugin UI")
+    chat.add_argument("action", choices=["show", "edit", "cancel", "confirm"])
+    chat.add_argument("plan_id")
+    chat.add_argument("--preview-id")
+    chat.add_argument("--mode", dest="workflow_mode", choices=["relay", "council"])
+    chat.add_argument("--pins", dest="pinned_routes", type=json.loads)
+    chat.add_argument("--backups", dest="fallback_routes", type=json.loads)
+    chat.add_argument("--approve-metered", action="store_true", default=None)
+
     p_replay = sub.add_parser("replay", help="Offline deterministic replay of a saved or exported decision snapshot")
     p_replay.add_argument("target", help="Decision record ID, plan ID, task ID, or path to a JSON snapshot file")
     p_replay.add_argument("--json", action="store_true")
@@ -298,6 +307,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     engine = WorkflowEngine(cfg, db)
+
+    if args.command == "chat":
+        server = HarnessGridMCPServer(cfg, db, engine=engine, ui_enabled=False,
+                                      config_path=Path(args.config) if args.config else None)
+        keys = ("action", "plan_id", "preview_id", "workflow_mode", "pinned_routes",
+                "fallback_routes", "approve_metered")
+        payload = {k: vars(args)[k] for k in keys if vars(args)[k] is not None}
+        result = server._call_tool("hgrid_chat_plan", payload)
+        print(json.dumps(result, ensure_ascii=False))
+        return 0 if result.get("ok", True) and "error" not in result else 1
 
     if args.command == "plan":
         ctl = ControlService(cfg, db, engine=engine, config_path=Path(args.config) if args.config else None)

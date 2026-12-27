@@ -1542,6 +1542,8 @@ class ControlService:
     ) -> dict[str, Any]:
         """Recompute seats & backups for an existing plan (e.g. on mode switch), incrementing plan_revision."""
         source = self.load_plan(plan_id)
+        if source and source.get("cancelled"):
+            return {"ok": False, "error": "plan_cancelled", "user_message": "排班已取消，请重新预览。"}
         if not source:
             return {
                 "ok": False,
@@ -1605,6 +1607,8 @@ class ControlService:
         now_dt: datetime | None = None,
     ) -> tuple[bool, str | None, str | None, dict[str, Any]]:
         """Validate task identity, goal digest, plan revision, expiry, and config drift."""
+        if plan.get("cancelled"):
+            return False, "plan_cancelled", "排班已取消，请重新预览。", {}
         self._reload_config_if_present()
         ref = (now_dt or datetime.now(timezone.utc)).astimezone(timezone.utc)
         plan_id = str(plan.get("plan_id") or "")

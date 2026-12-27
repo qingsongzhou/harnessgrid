@@ -210,7 +210,7 @@ class TestM6PluginMCPApp(IsolatedEnvTestCase):
                 {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"clientInfo": {"name": "codex-cli"}}}
             )
             plain_tools = plain_mcp.handle_message({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})["result"]["tools"]
-            self.assertEqual(len(plain_tools), 7)
+            self.assertEqual(len(plain_tools), 8)
             self.assertTrue(all(not t["name"].startswith("hgrid_ui_") for t in plain_tools))
 
             # UI-capable hosts also see app tools and resources.
@@ -228,7 +228,7 @@ class TestM6PluginMCPApp(IsolatedEnvTestCase):
             )
             self.assertIn("resources", init_resp["result"]["capabilities"])
             ui_tools = ui_mcp.handle_message({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})["result"]["tools"]
-            self.assertEqual(len(ui_tools), 15)
+            self.assertEqual(len(ui_tools), 16)
             by_name = {t["name"]: t for t in ui_tools}
             self.assertNotIn("_meta", by_name["hgrid_status"])
             self.assertNotIn("hgrid_start_council", by_name)

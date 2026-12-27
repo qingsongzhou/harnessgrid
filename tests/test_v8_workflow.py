@@ -47,6 +47,140 @@ class WorkflowCardTest(IsolatedEnvTestCase):
         self.server = HarnessGridMCPServer(cfg, db, engine=engine, config_path=path, ui_enabled=True)
         self.call = self.server._call_tool
 
+    def chat(self, view, action, **args):
+        return self.call("hgrid_chat_plan", dict(plan_id=view["plan_id"], action=action,
+                                               preview_id=view.get("preview_id"), **args))
+
+    def text_plan(self):
+        self.server.ui_enabled = False
+        return self.call("hgrid_plan", dict(goal="接力实现", workspace_path=str(self.work), workflow_mode="relay"))
+
+    def test_local_cli_without_plugin(self):
+        import contextlib
+        import io
+        import json
+        from harnessgrid.cli import main
+
+        def run(*args):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = main(["--state-dir", str(self.work.parent / "state"),
+                             "--config", str(self.work.parent / "config.toml"), *args])
+            self.assertEqual(code, 0, out.getvalue())
+            return json.loads(out.getvalue())
+
+        pid = run("plan", "测试", "--workspace", str(self.work), "--mode", "council", "--json")["plan_id"]
+        view = run("chat", "show", pid)
+        edit = run("chat", "edit", pid, "--preview-id", view["preview_id"], "--mode", "relay")
+        self.assertIn("串行接力", edit["user_message"])
+        cancel = run("chat", "cancel", pid, "--preview-id", edit["preview_id"])
+        self.assertEqual(cancel["status"], "cancelled")
+
+    def test_remote_chat_on_ui_host(self):
+        draft = dict(goal="评估", workspace_path=str(self.work), workflow_mode="council")
+        def create(**options):
+            return self.call("hgrid_chat_plan", dict(action="create", plan={**draft, **options}))
+        self.assertFalse(create(execute_defaults=True)["ok"])
+        view = create()
+        self.assertIn("并行议会", view["user_message"])
+        self.assertNotIn("_meta", next(t for t in self.server.handle_message(
+            dict(id=1, method="tools/list"))["result"]["tools"] if t["name"] == "hgrid_chat_plan"))
+        other = create()
+        self.assertFalse(self.chat({**view, "plan_id":other["plan_id"]}, "confirm")["ok"])
+        skipped = self.chat(view, "edit", pinned_routes={"analyst_c":"__skip__"})
+        self.assertIn("analyst_c · 跳过", skipped["user_message"])
+        restored = self.chat(skipped, "edit", pinned_routes={"analyst_c":self.ids[0]})
+        self.assertIn("analyst_c · " + self.ids[0], restored["user_message"])
+        self.assertFalse(self.calls)
+        result = self.chat(restored, "confirm")
+        self.assertIn("task_id", result, result)
+        self.join_mock_worker(self.server, result["task_id"])
+        self.assertEqual({req.stage_id for req in self.calls}, {"analyst_a", "analyst_b", "analyst_c", "decision"})
+
+    def test_concurrent_chat_confirm(self):
+        from concurrent.futures import ThreadPoolExecutor
+        view = self.text_plan()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda _: self.chat(view, "confirm"), range(2)))
+        self.join_mock_worker(self.server, view["task_id"])
+        self.assertEqual({r.get("task_id") for r in results}, {view["task_id"]}, results)
+        self.assertEqual(sum(bool(r.get("replayed")) for r in results), 1)
+        self.assertEqual(sum(req.stage_id == "implement" for req in self.calls), 1)
+
+    def test_text_rpc(self):
+        self.server.ui_enabled = False
+        def rpc(method, **params):
+            return self.server.handle_message(dict(id=1, method=method, params=params))
+        caps = rpc("initialize", clientInfo={"name": "unknown"}, capabilities={})["result"]["capabilities"]
+        self.assertNotIn("resources", caps)
+        names = [t["name"] for t in rpc("tools/list")["result"]["tools"]]
+        self.assertIn("hgrid_chat_plan", names)
+        self.assertFalse(any(n.startswith("hgrid_ui_") for n in names))
+        self.assertIn("error", rpc("tools/call", name="hgrid_ui_execute_plan"))
+        result = rpc("tools/call", name="hgrid_plan", arguments=dict(goal="测试", workspace_path=str(self.work)))
+        self.assertIn("尚未执行", result["result"]["content"][0]["text"])
+        self.assertFalse(self.calls)
+
+    def test_invisible_card_switch_cancel(self):
+        card = self.call("hgrid_plan", dict(goal="接力实现", workspace_path=str(self.work), workflow_mode="relay"))
+        view = self.chat(card, "show")
+        self.assertIn("串行接力", view["user_message"])
+        edited = self.chat(view, "edit", workflow_mode="council")
+        self.assertIn("并行议会", edited["user_message"])
+        self.assertEqual(self.chat(view, "confirm")["error"], "stale_chat_preview")
+        self.assertEqual(self.chat(edited, "cancel")["status"], "cancelled")
+        self.assertEqual(self.chat(edited, "confirm")["error"], "plan_cancelled")
+        self.assertFalse(self.call("hgrid_ui_execute_plan", {"plan_id": card["plan_id"]})["ok"])
+        self.assertFalse(self.calls)
+
+    def test_chat_edit_billing(self):
+        view = self.text_plan()
+        sid = view["roster"][0]["stage_id"]
+        for extra in [dict(pinned_routes={sid:"invalid"}), dict(fallback_routes={sid:[self.ids[0]]}),
+                      dict(fallback_routes={sid:"invalid"}), dict(pinned_routes={"bad":self.ids[1]})]:
+            self.assertFalse(self.chat(view, "edit", **extra)["ok"])
+        edit = self.chat(view, "edit", pinned_routes={sid:self.ids[1]}, fallback_routes={sid:[self.ids[0]]})
+        self.assertIn("按量计费", edit["user_message"])
+        self.assertEqual(self.chat(edit, "confirm")["error"], "metered_approval_required")
+        self.assertFalse(self.chat(edit, "confirm", approve_metered="true")["ok"])
+        self.assertFalse(self.calls)
+
+    def test_chat_confirm_replay(self):
+        view = self.text_plan()
+        self.assertEqual(self.call("hgrid_run", {})["error"], "plan_confirmation_required")
+        self.assertEqual(self.chat({"plan_id":view["plan_id"]}, "confirm")["error"], "stale_chat_preview")
+        self.assertFalse(self.chat(view, "confirm", pinned_routes={})["ok"])
+        result = self.chat(view, "confirm")
+        self.assertIn("task_id", result, result)
+        self.join_mock_worker(self.server, result["task_id"])
+        self.assertTrue(self.calls)
+        again = self.chat(view, "confirm")
+        self.assertTrue(again.get("replayed"), again)
+        self.assertEqual(again["task_id"], result["task_id"])
+        self.assertFalse(self.chat(view, "cancel")["ok"])
+
+    def test_chat_invalidated_plan(self):
+        from unittest.mock import patch
+        from harnessgrid.security import atomic_write_json
+        view = self.text_plan()
+        ctl = self.server.control
+        with patch.object(ctl, "_compute_config_digest", return_value="changed"):
+            self.assertEqual(self.chat(view, "confirm")["error"], "config_mismatch")
+        plan = ctl.load_plan(view["plan_id"])
+        plan["expires_at"] = "2001-01-01T00:00:00+00:00"
+        atomic_write_json(ctl.engine.runs_dir / "_plans" / (view["plan_id"] + ".json"), plan)
+        self.assertEqual(self.chat(view, "show")["error"], "plan_expired")
+        self.assertFalse(self.calls)
+
+    def test_metered_backup_requires_consent(self):
+        view = self.text_plan()
+        stage = view["roster"][0]["stage_id"]
+        edit = self.chat(view, "edit", fallback_routes={stage:[self.ids[1]]})
+        self.assertEqual(self.chat(edit, "confirm")["error"], "metered_approval_required")
+        clean = self.chat(edit, "edit", fallback_routes={stage:[]})
+        self.assertFalse(clean["requires_metered_approval"])
+        self.assertFalse(self.calls)
+
     def execute(self, **options):
         plan = self.call("hgrid_plan", dict(goal="接力实现", workspace_path=str(self.work), **options))
         self.assertEqual([m["route_id"] for m in plan["available_models"]], self.ids)
