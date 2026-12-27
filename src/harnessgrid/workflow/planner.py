@@ -180,6 +180,8 @@ def _detect_mode_and_constraints(
     host_mode_hint: str | None = None,
 ) -> dict[str, Any]:
     text = (goal or "").strip()
+    # A provider label can contain the English verb "build". Keep separate actions intact.
+    text = re.sub(r"(?i)(?<![a-z0-9])grok(?:[ -]+\d+(?:\.\d+)*)?[ -]+build(?:[ -]+fast)?(?![a-z0-9])", " route ", text)
     has_check = bool(check_command and any(str(x).strip() for x in check_command))
     valid_hint = host_mode_hint if host_mode_hint in VALID_WORKFLOW_MODES else None
 

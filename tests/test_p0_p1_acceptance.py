@@ -274,6 +274,9 @@ class P0P1AcceptanceTests(IsolatedEnvTestCase):
         self.assertTrue(conf["conflict_detected"])
         self.assertTrue(conf["fallback_to_manual"])
         self.assertEqual(conf["mode"], "council")
+        for label in ("Grok Build Fast", "grok-4.7-build-fast", "Grok Build"):
+            self.assertFalse(plan_workflow(f"只读核对 README，使用{label}。")["conflict_detected"])
+            self.assertTrue(plan_workflow(f"只读核对 README，使用{label}，then build a UI")["conflict_detected"])
 
         # Planner exception falls back gracefully to manual card
         with patch("harnessgrid.workflow.planner.plan_workflow", side_effect=RuntimeError("boom")):
