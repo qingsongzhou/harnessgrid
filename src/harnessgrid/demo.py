@@ -82,6 +82,7 @@ def run_zero_key_demo(*, council: bool = False) -> dict[str, Any]:
                 strategy="quality_first",
                 enforce_cross_family_review=True,
                 preferred_families=("openai", "gemini"),
+                council_roster_policy="legacy",
             )
         )
         impl_attempts = {"n": 0}

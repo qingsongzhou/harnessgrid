@@ -12,12 +12,14 @@ ROLE_LABELS: dict[str, dict[str, str]] = {
         "architect": "架构/规划",
         "implementer": "构建/实现",
         "verifier": "跨家族验收",
+        "adjudicator": "独立裁决",
         "deterministic_gate": "自动验收门禁",
     },
     "en": {
         "architect": "Architecture / Plan",
         "implementer": "Build / Implement",
         "verifier": "Cross-Family Verify",
+        "adjudicator": "Independent Adjudicator",
         "deterministic_gate": "Automated Gate",
     },
 }

@@ -229,10 +229,116 @@ class WorkflowEngine:
         now_dt: datetime | None = None,
         decision_collector: dict[str, SelectionDecision] | None = None,
         routing_snapshot: Mapping[str, Any] | None = None,
+        goal: str = "",
+        council_policy_override: str | None = None,
+        provided_inputs: Mapping[str, Any] | None = None,
+        council_meta_out: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         snap = routing_snapshot if routing_snapshot is not None else self.state_db.get_routing_snapshot(
             now_dt=now_dt, only_usable=True
         )
+        if playbook.playbook_id == "council_decision":
+            from ..router.council_scheduler import (
+                build_legacy_council_roster,
+                compare_council_rosters,
+                schedule_adjudicator_first_council,
+            )
+            from .planner import _EXPLICIT_COUNCIL_RE, requires_read_only
+
+            policy = council_policy_override or self.config.routing.council_roster_policy
+            route_by_id = {r.route_id: r for r in snap["routes"]}
+            read_only_req = requires_read_only(goal)
+            explicit_council = bool(_EXPLICIT_COUNCIL_RE.search(goal or ""))
+
+            new_sched = schedule_adjudicator_first_council(
+                self.config,
+                self.state_db,
+                playbook,
+                goal=goal,
+                pinned_routes=pinned_routes,
+                confirmed_routes=confirmed_routes,
+                strategy_override=strategy_override,
+                subscriptions_only=subscriptions_only,
+                now_dt=now_dt,
+                routing_snapshot=snap,
+                provided_inputs=provided_inputs,
+                read_only_requested=read_only_req,
+                explicit_council_requested=explicit_council,
+            )
+
+            if policy in {"legacy", "preview_only_compare"}:
+                legacy_decs: dict[str, SelectionDecision] = {}
+                legacy_roster = build_legacy_council_roster(
+                    self.config,
+                    self.state_db,
+                    pinned_routes=pinned_routes,
+                    confirmed_routes=confirmed_routes,
+                    strategy_override=strategy_override,
+                    subscriptions_only=subscriptions_only,
+                    now_dt=now_dt,
+                    routing_snapshot=snap,
+                    decision_collector=legacy_decs,
+                )
+                if decision_collector is not None:
+                    decision_collector.update(legacy_decs)
+                comparison = None
+                if self.config.routing.council_offline_compare or policy == "preview_only_compare":
+                    comparison = compare_council_rosters(
+                        legacy_roster,
+                        new_sched["roster"],
+                        route_by_id=route_by_id,
+                        task_analysis=new_sched["task_analysis"],
+                        active_policy=policy,
+                    )
+                    new_sched["dossier"]["offline_comparison"] = comparison
+                if council_meta_out is not None:
+                    council_meta_out.update(
+                        policy=policy,
+                        task_analysis=new_sched["task_analysis"],
+                        dossier=new_sched["dossier"],
+                        comparison=comparison,
+                        preview_adjudicator_first_roster=new_sched["roster"],
+                        risk_notices=new_sched["risk_notices"] if policy == "preview_only_compare" else [],
+                        requires_qualification_approval=False,
+                    )
+                for item, stage in zip(legacy_roster, playbook.stages):
+                    item["title"] = stage.title or stage.stage_id
+                return legacy_roster
+
+            # Default: policy == "adjudicator_first"
+            if decision_collector is not None:
+                decision_collector.update(new_sched["stage_decisions"])
+            comparison = None
+            if self.config.routing.council_offline_compare and confirmed_routes is None:
+                legacy_roster = build_legacy_council_roster(
+                    self.config,
+                    self.state_db,
+                    pinned_routes=pinned_routes,
+                    confirmed_routes=None,
+                    strategy_override=strategy_override,
+                    subscriptions_only=subscriptions_only,
+                    now_dt=now_dt,
+                    routing_snapshot=snap,
+                )
+                comparison = compare_council_rosters(
+                    legacy_roster,
+                    new_sched["roster"],
+                    route_by_id=route_by_id,
+                    task_analysis=new_sched["task_analysis"],
+                    active_policy=policy,
+                )
+                new_sched["dossier"]["offline_comparison"] = comparison
+            if council_meta_out is not None:
+                council_meta_out.update(
+                    policy=policy,
+                    task_analysis=new_sched["task_analysis"],
+                    dossier=new_sched["dossier"],
+                    comparison=comparison,
+                    risk_notices=new_sched["risk_notices"],
+                    requires_qualification_approval=new_sched["requires_qualification_approval"],
+                )
+            return new_sched["roster"]
+
         pool = None
         if subscriptions_only:
             pool = [r for r in snap["routes"] if r.cost_mode == CostMode.SUBSCRIPTION_QUOTA]
@@ -518,6 +624,7 @@ class WorkflowEngine:
         failovers: list[dict[str, Any]],
         clock: dict[str, float] | None = None,
         extra_start_detail: Mapping[str, Any] | None = None,
+        adjudication_seats: tuple[str, ...] | None = None,
     ) -> tuple[bool, Any, RankedRoute | None, str | None]:
         """Attempt stage across ranked eligible routes; pre-validate eligibility, lease pool,
         enforce authorization boundaries, and fail over ONLY within authorized scope."""
@@ -774,6 +881,11 @@ class WorkflowEngine:
                 if resp.exit_code == 0:
                     if stage.parallel_group or stage.collect_from_group:
                         valid_review, invalid_code = validate_parallel_review(resp.stdout or "")
+                        if valid_review and adjudication_seats is not None:
+                            from .adjudication import parse_adjudication_decision
+                            decision = parse_adjudication_decision(resp.stdout or "", available_seats=adjudication_seats)
+                            if not decision["valid_response"]:
+                                valid_review, invalid_code = False, "invalid_adjudication"
                         if stage.parallel_group == "custom_parallel":
                             valid_review = bool((resp.stdout or "").strip())
                         if not valid_review:
@@ -1161,13 +1273,17 @@ class WorkflowEngine:
         last_artifact = None
 
         # Announce upfront collaboration roster (parallel vs synthesis/serial assignments)
+        council_runtime_meta: dict[str, Any] = {}
         roster = self._build_execution_roster(
             playbook,
             pinned_routes=pinned_routes,
             strategy_override=strategy_override,
             has_frozen_design=has_frozen_design,
-            confirmed_routes=confirmed_routes,
+            confirmed_routes=confirmed_routes or None,
+            goal=str(plan_payload.get("goal") or ""),
+            council_meta_out=council_runtime_meta,
         )
+        roster_by_stage = {str(r["stage_id"]): r for r in roster}
         self._emit_event(
             task_id=task_id,
             event_type="execution_plan_announced",
@@ -1219,8 +1335,29 @@ class WorkflowEngine:
                 assigned_families: list[str] = []
                 prepared_stages: list[StageRequirement] = []
                 assigned_labels: list[str] = []
+                all_db_routes = {r.route_id: r for r in self.state_db.list_routes(only_usable=True)}
                 for s in pending_batch:
                     pin = pinned_routes.get(s.stage_id)
+                    c_ids: tuple[str, ...] | None = (
+                        tuple(confirmed_routes[s.stage_id]) if s.stage_id in confirmed_routes else None
+                    )
+                    if (
+                        c_ids is None
+                        and not pin
+                        and playbook.playbook_id == "council_decision"
+                        and self.config.routing.council_roster_policy == "adjudicator_first"
+                    ):
+                        r_row = roster_by_stage.get(s.stage_id) or {}
+                        prim_id = r_row.get("route_id")
+                        if prim_id and prim_id in all_db_routes:
+                            prim_cost = all_db_routes[prim_id].cost_mode
+                            auto_chain = [
+                                rid
+                                for rid in [prim_id, *(r_row.get("fallback_route_ids") or ())]
+                                if rid in all_db_routes and all_db_routes[rid].cost_mode == prim_cost
+                            ]
+                            if auto_chain:
+                                c_ids = tuple(auto_chain)
                     ex_fams = tuple(assigned_families) if (s.diversify_within_group and not pin) else ()
                     avoid_accs = tuple(used_accounts) if not pin else ()
                     st_cfg = replace(
@@ -1228,7 +1365,7 @@ class WorkflowEngine:
                         exclude_families=ex_fams,
                         avoid_accounts=avoid_accs,
                         pinned_route_id=pin,
-                        confirmed_route_ids=tuple(confirmed_routes[s.stage_id]) if s.stage_id in confirmed_routes else None,
+                        confirmed_route_ids=c_ids,
                     )
                     preview = self.selector.rank_routes(st_cfg, strategy_override=strategy_override)
                     if preview:
@@ -1345,6 +1482,7 @@ class WorkflowEngine:
                         "route": chosen_r.route.route_id if chosen_r else "unknown",
                         "family": chosen_r.route.family if chosen_r else "unknown",
                         "model": chosen_r.route.model if chosen_r else "unknown",
+                        "visual_witness": bool(chosen_r and "multimodal" in chosen_r.route.capabilities),
                         "sha256": report_sha,
                         "content": text_out,
                     }
@@ -1444,12 +1582,125 @@ class WorkflowEngine:
             exclude_fams = tuple(impl_families) if base_stage.role_type == "verifier" else ()
             stage_pin = pinned_routes.get(base_stage.stage_id)
             avoid_accs = tuple(used_accounts) if not stage_pin else ()
+            eff_confirmed: tuple[str, ...] | None = (
+                tuple(confirmed_routes[base_stage.stage_id]) if base_stage.stage_id in confirmed_routes else None
+            )
+
+            # Section 6.3.5 & 6.5: Adjudicator quorum/perspective check & runtime anti-self-adjudication guard
+            if (
+                base_stage.collect_from_group
+                and playbook.playbook_id == "council_decision"
+                and self.config.routing.council_roster_policy == "adjudicator_first"
+            ):
+                from .adjudication import check_adjudication_quorum_and_perspectives
+
+                collected_for_gate = group_outputs.get(base_stage.collect_from_group) or {}
+                q_ok, q_code, q_msg = check_adjudication_quorum_and_perspectives(
+                    collected_for_gate,
+                    task_analysis=council_runtime_meta.get("task_analysis"),
+                    planned_roster=roster,
+                )
+                if not q_ok:
+                    self.state_db.update_task(task_id, status="failed")
+                    self._emit_event(
+                        task_id=task_id,
+                        stage_id=base_stage.stage_id,
+                        event_type="task_failed_closed",
+                        user_message=q_msg or "独立分析视角不足，已暂停裁决。",
+                        tech_detail={"code": q_code or "quorum_or_specialist_missing"},
+                    )
+                    return {"task_id": task_id, "status": "failed", "error_code": q_code or "quorum_or_specialist_missing"}
+
+                all_usable = self.state_db.list_routes(only_usable=True)
+                by_rid = {r.route_id: r for r in all_usable}
+                active_seat_count = sum(1 for r in roster if not r.get("skipped"))
+                distinct_pool_models = len({r.model for r in all_usable})
+                active_analyst_models = {
+                    str(info.get("model"))
+                    for info in collected_for_gate.values()
+                    if info.get("model")
+                }
+
+                if eff_confirmed is None and not stage_pin:
+                    r_row = roster_by_stage.get(base_stage.stage_id) or {}
+                    prim_id = r_row.get("route_id")
+                    if prim_id and prim_id in by_rid:
+                        prim_cost = by_rid[prim_id].cost_mode
+                        eff_confirmed = tuple(
+                            rid
+                            for rid in [prim_id, *(r_row.get("fallback_route_ids") or ())]
+                            if rid in by_rid and by_rid[rid].cost_mode == prim_cost
+                        )
+
+                # Enforce anti-self-adjudication on failover whenever pool had enough distinct models for all active seats
+                if not stage_pin and distinct_pool_models >= active_seat_count:
+                    candidate_ids = (
+                        list(eff_confirmed)
+                        if eff_confirmed is not None
+                        else [item.route.route_id for item in self.selector.rank_routes(base_stage, strategy_override=strategy_override)]
+                    )
+                    # Exclude routes that already authored an analyst report in this run (unless explicitly single-pinned across all seats)
+                    explicit_all_same = (
+                        eff_confirmed is not None
+                        and len(eff_confirmed) == 1
+                        and len({(confirmed_routes.get(k) or [None])[0] for k in confirmed_routes}) == 1
+                    )
+                    if not explicit_all_same:
+                        non_self_ids = [
+                            rid
+                            for rid in candidate_ids
+                            if rid in by_rid and by_rid[rid].model not in active_analyst_models
+                        ]
+                        eligible_non_self = [rid for rid in non_self_ids if self.selector._is_eligible(by_rid[rid])[0]]
+                        if not eligible_non_self:
+                            self._save_checkpoint(
+                                run_dir,
+                                {
+                                    "completed_stages": completed,
+                                    "stage_outputs": stage_outputs,
+                                    "group_outputs": group_outputs,
+                                    "group_absent": group_absent,
+                                    "stage_hashes": hashes,
+                                    "implementer_families": impl_families,
+                                    "routes_used": routes_used,
+                                    "failovers": failovers,
+                                },
+                            )
+                            if self.config.routing.on_all_routes_exhausted == "wait_reset" and non_self_ids:
+                                wakeup = self._earliest_cooldown_reset()
+                                self.state_db.update_task(task_id, status="waiting_quota", next_wakeup_at=wakeup)
+                                self._emit_event(
+                                    task_id=task_id,
+                                    stage_id=base_stage.stage_id,
+                                    event_type="waiting_quota",
+                                    user_message="独立裁决席当前无可用的非自审替补线路，已完整保留分析报告并等待配额恢复。",
+                                    tech_detail={"code": "d_waiting_independent_quota", "next_wakeup_at": wakeup},
+                                )
+                                return {"task_id": task_id, "status": "waiting_quota", "next_wakeup_at": wakeup}
+                            self.state_db.update_task(task_id, status="failed")
+                            self._emit_event(
+                                task_id=task_id,
+                                stage_id=base_stage.stage_id,
+                                event_type="confirmation_required",
+                                user_message="独立裁决席可用候选与已出报告的分析席模型冲突，严禁静默同模自审；已保留全部报告，请重新指定独立裁决模型后恢复。",
+                                tech_detail={
+                                    "code": "adjudicator_conflicts_with_active_analyst",
+                                    "active_analyst_models": sorted(active_analyst_models),
+                                },
+                            )
+                            return {
+                                "task_id": task_id,
+                                "status": "failed",
+                                "error_code": "adjudicator_conflicts_with_active_analyst",
+                            }
+                        eff_confirmed = tuple(non_self_ids)
+
             stage = replace(
                 base_stage,
                 exclude_families=exclude_fams,
                 avoid_accounts=avoid_accs,
                 pinned_route_id=stage_pin,
-                confirmed_route_ids=tuple(confirmed_routes[base_stage.stage_id]) if base_stage.stage_id in confirmed_routes else None,
+                confirmed_route_ids=eff_confirmed,
             )
 
             max_attempts = (stage.max_repairs + 1) if stage.write_mode == "sandbox_write" else 1
@@ -1528,10 +1779,10 @@ class WorkflowEngine:
                         except Exception:
                             pass
                 if stage.collect_from_group and stage.collect_from_group in group_outputs:
+                    from .adjudication import build_adjudication_prompt
+
                     collected = group_outputs[stage.collect_from_group]
-                    sections = [
-                        "\n\n=== INDEPENDENT ANALYST REPORTS (FAN-IN SYNTHESIS INPUT) ==="
-                    ]
+                    hydrated_collected: dict[str, dict[str, Any]] = {}
                     for a_id, info in sorted(collected.items()):
                         # Older checkpoints contained only the first 4000 characters.
                         report = info["content"]
@@ -1544,37 +1795,29 @@ class WorkflowEngine:
                                                  user_message="An independent report is incomplete. Restore it before synthesis.",
                                                  tech_detail={"code": "incomplete_report", "seat": a_id})
                                 return {"task_id": task_id, "status": "failed", "error_code": "incomplete_report"}
-                        sections.append(
-                            f"\n--- {a_id} | family={info['family']} | model={info['model']} | sha256={info['sha256'][:12]} ---\n"
-                            + report
-                        )
+                        hydrated_collected[a_id] = {**info, "content": report}
                     absent_list = group_absent.get(stage.collect_from_group) or []
-                    if absent_list:
-                        absent_desc = ", ".join(
-                            f"{item['stage_id']} ({item.get('model')}: {item.get('error_code')})"
-                            for item in absent_list
-                        )
-                        absence_kind = ("EARLY SYNTHESIS" if all(item.get("error_code") == "early_synthesis"
-                                                               for item in absent_list) else "QUORUM DEGRADED")
-                        sections.append(
-                            f"\n--- ABSENT ANALYSTS ({absence_kind}) ---\n"
-                            f"The following seats are absent: {absent_desc}. "
-                            "Note this transparently in your final decision."
-                        )
-                    sections.append(
-                        "\n=== SYNTHESIS INSTRUCTIONS ===\n"
-                        "Use only the seats supplied below by name, regardless of the original roster: "
-                        + ", ".join(sorted(collected)) + ".\n"
-                        "Synthesize directly from the independent analyst reports above—do NOT spend time re-scanning the repository.\n"
-                        "Present shared evidence once, then list divergences by impact. Do not count yourself as a vote. "
-                        "Shared sources are not independent corroboration. For explicitly divided work, combine "
-                        "complementary findings without claiming consensus. Silence is not disagreement. "
-                        "Check unique evidence and shared blind spots. Resolve conflicts by evidence quality, "
-                        "impact, risk and cost, not report order or vote count. Explain rejected alternatives, "
-                        "remaining dissent and what evidence would change the decision. Do not invent conflict. "
-                        "Respect the requested length and format; otherwise output the decision in Markdown."
+                    shared_ev_note = None
+                    if has_frozen_design and (run_dir / "frozen_design.json").is_file():
+                        try:
+                            fd_obj = json.loads((run_dir / "frozen_design.json").read_text(encoding="utf-8"))
+                            fd_content = str(fd_obj.get("content", "")).strip()
+                            if fd_content:
+                                shared_ev_note = fd_content[:12000]
+                        except Exception:
+                            pass
+                    prompt = build_adjudication_prompt(
+                        goal_header=goal_line,
+                        raw_goal=str(plan_payload.get("goal") or ""),
+                        stage_id=stage.stage_id,
+                        role_type=stage.role_type,
+                        stage_title=stage.title,
+                        collected=hydrated_collected,
+                        absent_list=absent_list,
+                        task_analysis=council_runtime_meta.get("task_analysis"),
+                        shared_evidence_note=shared_ev_note,
+                        host_spot_check_supported=False,
                     )
-                    prompt += "\n".join(sections)
                 if repair_feedback:
                     prompt += f"\nRepair Attempt {attempt - 1} Feedback:\n{repair_feedback}"
 
@@ -1589,6 +1832,11 @@ class WorkflowEngine:
                         routes_used=routes_used,
                         failovers=failovers,
                         extra_start_detail=verify_budget_meta,
+                        adjudication_seats=(
+                            tuple(group_outputs.get(stage.collect_from_group) or {})
+                            if stage.collect_from_group and playbook.playbook_id == "council_decision"
+                            and self.config.routing.council_roster_policy == "adjudicator_first" else None
+                        ),
                     )
                 except StateStoreUnavailableError:
                     raise

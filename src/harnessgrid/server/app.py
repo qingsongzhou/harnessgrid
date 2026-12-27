@@ -232,6 +232,7 @@ class HarnessGridRequestHandler(BaseHTTPRequestHandler):
                 workflow=opts,
                 host_mode_hint=body.get("host_mode_hint"),
                 host_profile_hint=body.get("host_profile_hint"),
+                council_policy_override=body.get("council_policy"),
             )
             self._send_json(HTTPStatus.OK, res)
             return

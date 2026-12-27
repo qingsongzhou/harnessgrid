@@ -1,0 +1,538 @@
+{
+  "snapshot_id": "ch6_local_baseline_2026_12_27",
+  "baseline_commit": "5c2da9b",
+  "evaluated_at": "2026-12-27T02:00:00+00:00",
+  "notes": "Sanitized local subscription + metered route pool snapshot from 2026-12-27 baseline (Section 6.0). Zero personal identifiers, secrets, or live network calls.",
+  "config": {
+    "version": 1,
+    "server": {
+      "host": "127.0.0.1",
+      "port": 47120
+    },
+    "routing": {
+      "mode": "auto",
+      "strategy": "balanced",
+      "enforce_cross_family_review": false,
+      "prefer_subscription_over_metered": true,
+      "auto_discover_harnesses": false,
+      "preferred_families": ["gemini", "openai", "anthropic", "xai", "deepseek"],
+      "on_all_routes_exhausted": "wait_reset",
+      "council_chains": {
+        "analyst_a": [
+          "local:antigravity:gemini_sub:gemini-4-neon",
+          "local:antigravity:gemini_sub:gemini-4-carbon",
+          "local:grok:grok_build:gemini-4-carbon",
+          "local:grok:grok_build:grok-4.7",
+          "local:codex:codex_plus:gpt-6.2-astra"
+        ],
+        "analyst_b": [
+          "local:codex:codex_plus:gpt-6.3-astra",
+          "local:codex:codex_plus:gpt-6.2-sol",
+          "local:codex:codex_plus:gpt-6.2-astra",
+          "local:grok:grok_build:grok-4.7",
+          "local:antigravity:gemini_sub:gemini-4-carbon",
+          "local:grok:grok_build:gemini-4-carbon"
+        ],
+        "analyst_c": ["__skip__"],
+        "decision": [
+          "local:codex:codex_plus:gpt-6.3-astra",
+          "local:codex:codex_plus:gpt-6.2-astra",
+          "local:grok:grok_build:claude-fable-5-2",
+          "local:grok:grok_build:grok-4.7",
+          "local:antigravity:gemini_sub:gemini-4-carbon",
+          "local:grok:grok_build:gemini-4-carbon"
+        ]
+      },
+      "role_chains": {
+        "architect": [
+          "local:antigravity:gemini_sub:gemini-4-carbon",
+          "local:antigravity:gemini_sub:gemini-4-neon",
+          "local:grok:grok_build:gemini-4-carbon",
+          "local:grok:grok_build:grok-4.7",
+          "local:codex:codex_plus:gpt-6.2-astra",
+          "local:grok:grok_build:gpt-6.2-astra"
+        ],
+        "implementer": [
+          "local:antigravity:gemini_sub:gemini-4-neon",
+          "local:antigravity:gemini_sub:gemini-4-carbon",
+          "local:grok:grok_build:gemini-4-neon",
+          "local:codex:codex_plus:gpt-6.2-sol",
+          "local:grok:grok_build:grok-4.7",
+          "local:codex:codex_plus:gpt-6.2-astra"
+        ],
+        "verifier": [
+          "local:codex:codex_plus:gpt-6.2-sol",
+          "local:codex:codex_plus:gpt-6.3-astra",
+          "local:codex:codex_plus:gpt-6.2-astra",
+          "local:grok:grok_build:grok-4.7",
+          "local:grok:grok_build:gpt-6.2-astra",
+          "local:grok:grok_build:claude-opus-5-5",
+          "local:grok:grok_build:claude-fable-5-2"
+        ]
+      }
+    },
+    "workspace": {
+      "default_driver": "auto",
+      "worktree_branch_prefix": "hgrid/",
+      "keep_worktree_on_pass": true
+    },
+    "accounts": {
+      "gemini_sub": {
+        "display_name": "Antigravity (Google AI Pro)",
+        "kind": "subscription_oauth",
+        "family": "gemini",
+        "harness": "antigravity",
+        "models": [
+          "gemini-4-carbon",
+          "gemini-4-neon",
+          "gemini-4-hydrogen",
+          "claude-opus-5-5",
+          "claude-sonnet-5-5"
+        ],
+        "enabled": true
+      },
+      "codex_plus": {
+        "display_name": "Codex Plus",
+        "kind": "subscription_oauth",
+        "family": "openai",
+        "harness": "codex",
+        "models": ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra"],
+        "enabled": true
+      },
+      "grok_build": {
+        "display_name": "Grok Build 套餐",
+        "kind": "subscription_oauth",
+        "family": "xai",
+        "harness": "grok",
+        "models": ["grok-4.7", "grok-4.7-build-fast", "grok-4.6", "grok-4.5"],
+        "enabled": true
+      },
+      "deepseek_direct": {
+        "display_name": "DeepSeek API (按量)",
+        "kind": "metered_api",
+        "family": "deepseek",
+        "harness": "dsh",
+        "models": ["deepseek-v4-flash", "deepseek-v4-pro"],
+        "secret_uri": "env://HGRID_TEST_REDACTED_METERED_KEY",
+        "currency": "CNY",
+        "daily_budget": 30.0,
+        "attempt_reserve": 0.5,
+        "enabled": true
+      },
+      "claude_disabled": {
+        "kind": "subscription_oauth",
+        "family": "anthropic",
+        "harness": "claude-code",
+        "enabled": false
+      },
+      "opencode_disabled": {
+        "kind": "subscription_oauth",
+        "family": "generic",
+        "harness": "opencode",
+        "enabled": false
+      }
+    }
+  },
+  "candidates": [
+    {
+      "node": "local",
+      "harness": "antigravity",
+      "account_id": "gemini_sub",
+      "family": "anthropic",
+      "model": "claude-opus-5-5",
+      "tier": "flagship",
+      "capabilities": ["reasoning", "architecture", "backend_code", "verification", "long_context"],
+      "cost_mode": "subscription_quota",
+      "source": "configured",
+      "usable": true,
+      "quota_tier": "scarce",
+      "quota_pool_id": "antigravity:gemini_sub:third_party",
+      "quota_source": "static_rule",
+      "quota_freshness": "unknown",
+      "remaining_fraction": null,
+      "quota_observed_at": "2026-12-26T12:45:41+00:00",
+      "quota_reset_at": "2026-12-26T13:13:30Z"
+    },
+    {
+      "node": "local",
+      "harness": "antigravity",
+      "account_id": "gemini_sub",
+      "family": "anthropic",
+      "model": "claude-sonnet-5-5",
+      "tier": "balanced",
+      "capabilities": ["reasoning", "frontend_ui", "backend_code", "verification"],
+      "cost_mode": "subscription_quota",
+      "source": "configured",
+      "usable": true,
+      "quota_tier": "scarce",
+      "quota_pool_id": "antigravity:gemini_sub:third_party",
+      "quota_source": "static_rule",
+      "quota_freshness": "unknown",
+      "remaining_fraction": null,
+      "quota_observed_at": "2026-12-26T12:45:41+00:00",
+      "quota_reset_at": "2026-12-26T13:13:30Z"
+    },
+    {
+      "node": "local",
+      "harness": "antigravity",
+      "account_id": "gemini_sub",
+      "family": "gemini",
+      "model": "gemini-4-carbon",
+      "tier": "flagship",
+      "capabilities": ["reasoning", "architecture", "frontend_ui", "backend_code", "multimodal", "verification", "long_context"],
+      "cost_mode": "subscription_quota",
+      "source": "configured",
+      "usable": true,
+      "quota_tier": "abundant",
+      "quota_pool_id": "antigravity:gemini_sub:gemini",
+      "quota_source": "static_rule",
+      "quota_freshness": "unknown",
+      "remaining_fraction": null,
+      "quota_observed_at": "2026-12-26T12:45:41+00:00",
+      "quota_reset_at": "2026-12-26T12:50:32Z"
+    },
+    {
+      "node": "local",
+      "harness": "antigravity",
+      "account_id": "gemini_sub",
+      "family": "gemini",
+      "model": "gemini-4-hydrogen",
+      "tier": "economy_fast",
+      "capabilities": ["reasoning", "backend_code", "fast_edit", "verification"],
+      "cost_mode": "subscription_quota",
+      "source": "configured",
+      "usable": true,
+      "quota_tier": "abundant",
+      "quota_pool_id": "antigravity:gemini_sub:gemini",
+      "quota_source": "static_rule",
+      "quota_freshness": "unknown",
+      "remaining_fraction": null,
+      "quota_observed_at": "2026-12-26T12:45:41+00:00",
+      "quota_reset_at": "2026-12-26T12:50:32Z"
+    },
+    {
+      "node": "local",
+      "harness": "antigravity",
+      "account_id": "gemini_sub",
+      "family": "gemini",
+      "model": "gemini-4-neon",
+      "tier": "balanced",
+      "capabilities": ["reasoning", "frontend_ui", "backend_code", "fast_edit", "multimodal", "verification"],
+      "cost_mode": "subscription_quota",
+      "source": "configured",
+      "usable": true,
+      "quota_tier": "abundant",
+      "quota_pool_id": "antigravity:gemini_sub:gemini",
+      "quota_source": "static_rule",
+      "quota_freshness": "unknown",
+      "remaining_fraction": null,
+      "quota_observed_at": "2026-12-26T12:45:41+00:00",
+      "quota_reset_at": "2026-12-26T12:50:32Z"
+    },
+    {
+      "node": "local",
+      "harness": "codex",
+      "account_id": "codex_plus",
+      "family": "openai",
+      "model": "gpt-6.2-astra",
+      "tier": "flagship",
+      "capabilities": ["reasoning", "architecture", "backend_code", "verification"],
+      "cost_mode": "subscription_quota",
+      "source": "configured",
+      "usable": true,
+      "quota_tier": "standard",
+      "quota_pool_id": "codex:codex_plus:default",
+      "quota_source": "static_rule",
+      "quota_freshness": "unknown",
+      "remaining_fraction": null,
+      "quota_observed_at": null,
+      "quota_reset_at": null
+    },
+    {
+      "node": "local",
+      "harness": "codex",
+      "account_id": "codex_plus",
+      "family": "openai",
+      "model": "gpt-6.2-sol",
+      "tier": "balanced",
+      "capabilities": ["reasoning", "backend_code", "verification"],
+      "cost_mode": "subscription_quota",
+      "source": "configured",
+      "usable": true,
+      "quota_tier": "abundant",
+      "quota_pool_id": "codex:codex_plus:default",
+      "quota_source": "static_rule",
+      "quota_freshness": "unknown",
+      "remaining_fraction": null,
+      "quota_observed_at": null,
+      "quota_reset_at": null
+    },
+    {
+      "node": "local",
+      "harness": "codex",
+      "account_id": "codex_plus",
+      "family": "openai",
+      "model": "gpt-6.3-astra",
+      "tier": "flagship",
+      "capabilities": ["reasoning", "architecture", "backend_code", "verification"],
+      "cost_mode": "subscription_quota",
+      "source": "configured",
+      "usable": true,
+      "quota_tier": "standard",
+      "quota_pool_id": "codex:codex_plus:default",
+      "quota_source": "static_rule",
+      "quota_freshness": "unknown",
+      "remaining_fraction": null,
+      "quota_observed_at": null,
+      "quota_reset_at": null
+    },
+    {
+      "node": "local",
+      "harness": "dsh",
+      "account_id": "deepseek_direct",
+      "family": "deepseek",
+      "model": "profile-default",
+      "tier": "balanced",
+      "capabilities": ["reasoning", "backend_code", "verification", "fast_edit"],
+      "cost_mode": "metered_api",
+      "source": "configured",
+      "usable": true,
+      "quota_tier": "standard",
+      "quota_pool_id": "dsh:deepseek_direct:metered",
+      "quota_source": "static_rule",
+      "quota_freshness": "unknown",
+      "remaining_fraction": null,
+      "quota_observed_at": null,
+      "quota_reset_at": null
+    },
+    {
+      "node": "local",
+      "harness": "grok",
+      "account_id": "grok_build",
+      "family": "xai",
+      "model": "grok-4.5",
+      "tier": "balanced",
+      "capabilities": ["reasoning", "architecture", "backend_code", "fast_edit", "verification"],
+      "cost_mode": "subscription_quota",
+      "source": "configured",
+      "usable": true,
+      "quota_tier": "abundant",
+      "quota_pool_id": "grok:grok_build:native",
+      "quota_source": "static_rule",
+      "quota_freshness": "unknown",
+      "remaining_fraction": null,
+      "quota_observed_at": null,
+      "quota_reset_at": null
+    },
+    {
+      "node": "local",
+      "harness": "grok",
+      "account_id": "grok_build",
+      "family": "xai",
+      "model": "grok-4.6",
+      "tier": "balanced",
+      "capabilities": ["reasoning", "architecture", "backend_code", "fast_edit", "verification"],
+      "cost_mode": "subscription_quota",
+      "source": "configured",
+      "usable": true,
+      "quota_tier": "abundant",
+      "quota_pool_id": "grok:grok_build:native",
+      "quota_source": "static_rule",
+      "quota_freshness": "unknown",
+      "remaining_fraction": null,
+      "quota_observed_at": null,
+      "quota_reset_at": null
+    },
+    {
+      "node": "local",
+      "harness": "grok",
+      "account_id": "grok_build",
+      "family": "xai",
+      "model": "grok-4.7",
+      "tier": "balanced",
+      "capabilities": ["reasoning", "architecture", "backend_code", "fast_edit", "verification"],
+      "cost_mode": "subscription_quota",
+      "source": "configured",
+      "usable": true,
+      "quota_tier": "abundant",
+      "quota_pool_id": "grok:grok_build:native",
+      "quota_source": "static_rule",
+      "quota_freshness": "unknown",
+      "remaining_fraction": null,
+      "quota_observed_at": null,
+      "quota_reset_at": null
+    },
+    {
+      "node": "local",
+      "harness": "grok",
+      "account_id": "grok_build",
+      "family": "xai",
+      "model": "grok-4.7-build-fast",
+      "tier": "economy_fast",
+      "capabilities": ["reasoning", "backend_code", "fast_edit", "verification"],
+      "cost_mode": "subscription_quota",
+      "source": "configured",
+      "usable": true,
+      "quota_tier": "abundant",
+      "quota_pool_id": "grok:grok_build:native",
+      "quota_source": "static_rule",
+      "quota_freshness": "unknown",
+      "remaining_fraction": null,
+      "quota_observed_at": null,
+      "quota_reset_at": null
+    }
+  ],
+  "scoreboard": [
+    {
+      "route_id": "local:antigravity:gemini_sub:claude-opus-5-5",
+      "task_category": "general",
+      "success_count": 7,
+      "repair_needed_count": 1,
+      "rate_limit_count": 1,
+      "avg_duration_ms": 86864.78
+    },
+    {
+      "route_id": "local:antigravity:gemini_sub:claude-sonnet-5-5",
+      "task_category": "general",
+      "success_count": 1,
+      "repair_needed_count": 1,
+      "rate_limit_count": 0,
+      "avg_duration_ms": 19043.0
+    },
+    {
+      "route_id": "local:antigravity:gemini_sub:gemini-4-carbon",
+      "task_category": "general",
+      "success_count": 39,
+      "repair_needed_count": 1,
+      "rate_limit_count": 6,
+      "avg_duration_ms": 198238.13
+    },
+    {
+      "route_id": "local:antigravity:gemini_sub:gemini-4-hydrogen",
+      "task_category": "general",
+      "success_count": 4,
+      "repair_needed_count": 0,
+      "rate_limit_count": 0,
+      "avg_duration_ms": 23910.25
+    },
+    {
+      "route_id": "local:antigravity:gemini_sub:gemini-4-neon",
+      "task_category": "general",
+      "success_count": 12,
+      "repair_needed_count": 0,
+      "rate_limit_count": 1,
+      "avg_duration_ms": 296143.77
+    },
+    {
+      "route_id": "local:codex:codex_plus:gpt-6.2-astra",
+      "task_category": "general",
+      "success_count": 34,
+      "repair_needed_count": 4,
+      "rate_limit_count": 0,
+      "avg_duration_ms": 94052.24
+    },
+    {
+      "route_id": "local:codex:codex_plus:gpt-6.2-sol",
+      "task_category": "general",
+      "success_count": 10,
+      "repair_needed_count": 0,
+      "rate_limit_count": 0,
+      "avg_duration_ms": 66620.1
+    },
+    {
+      "route_id": "local:codex:codex_plus:gpt-6.3-astra",
+      "task_category": "general",
+      "success_count": 26,
+      "repair_needed_count": 1,
+      "rate_limit_count": 1,
+      "avg_duration_ms": 131473.46
+    },
+    {
+      "route_id": "local:grok:grok_build:claude-opus-5-5",
+      "task_category": "general",
+      "success_count": 6,
+      "repair_needed_count": 2,
+      "rate_limit_count": 0,
+      "avg_duration_ms": 17012.88
+    },
+    {
+      "route_id": "local:grok:grok_build:claude-sonnet-5-5",
+      "task_category": "general",
+      "success_count": 1,
+      "repair_needed_count": 0,
+      "rate_limit_count": 0,
+      "avg_duration_ms": 42009.0
+    },
+    {
+      "route_id": "local:grok:grok_build:gemini-4-carbon",
+      "task_category": "general",
+      "success_count": 3,
+      "repair_needed_count": 1,
+      "rate_limit_count": 1,
+      "avg_duration_ms": 71627.4
+    },
+    {
+      "route_id": "local:grok:grok_build:gemini-4-neon",
+      "task_category": "general",
+      "success_count": 3,
+      "repair_needed_count": 0,
+      "rate_limit_count": 1,
+      "avg_duration_ms": 34252.5
+    },
+    {
+      "route_id": "local:grok:grok_build:grok-4.7",
+      "task_category": "general",
+      "success_count": 10,
+      "repair_needed_count": 0,
+      "rate_limit_count": 0,
+      "avg_duration_ms": 116226.8
+    },
+    {
+      "route_id": "local:grok:grok_opus:claude-opus-5-5",
+      "task_category": "general",
+      "success_count": 5,
+      "repair_needed_count": 0,
+      "rate_limit_count": 0,
+      "avg_duration_ms": 141029.8
+    }
+  ],
+  "pool_states": {},
+  "cooldowns": [
+    {
+      "scope_key": "route:local:antigravity:gemini_sub:gemini-4-carbon",
+      "failure_class": "network_timeout",
+      "reason": "Harness execution timed out",
+      "reset_at": "2026-12-17T09:39:48+00:00"
+    },
+    {
+      "scope_key": "route:local:antigravity:gemini_sub:claude-opus-5-5",
+      "failure_class": "rate_limit_429",
+      "reason": "Upstream rate limit or quota window reached",
+      "reset_at": "2026-12-10T08:06:32+00:00"
+    },
+    {
+      "scope_key": "route:local:grok:grok_build:gemini-4-neon",
+      "failure_class": "rate_limit_429",
+      "reason": "Upstream rate limit or quota window reached",
+      "reset_at": "2026-12-13T02:14:24+00:00"
+    },
+    {
+      "scope_key": "route:local:grok:grok_build:gemini-4-carbon",
+      "failure_class": "rate_limit_429",
+      "reason": "Upstream rate limit or quota window reached",
+      "reset_at": "2026-12-13T02:14:30+00:00"
+    },
+    {
+      "scope_key": "account:codex_plus",
+      "failure_class": "rate_limit_429",
+      "reason": "Upstream rate limit or quota window reached",
+      "reset_at": "2026-12-26T11:57:54+00:00"
+    },
+    {
+      "scope_key": "route:local:antigravity:gemini_sub:gemini-4-neon",
+      "failure_class": "network_timeout",
+      "reason": "Harness execution timed out",
+      "reset_at": "2026-12-26T15:06:04+00:00"
+    }
+  ]
+}

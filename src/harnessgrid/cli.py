@@ -42,7 +42,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc.add_argument("--json", action="store_true")
 
     p_routes = sub.add_parser("routes", help="List and simulate autonomous route ranking for a stage")
-    p_routes.add_argument("--role", default="implementer", choices=["architect", "implementer", "verifier"])
+    p_routes.add_argument("--role", default="implementer", choices=["architect", "implementer", "verifier", "adjudicator"])
     p_routes.add_argument("--cap", action="append", default=[])
     p_routes.add_argument("--exclude-family", action="append", default=[])
     p_routes.add_argument("--strategy", default=None)
@@ -58,8 +58,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_plan.add_argument("--profile", choices=["fast_impl", "arch_impl", "ui_impl", "full_relay"], default=None)
     p_plan.add_argument("--design-context", default=None)
     p_plan.add_argument("--strategy", default=None)
+    p_plan.add_argument(
+        "--council-policy",
+        choices=["adjudicator_first", "preview_only_compare", "legacy"],
+        default=None,
+        help="Council roster scheduling policy or offline comparison preview switch",
+    )
     p_plan.add_argument("--check", nargs="+", default=None)
     p_plan.add_argument("--json", action="store_true")
+
+    p_beval = sub.add_parser("blind-eval", help="Run offline zero-token blind evaluation suite on recorded annotations")
+    p_beval.add_argument("suite_json", help="Path to offline blind evaluation JSON fixture")
+    p_beval.add_argument("--json", action="store_true")
 
     chat = sub.add_parser("chat", help="Review or confirm an existing plan without a plugin UI")
     chat.add_argument("action", choices=["show", "edit", "cancel", "confirm"])
@@ -177,6 +187,45 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(json.dumps(res["mcp_snippet"], indent=2))
         return 0
 
+    if args.command == "blind-eval":
+        from .workflow.blind_eval import (
+            AdjudicatorAnnotationCase,
+            evaluate_adjudicator_swap,
+            evaluate_release_gate_and_efficiency,
+        )
+
+        raw_suite = json.loads(Path(args.suite_json).read_text(encoding="utf-8"))
+        adj_cases = [
+            AdjudicatorAnnotationCase(
+                case_id=str(item["case_id"]),
+                root_task_id=str(item["root_task_id"]),
+                split=str(item.get("split", "acceptance")),
+                task_category=str(item["task_category"]),
+                difficulty_level=str(item["difficulty_level"]),
+                goal=str(item["goal"]),
+                archetype=str(item["archetype"]),
+                reports=dict(item["reports"]),
+                expected_outcome=str(item["expected_outcome"]),
+                required_evidence_anchors=tuple(item.get("required_evidence_anchors", ())),
+                severe_misrelease_on_wrong_approve=bool(item.get("severe_misrelease_on_wrong_approve", False)),
+                paraphrase_group=item.get("paraphrase_group"),
+                shared_evidence_note=item.get("shared_evidence_note"),
+            )
+            for item in (raw_suite.get("adjudicator_cases") or ())
+        ]
+        swap_res = evaluate_adjudicator_swap(adj_cases, raw_suite.get("responses_by_model") or {})
+        gates = {
+            m_key: evaluate_release_gate_and_efficiency(
+                adjudicator_eval=swap_res,
+                target_model_key=m_key,
+                run_telemetry=(raw_suite.get("telemetry_by_model") or {}).get(m_key, ()),
+            )
+            for m_key in (raw_suite.get("responses_by_model") or {})
+        }
+        out_payload = {"ok": True, "adjudicator_eval": swap_res, "release_gates": gates}
+        print(json.dumps(out_payload, ensure_ascii=False, indent=2))
+        return 0
+
     if args.command == "playbooks":
         pbs = [
             {
@@ -283,7 +332,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             stage_id=f"sim_{args.role}",
             role_type=args.role,
             required_capabilities=tuple(args.cap),
-            preferred_tier=ModelTier.FLAGSHIP if args.role == "architect" else ModelTier.BALANCED,
+            preferred_tier=ModelTier.FLAGSHIP if args.role in ("architect", "adjudicator") else ModelTier.BALANCED,
             exclude_families=tuple(args.exclude_family),
         )
         ranked = selector.rank_routes(stage, strategy_override=args.strategy)
@@ -335,6 +384,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             check_command=args.check,
             workflow=opts,
             host_profile_hint=args.profile,
+            council_policy_override=args.council_policy,
         )
         if args.json:
             print(json.dumps(res, ensure_ascii=False, indent=2))

@@ -157,7 +157,7 @@ class StageRequirement:
     """Capability-driven stage specification (never hardcodes a model list)."""
 
     stage_id: str
-    role_type: str  # architect | implementer | verifier | deterministic_gate
+    role_type: str  # architect | implementer | verifier | adjudicator | deterministic_gate
     write_mode: str = "read_only"  # read_only | sandbox_write
     required_capabilities: tuple[str, ...] = ()
     preferred_tier: ModelTier = ModelTier.BALANCED

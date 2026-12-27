@@ -9,8 +9,9 @@ from typing import Any, Mapping
 
 from ..config import parse_config_mapping
 from ..contracts import CostMode, ModelTier, QuotaTier, RouteSpec, StageRequirement
-from ..router.selector import SELECTOR_RULE_VERSION, SmartSelector
+from ..router.selector import SELECTOR_RULE_VERSION, SelectionDecision, SmartSelector
 from ..router.state_db import StateDB
+from .engine import WorkflowEngine
 from .planner import PLANNER_RULE_VERSION, safe_plan_workflow
 from .playbooks import build_effective_playbook
 
@@ -97,10 +98,51 @@ def replay_decision_snapshot(record: Mapping[str, Any]) -> dict[str, Any]:
                     reason=str(cd.get("reason", "replayed_cooldown")),
                     reset_at=str(cd["reset_at"]),
                 )
+        for item in snapshot.get("scoreboard") or ():
+            if isinstance(item, (list, tuple)) and len(item) == 2 and isinstance(item[1], Mapping):
+                rid, st = str(item[0]), item[1]
+                with db.write_tx() as conn:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO route_scoreboard "
+                        "(route_id, task_category, success_count, repair_needed_count, rate_limit_count, avg_duration_ms, updated_at) "
+                        "VALUES (?, 'general', ?, ?, ?, ?, ?)",
+                        (
+                            rid,
+                            int(st.get("success_count", 0)),
+                            int(st.get("repair_needed_count", 0)),
+                            int(st.get("rate_limit_count", 0)),
+                            float(st.get("avg_duration_ms", 0.0)),
+                            eval_dt.isoformat(timespec="seconds"),
+                        ),
+                    )
+        for ev in snapshot.get("seat_evaluations") or ():
+            if isinstance(ev, Mapping) and ev.get("model_version") and ev.get("harness"):
+                db.upsert_seat_capability_evaluation(
+                    model_version=str(ev["model_version"]),
+                    harness=str(ev["harness"]),
+                    task_category=str(ev.get("task_category", "general")),
+                    seat_role=str(ev.get("seat_role", "adjudicator")),
+                    sample_count=int(ev.get("sample_count", 0)),
+                    last_evaluated_at=ev.get("last_evaluated_at"),
+                    mean_score=ev.get("mean_score"),
+                    score_lower=ev.get("score_lower"),
+                    score_upper=ev.get("score_upper"),
+                    subscores=ev.get("subscores"),
+                    critical_errors=int(ev.get("critical_errors", 0)),
+                    evidence_source=str(ev.get("evidence_source", "blind_eval")),
+                )
 
         # Replay planner if goal_text_sanitized is present
         goal_text = str(snapshot.get("goal_sanitized") or "")
         planner_inputs = snapshot.get("planner_inputs") or {}
+        playbook_id = str(snapshot.get("playbook_id", "code_strict"))
+        workflow = snapshot.get("workflow")
+        eff_host_mode = planner_inputs.get("host_mode_hint")
+        if eff_host_mode is None and (
+            playbook_id == "council_decision"
+            or (isinstance(workflow, Mapping) and workflow.get("workflow_mode") == "council")
+        ):
+            eff_host_mode = "council"
         replayed_plan = None
         if goal_text or planner_inputs:
             replayed_plan = safe_plan_workflow(
@@ -108,67 +150,92 @@ def replay_decision_snapshot(record: Mapping[str, Any]) -> dict[str, Any]:
                 design_context="present" if planner_inputs.get("has_design_context") else None,
                 check_command=planner_inputs.get("check_command"),
                 pinned_routes=planner_inputs.get("pinned_routes"),
-                host_mode_hint=planner_inputs.get("host_mode_hint"),
+                host_mode_hint=eff_host_mode,
                 host_profile_hint=planner_inputs.get("host_profile_hint"),
                 skip_c=bool(planner_inputs.get("skip_c", True)),
             )
 
-        # Replay per-stage route selection
-        selector = SmartSelector(cfg, db)
-        playbook_id = str(snapshot.get("playbook_id", "code_strict"))
-        workflow = snapshot.get("workflow")
+        # Replay per-stage route selection using the shared WorkflowEngine roster builder
         playbook = build_effective_playbook(playbook_id, **(workflow or {}))
         pinned_routes = dict(snapshot.get("pinned_routes") or {})
         strategy_override = snapshot.get("strategy_override")
         subscriptions_only = bool(snapshot.get("subscriptions_only", True))
-        pool = [r for r in db.list_routes(only_usable=True) if (not subscriptions_only or r.cost_mode == CostMode.SUBSCRIPTION_QUOTA)]
 
         replayed_stages: dict[str, Any] = {}
-        group_families: dict[str, list[str]] = {}
-        planned_impl_families: list[str] = []
-        used_accounts: list[str] = []
-
-        for st in playbook.stages:
-            pin = pinned_routes.get(st.stage_id)
-            if pin == "__skip__":
-                replayed_stages[st.stage_id] = {"skipped": True, "primary_route_id": None}
-                continue
-            ex_fams: list[str] = []
-            if st.parallel_group and st.diversify_within_group and not pin:
-                ex_fams.extend(group_families.get(st.parallel_group, ()))
-            elif st.role_type == "verifier" and not pin:
-                ex_fams.extend(planned_impl_families)
-            avoid_accs = tuple(used_accounts) if not pin else ()
-            req = StageRequirement(
-                stage_id=st.stage_id,
-                role_type=st.role_type,
-                write_mode=st.write_mode,
-                required_capabilities=st.required_capabilities,
-                preferred_tier=st.preferred_tier,
-                exclude_families=tuple(ex_fams),
-                pinned_route_id=pin,
-                parallel_group=st.parallel_group,
-                collect_from_group=st.collect_from_group,
-                diversify_within_group=st.diversify_within_group,
-                avoid_accounts=avoid_accs,
-                title=st.title,
-            )
-            dec = selector.select_routes(
-                req,
-                candidates=pool,
+        if playbook.playbook_id == "council_decision":
+            eng = WorkflowEngine(cfg, db)
+            stage_decs: dict[str, SelectionDecision] = {}
+            roster = eng._build_execution_roster(
+                playbook,
+                pinned_routes=pinned_routes,
                 strategy_override=strategy_override,
+                has_frozen_design=bool((snapshot.get("planner_inputs") or {}).get("has_design_context")),
+                subscriptions_only=subscriptions_only,
                 now_dt=eval_dt,
-                allow_metered=not subscriptions_only,
+                decision_collector=stage_decs,
+                goal=goal_text,
+                provided_inputs=snapshot.get("provided_inputs"),
             )
-            if dec.ranked:
-                top = dec.ranked[0].route
-                if top.account_id and top.account_id not in used_accounts:
-                    used_accounts.append(top.account_id)
-                if st.parallel_group and top.family not in group_families.setdefault(st.parallel_group, []):
-                    group_families[st.parallel_group].append(top.family)
-                if st.write_mode == "sandbox_write" and top.family not in planned_impl_families:
-                    planned_impl_families.append(top.family)
-            replayed_stages[st.stage_id] = dec.to_audit_dict()
+            for st in playbook.stages:
+                row = next((r for r in roster if r["stage_id"] == st.stage_id), None)
+                if row and row.get("skipped"):
+                    replayed_stages[st.stage_id] = {"skipped": True, "primary_route_id": None}
+                elif st.stage_id in stage_decs:
+                    replayed_stages[st.stage_id] = stage_decs[st.stage_id].to_audit_dict()
+                else:
+                    replayed_stages[st.stage_id] = {"skipped": False, "primary_route_id": None, "fallback_route_ids": []}
+        else:
+            selector = SmartSelector(cfg, db)
+            pool = [
+                r
+                for r in db.list_routes(only_usable=True)
+                if (not subscriptions_only or r.cost_mode == CostMode.SUBSCRIPTION_QUOTA)
+            ]
+            group_families: dict[str, list[str]] = {}
+            planned_impl_families: list[str] = []
+            used_accounts: list[str] = []
+
+            for st in playbook.stages:
+                pin = pinned_routes.get(st.stage_id)
+                if pin == "__skip__":
+                    replayed_stages[st.stage_id] = {"skipped": True, "primary_route_id": None}
+                    continue
+                ex_fams: list[str] = []
+                if st.parallel_group and st.diversify_within_group and not pin:
+                    ex_fams.extend(group_families.get(st.parallel_group, ()))
+                elif st.role_type == "verifier" and not pin:
+                    ex_fams.extend(planned_impl_families)
+                avoid_accs = tuple(used_accounts) if not pin else ()
+                req = StageRequirement(
+                    stage_id=st.stage_id,
+                    role_type=st.role_type,
+                    write_mode=st.write_mode,
+                    required_capabilities=st.required_capabilities,
+                    preferred_tier=st.preferred_tier,
+                    exclude_families=tuple(ex_fams),
+                    pinned_route_id=pin,
+                    parallel_group=st.parallel_group,
+                    collect_from_group=st.collect_from_group,
+                    diversify_within_group=st.diversify_within_group,
+                    avoid_accounts=avoid_accs,
+                    title=st.title,
+                )
+                dec = selector.select_routes(
+                    req,
+                    candidates=pool,
+                    strategy_override=strategy_override,
+                    now_dt=eval_dt,
+                    allow_metered=not subscriptions_only,
+                )
+                if dec.ranked:
+                    top = dec.ranked[0].route
+                    if top.account_id and top.account_id not in used_accounts:
+                        used_accounts.append(top.account_id)
+                    if st.parallel_group and top.family not in group_families.setdefault(st.parallel_group, []):
+                        group_families[st.parallel_group].append(top.family)
+                    if st.write_mode == "sandbox_write" and top.family not in planned_impl_families:
+                        planned_impl_families.append(top.family)
+                replayed_stages[st.stage_id] = dec.to_audit_dict()
 
     # Compare recorded vs replayed
     diffs: list[dict[str, Any]] = []

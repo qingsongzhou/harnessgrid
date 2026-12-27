@@ -26,6 +26,7 @@ VALID_EXHAUSTED_POLICIES = {"fail", "wait_reset"}
 VALID_ACCOUNT_KINDS = {"subscription_oauth", "subscription_plan", "metered_api"}
 VALID_WORKSPACE_DRIVERS = {"auto", "git_worktree", "folder_sandbox"}
 VALID_QUOTA_TIERS = {"abundant", "standard", "scarce"}
+VALID_COUNCIL_ROSTER_POLICIES = {"adjudicator_first", "preview_only_compare", "legacy"}
 
 
 @dataclass(frozen=True)
@@ -52,6 +53,8 @@ class RoutingConfig:
     max_pool_concurrency: int = 4
     verify_context_max_chars: int = 24000
     verify_context_max_tokens: int = 6000
+    council_roster_policy: str = "adjudicator_first"
+    council_offline_compare: bool = False
 
 
 @dataclass(frozen=True)
@@ -128,6 +131,12 @@ def parse_config_mapping(raw: Mapping[str, Any]) -> GridConfig:
     exhausted = str(rt_raw.get("on_all_routes_exhausted", "wait_reset"))
     if exhausted not in VALID_EXHAUSTED_POLICIES:
         raise ConfigError(f"Invalid routing.on_all_routes_exhausted: {exhausted!r}")
+    council_policy = str(rt_raw.get("council_roster_policy", "adjudicator_first"))
+    if council_policy not in VALID_COUNCIL_ROSTER_POLICIES:
+        raise ConfigError(f"Invalid routing.council_roster_policy: {council_policy!r}")
+    council_compare_raw = rt_raw.get("council_offline_compare", False)
+    if not isinstance(council_compare_raw, bool):
+        raise ConfigError("routing.council_offline_compare must be a boolean")
     prefs = rt_raw.get("preferred_families", ())
     if not isinstance(prefs, (list, tuple)) or not all(isinstance(x, str) for x in prefs):
         raise ConfigError("routing.preferred_families must be a list of strings")
@@ -163,6 +172,8 @@ def parse_config_mapping(raw: Mapping[str, Any]) -> GridConfig:
         max_pool_concurrency=positive_int("max_pool_concurrency", 4, min_val=1, max_val=64),
         verify_context_max_chars=positive_int("verify_context_max_chars", 24000, min_val=1000, max_val=200000),
         verify_context_max_tokens=positive_int("verify_context_max_tokens", 6000, min_val=256, max_val=64000),
+        council_roster_policy=council_policy,
+        council_offline_compare=council_compare_raw,
         mode=mode,
         strategy=strategy,
         enforce_cross_family_review=bool(rt_raw.get("enforce_cross_family_review", True)),

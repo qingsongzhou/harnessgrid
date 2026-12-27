@@ -750,7 +750,7 @@
       async connect() {
         try {
           const res = await this.request("ui/initialize", {
-            appInfo: { name: "HarnessGrid", version: "0.2.2rc1" },
+            appInfo: { name: "HarnessGrid", version: "0.2.2rc2" },
             protocolVersion: "2026-01-26",
             appCapabilities: {},
           });
@@ -831,10 +831,74 @@
       lastPlanId: null,
       activePlanId: null,
       planExecuting: false,
+      planLaunchStartedAt: null,
+      runClockBase: null,
+      elapsedTimer: null,
       detailsOpen: false,
       notifyChatTaskId: null,
     };
     document.documentElement.lang = state.lang === "zh" ? "zh-CN" : "en";
+
+    function formatStageDuration(ms) {
+      if (!Number.isFinite(ms) || ms < 0) return "";
+      if (ms < 1000) return Math.round(ms) + "ms";
+      const sec = ms / 1000;
+      if (sec < 60) return (sec >= 10 ? Math.round(sec) : sec.toFixed(1)) + "s";
+      const m = Math.floor(sec / 60), s = Math.round(sec % 60);
+      return m + "m " + s + "s";
+    }
+
+    function syncRunClock(taskId, totalMs) {
+      if (!taskId) return;
+      if (Number.isFinite(totalMs) && totalMs >= 0) {
+        state.runClockBase = { taskId, ms: totalMs, at: Date.now() };
+      } else if (!state.runClockBase || state.runClockBase.taskId !== taskId) {
+        const seed = state.planLaunchStartedAt ? Math.max(0, Date.now() - state.planLaunchStartedAt) : 0;
+        state.runClockBase = { taskId, ms: seed, at: Date.now() };
+      }
+    }
+
+    function getLiveElapsedSeconds() {
+      if (state.planExecuting && state.planLaunchStartedAt) {
+        return Math.max(0, Math.floor((Date.now() - state.planLaunchStartedAt) / 1000));
+      }
+      const d = state.data;
+      if (!d) return null;
+      const activeRun = state.view === "run" && ["running", "starting", "waiting_quota"].includes(d.status);
+      if (activeRun) {
+        if (state.runClockBase && state.runClockBase.taskId === d.task_id) {
+          return Math.max(0, Math.floor((state.runClockBase.ms + (Date.now() - state.runClockBase.at)) / 1000));
+        }
+        if (Number.isFinite(d.timings?.total_ms)) return Math.max(0, Math.floor(d.timings.total_ms / 1000));
+        if (state.planLaunchStartedAt) return Math.max(0, Math.floor((Date.now() - state.planLaunchStartedAt) / 1000));
+        return 0;
+      }
+      return Number.isFinite(d.timings?.total_ms) ? Math.max(0, Math.floor(d.timings.total_ms / 1000)) : null;
+    }
+
+    function stopElapsedTimer() {
+      if (state.elapsedTimer && typeof clearInterval === "function") {
+        clearInterval(state.elapsedTimer);
+      }
+      state.elapsedTimer = null;
+    }
+
+    function startElapsedTimer() {
+      if (state.elapsedTimer || typeof setInterval !== "function") return;
+      state.elapsedTimer = setInterval(() => {
+        const sec = getLiveElapsedSeconds();
+        const active = state.planExecuting || (state.view === "run" && ["running", "starting", "waiting_quota"].includes(state.data?.status));
+        if (!active) {
+          stopElapsedTimer();
+          return;
+        }
+        if (sec != null && typeof document !== "undefined" && document.querySelectorAll) {
+          for (const el of document.querySelectorAll("[data-elapsed-clock]")) {
+            el.textContent = sec + "s";
+          }
+        }
+      }, 1000);
+    }
 
     function t(key, vars) {
       const dict = I18N[state.lang] || I18N.en;
@@ -1325,8 +1389,16 @@
               if (res.playbook_id && !state.data.playbook_id) state.data.playbook_id = res.playbook_id;
               state.data.failureCode = res.error_code;
               state.data.timings = res.timings;
+              state.data.execution_summary = res.execution_summary || state.data.execution_summary;
+              state.data.blocker = res.blocker;
               state.data.artifacts_manifest = res.artifacts_manifest || state.data.artifacts_manifest;
               state.data.council_progress = res.council_progress || state.data.council_progress;
+              if (["running", "starting", "waiting_quota"].includes(res.status)) {
+                syncRunClock(taskId, res.timings?.total_ms);
+                startElapsedTimer();
+              } else if (TERMINAL_OR_PAUSED_STATUSES.includes(res.status)) {
+                stopElapsedTimer();
+              }
               if ((!state.data.roster || !state.data.roster.length) && res.council_progress?.roster?.length) {
                 state.data.roster = res.council_progress.roster;
               }
@@ -1557,8 +1629,53 @@
     window._planSetSkipC = skip=>changeFlow(()=>{
       const p=flowPlan;
       if(skip && p.items.length===4) p.extraC=p.items.splice(2,1)[0];
-      if(!skip && p.items.length===3) p.items.splice(2,0,p.extraC || makeStep("analyst_c","独立决策",2));
+      if(!skip && p.items.length===3) {
+        const propId = state.data?.council_dossier?.c_gate?.proposal?.suggested_route_id;
+        const propSource = (propId && routeFor(propId)) ? {route_id: propId, fallback_route_ids: []} : null;
+        p.items.splice(2,0,p.extraC || makeStep("analyst_c","独立决策",2,propSource));
+      }
     });
+    window._toggleDossierDetails = ()=>{ state.dossierOpen = !state.dossierOpen; render(); };
+    function renderCouncilDossierBlock(dossier, count) {
+      if (!dossier || typeof dossier !== "object") return "";
+      const L = localText;
+      const ta = dossier.task_analysis || {}, epu = ta.epu || {}, risk = ta.risk || {};
+      const dRes = dossier.d_reservation || {}, ab = dossier.ab_allocation || {};
+      const cGate = dossier.c_gate || {}, bq = dossier.budget_and_quota || {};
+      const epuHits = [].concat(epu.reasons?.E || [], epu.reasons?.P || [], epu.reasons?.U || []);
+      const secCats = Array.isArray(ta.secondary_categories) && ta.secondary_categories.length
+        ? ` (${L("次类","Secondary")}: ${ta.secondary_categories.join(", ")})` : "";
+      const topCands = Array.isArray(dRes.top_candidates) ? dRes.top_candidates : [];
+      const dBackups = Array.isArray(dRes.backups) ? dRes.backups : [];
+      const whyNot = Array.isArray(dossier.why_not) ? dossier.why_not : [];
+      const unmet = Array.isArray(dossier.unverified_and_unmet) ? dossier.unverified_and_unmet : [];
+      const dExcluded = Array.isArray(dRes.excluded) ? dRes.excluded.slice(0, 5) : [];
+      const cEnabledNow = count === 4 || Boolean(cGate.enabled);
+      return `<div class="council-notice" style="background:var(--bg-subtle);border-color:var(--border-hairline);margin:6px 0;font-size:11.5px;line-height:1.45;">
+        <div><strong>${L("任务分析","Task Analysis")}：</strong>${esc(ta.primary_label_zh || ta.primary_category || "—")} · <b>${esc(ta.final_level || "L1")}</b></div>
+        ${dRes.rationale_zh ? `<div><strong>${L("裁决席 D 保障","Adjudicator D")}：</strong>${esc(dRes.rationale_zh)}</div>` : ""}
+        ${ab.complementarity_zh ? `<div><strong>${L("A/B 互补视角","A/B Complementarity")}：</strong>${esc(ab.complementarity_zh)}</div>` : ""}
+        <div><strong>${L("C 席与预算","Seat C & Budget")}：</strong>C ${cEnabledNow ? L("已开启（将增加 1 路独立分析消耗）","Enabled (+1 analyst cost)") : L("默认关闭","Closed")}${!cEnabledNow && cGate.proposal?.incremental_cost_notice_zh ? " · " + esc(cGate.proposal.incremental_cost_notice_zh) : ""}${bq.status_zh ? " · " + esc(bq.status_zh) : ""}</div>
+        ${unmet.length ? `<div style="color:var(--text-secondary);"><strong>${L("未验证与待补项","Unverified / Gaps")}：</strong>${esc(unmet.join("；"))}</div>` : ""}
+        <div style="margin-top:4px;"><button type="button" class="btn-tertiary" aria-expanded="${Boolean(state.dossierOpen)}" onclick="_toggleDossierDetails()">${L("候选依据、样本量与排除原因","Top candidates, samples & exclusions")} ${state.dossierOpen ? "▴" : "▾"}</button></div>
+        ${state.dossierOpen ? `<div style="margin-top:6px;padding-top:6px;border-top:1px solid var(--border-hairline);">
+          <div>${esc(secCats)} E/P/U=${Number(epu.E||0)}/${Number(epu.P||0)}/${Number(epu.U||0)} · ${L("风险下限","Risk floor")} ${esc(risk.risk_floor || "L1")}</div>
+          ${epuHits.length ? `<div>${L("分级依据","Signals")}：${esc(epuHits.join("；"))}</div>` : ""}
+          ${dBackups.length ? `<div>${L("D 替补与池关系","D Backups")}：${esc(dBackups.slice(0,2).map(b => b.model + " (" + b.pool_note_zh + (b.reroute_plan ? "；" + b.reroute_plan.note_zh : "") + ")").join(" ｜ "))}</div>` : ""}
+          ${topCands.length ? `<div><strong>${L("D 前三候选","Top-3 D Candidates")}：</strong>${topCands.map((c, idx) => {
+            const ev = c.evidence || {};
+            const srcs = (ev.evidence_sources || []).join("+");
+            const subTxt = ev.subscores && Object.keys(ev.subscores).length
+              ? Object.entries(ev.subscores).map(([k,v]) => `${k}:${v}`).join(", ")
+              : Object.entries(c.breakdown || {}).map(([k,v]) => `${k}:${v}`).join(", ");
+            const scoreLabel = c.score_is_calibrated_blind_eval ? `${L("盲测总分","Calibrated")}=${c.rank_index_or_score}` : `${L("暂排指数","Provisional idx")}=${c.rank_index_or_score} (${esc(ev.status_label_zh || "暂定")})`;
+            return `<div class="mono" style="font-size:11px;margin-top:2px;">${idx+1}. ${esc(c.model)} [${esc(c.channel_label || c.family)}] · ${scoreLabel} · n=${Number(ev.sample_count||0)} · ${L("来源","src")}:${esc(srcs)} · {${esc(subTxt)}}</div>`;
+          }).join("")}</div>` : ""}
+          ${whyNot.length ? `<div style="margin-top:4px;"><strong>${L("取舍说明","Why Not")}：</strong>${whyNot.map(w => `<div>• ${esc(w)}</div>`).join("")}</div>` : ""}
+          ${dExcluded.length ? `<div style="margin-top:4px;color:var(--text-muted);"><strong>${L("硬过滤排除项","Excluded")}：</strong>${esc(dExcluded.map(e => `${e.route_id.split(":").pop()}: ${e.reason}`).join("；"))}</div>` : ""}
+        </div>` : ""}
+      </div>`;
+    }
     window._toggleRelayStage = stageId=>changeFlow(()=>{
       const p=flowPlan;
       if(!p || p.mode!=="relay") return;
@@ -1750,6 +1867,7 @@
         ${historyStack.length?`<button onclick="_undoFlow()">↶ ${L("撤销","Undo")}</button>`:""}</div>
         ${custom&&library().length?`<div class="line">${L("我的流程","My workflows")} ${library().map((f,i)=>`<button onclick="_loadFlow(${i})">${esc(f.title)}</button>`).join("")}</div>`:""}
         ${d.recommendation&&(p.mode===d.recommendation.mode)?`<small style="display:block;color:var(--accent);font-weight:500;">✦ ${esc(L(d.recommendation.summary_zh||"",d.recommendation.summary_en||""))}${d.recommendation.confidence_level ? ` (${L("置信度","Confidence")}: ${esc(d.recommendation.confidence_level)})` : ""}</small>`:""}
+        ${council && d.council_dossier ? renderCouncilDossierBlock(d.council_dossier, count) : ""}
         ${pruningEntries.length && p.mode === "relay" ? `<small style="display:block;color:var(--text-secondary);margin-top:2px;">${L("裁剪理由","Pruned")}: ${esc(pruningEntries.map(([sid, rsn]) => stageTitle(sid) + " - " + rsn).join("；"))}</small>` : ""}
         <small>${council?L("独立判断后集中审核 · 只读","Independent reviews · Read only"):p.parallel?L("分别输出结果 · 只读","Separate outputs · Read only"):L("按顺序交接，每一步都能看到上一步的成果。","Each stage receives prior outputs.")}</small>
         <div id="flow">${p.items.map((s,i)=>{
@@ -1767,12 +1885,12 @@
         ${!council?`<div class="line"><input id="flowName" maxlength="80" placeholder="${L("流程名称","Name")}" value="${esc(p.title)}" oninput="flowPlan.title=this.value">
           <button ${editing?"disabled":""} onclick="_saveFlow()">${L("另存为自定义流程","Save as custom")}</button></div>`:""}
         <div class="line"><small>${p.items.some(s=>s.ids.some(id=>_isMetered(routeFor(id)))) ? `⚠ ${L("已包含按量计费渠道 · 按候补顺序切换","Includes metered API channel · Ordered backups")}` : `✓ ${L("仅用订阅额度 · 按候补顺序切换","Subscriptions only · Ordered backups")}`}</small>
-        <button id="go" class="btn-primary" ${editing||invalid?"disabled":""} onclick="_planExecute(state.data.plan_id)">${L("确认并开始","Confirm and start")} →</button></div>
+        <button id="go" class="btn-primary" ${editing||invalid||state.planExecuting?"disabled":""} ${state.planExecuting?'aria-busy="true"':""} onclick="_planExecute(state.data.plan_id)">${state.planExecuting ? `${L("已确认执行中","Confirmed · Running")} · <span data-elapsed-clock="btn">${getLiveElapsedSeconds() ?? 0}s</span>` : `${L("确认并开始","Confirm and start")} →`}</button></div>
         </fieldset></div></div></div>`;
     }
 
     function councilSnapshot(d) {
-      return JSON.stringify([d.status, d.timings?.total_ms, d.council_progress, d.council_decision_summary,
+      return JSON.stringify([d.status, d.timings?.total_ms, d.council_progress, d.execution_summary, d.blocker, d.council_decision_summary,
         state.detailsOpen && d.events, state.detailsOpen && d.artifacts_manifest]);
     }
 
@@ -1843,15 +1961,30 @@
       const failed = d.status === "failed";
       const finished = ["ready_to_apply", "completed", "applied", "rolled_back"].includes(d.status);
       const zh = state.lang === "zh";
+      const execSummary = d.execution_summary || null;
+      const summaryStages = new Map((execSummary?.stages || []).map(stage => [stage.stage_id, stage]));
       const attribution = seats.map((seat,i) => {
-        const a = progress.assignments?.[seat.stage_id];
-        if (!a || seat.state !== "complete") return "";
+        const stage = summaryStages.get(seat.stage_id);
+        const assignment = progress.assignments?.[seat.stage_id];
+        if (!assignment || !["complete", "failed", "invalid"].includes(seat.state)) return "";
+        const a = stage?.final_model ? { ...assignment, model: stage.final_model,
+          priority: stage.priority, observed: stage.observed, channel: stage.channel } : assignment;
         const order = a.priority == null ? "—" : a.priority === 0 ? (zh ? "主选" : "Primary")
           : (zh ? "第 " + Number(a.priority) + " 替补" : "Backup " + Number(a.priority));
         const evidence = a.observed ? (zh ? "已观测" : "observed") : (zh ? "请求值" : "requested");
+        const durText = formatStageDuration(stage?.duration_ms
+          ?? d.timings?.stage_execution_ms?.[seat.stage_id] ?? d.timings?.stages_ms?.[seat.stage_id]);
         return `<div>${i+1} · ${esc(stageName(seat.stage_id))} · ${esc(order)} · ${esc(a.model)}
-          (${evidence}) · ${esc(subscription(seat.stage_id,a) || "—")}${a.cost_mode === "metered_api" ? " · " + esc(t("metered")) : ""}</div>`;
+          (${evidence}) · ${esc(subscription(seat.stage_id,a) || "—")}${a.cost_mode === "metered_api" ? " · " + esc(t("metered")) : ""}${durText ? " · " + esc(durText) : ""}</div>`;
       }).join("");
+      const flowLabel = execSummary
+        ? [zh ? execSummary.workflow_label_zh : execSummary.workflow_label_en, execSummary.workflow_title].filter(Boolean).join(" · ")
+        : (council ? localText("并行决策","Council") : localText("接力实现","Relay"));
+      const presetChanges = Array.isArray(execSummary?.changes_from_preset) ? execSummary.changes_from_preset : [];
+      const elapsedMs = execSummary?.total_ms ?? d.timings?.total_ms;
+      const blockerActions = (zh ? d.blocker?.suggested_actions
+        : d.blocker?.suggested_actions_en || d.blocker?.suggested_actions) || [];
+      const liveElapsedSec = getLiveElapsedSeconds();
       const summarizing = seats.some(seat => seat.stage_id === "decision" && seat.state === "running");
       const heading = finished ? "councilComplete" : failed ? "councilFailed" : waiting
         ? "councilWaiting" : summarizing ? "councilSynthesis" : "councilWorking";
@@ -1909,7 +2042,7 @@
                 <div class="council-pills columns">${seats.map(seatRow).join("")}</div>
                 <div class="council-count">${zh?"已完成":"Completed"} ${done} / ${seats.length}
                   ${council?" · "+esc(t("councilProgress",{done:completed,total})):""}
-                  ${Number.isFinite(d.timings?.total_ms) ? " · "+Math.floor(d.timings.total_ms/1000)+"s" : ""}</div>
+                  ${liveElapsedSec != null ? ` · <span data-elapsed-clock="run">${liveElapsedSec}s</span>` : ""}</div>
                 <div class="council-bar"><div class="council-bar-fill ${barCls}" style="width:${pct}%"></div></div>
                 </div>
                 <div data-part="notices">
@@ -1923,14 +2056,24 @@
                 ${invalidSeats.map(seat => `
                   <div class="council-notice">${esc(t("invalidReview", { seat: seatLabel(seat.stage_id) }))}</div>
                 `).join("")}
+                ${(failed || waiting) && blockerActions.length ? `<div class="council-notice">
+                  <strong>${localText("下一步建议","Suggested next steps")}</strong>
+                  <ul>${blockerActions.map(action => `<li>${esc(action)}</li>`).join("")}</ul>
+                </div>` : ""}
                 ${finished ? `<div class="council-summary">${esc(summary || t("summaryPending"))}</div>` : ""}
-                ${finished || failed ? `<div style="overflow-wrap:anywhere;font-size:12px">${attribution}
+                ${finished || failed ? `<div style="overflow-wrap:anywhere;font-size:12px">
+                  <div style="margin-bottom:4px;"><strong>${localText("最终流程","Final workflow")}：</strong>${esc(flowLabel)}${Number.isFinite(elapsedMs) ? " · " + esc(localText("总耗时 ","Total ") + formatStageDuration(elapsedMs)) : ""}</div>
+                  ${presetChanges.length
+                    ? `<div style="margin-bottom:4px;"><strong>${localText("相对预设变更","Changes from preset")}：</strong>${presetChanges.map(c => `<div>• ${esc(zh ? (c.summary_zh || c.summary_en || "") : (c.summary_en || c.summary_zh || ""))}</div>`).join("")}</div>`
+                    : (execSummary?.preset_available && finished ? `<div style="margin-bottom:4px;color:var(--text-secondary);">${localText("相对预设无变更","No changes from the preset")}</div>` : "")}
+                  ${attribution}
                   <small>${localText("用模依据适配器观测或调度记录，候补按确认顺序编号。","Based on adapter observations or requests.")}</small></div>` : ""}
                 ${progress.files?.length?`<pre class="code">${esc(progress.files.join("\n"))}</pre>`:""}
                 </div>
               </div>
               <div style="margin-top:8px;">
                 <span data-part="controls">
+                  ${!finished && !failed ? `<button class="btn-primary" disabled aria-busy="true">${localText("已确认执行中","Confirmed · Running")} · <span data-elapsed-clock="btn">${liveElapsedSec ?? 0}s</span></button>` : ""}
                   ${launchedPlan && (failed||waiting||finished&&council)?`<button class="btn-secondary" onclick="_replan()">${finished?localText("反馈再议","Revisit"):localText("重新配置","Reconfigure")}</button>`:""}
                   ${launchedPlan&&finished&&council?`<button class="btn-primary" onclick="_replan(true)">${localText("交给接力实现","Hand off to relay")} →</button>`:""}
                   ${!council&&progress.files?.length&&d.status==="ready_to_apply"?`<button class="btn-primary" onclick="_taskAct('apply',state.data.task_id)">${esc(t("applyBtn"))}</button>`:""}
@@ -2149,7 +2292,7 @@
       return `
         <div class="shell">
           <div class="hdr" style="margin-bottom:8px;">
-            <strong style="font-size:16.5px;white-space:nowrap;">HarnessGrid <span style="font-size:11.5px;color:var(--text-muted);font-weight:400;">v${esc(d.version || "0.2.2rc1")}</span></strong>
+            <strong style="font-size:16.5px;white-space:nowrap;">HarnessGrid <span style="font-size:11.5px;color:var(--text-muted);font-weight:400;">v${esc(d.version || "0.2.2rc2")}</span></strong>
             <div class="seg">
               <button class="${state.consoleTab === "rosters" ? "active" : ""}" onclick="window._setTab('rosters')">${esc(t("tabRosters"))}</button>
               <button class="${state.consoleTab === "pool" ? "active" : ""}" onclick="window._setTab('pool')">${esc(t("tabPool"))}</button>
@@ -2405,7 +2548,9 @@
         for(const s of flowPlan.items) if(state.planPins[s.id]) s.ids=[state.planPins[s.id]];
       }
       state.planExecuting = true;
+      state.planLaunchStartedAt = Date.now();
       state.editingPlanSeat = null;
+      startElapsedTimer();
       render();
       try {
         const {mode,parallel,items,title}=flowPlan;
@@ -2444,6 +2589,8 @@
           state.activeArtifact = state.data.playbook_id === "council_decision" ? "decision" : "proof";
           state.data = Object.assign({ playbook_id: state.data.playbook_id }, res, { roster: effectiveRoster });
           state.view = "run";
+          syncRunClock(res.task_id, res.timings?.total_ms);
+          startElapsedTimer();
           render();
           if (res.replayed) {
             await window._refreshProgress();
@@ -2458,6 +2605,8 @@
           if (state.data.playbook_id === "council_decision") updateCouncilCard(state.data);
           showToast(t("toastStarted", { id: res.task_id }));
         } else {
+          state.planLaunchStartedAt = null;
+          stopElapsedTimer();
           const reason = /^[a-z_]{1,60}$/.test(res?.error) ? res.error : "launch_failed";
           const detailMsg = res?.user_message || (res && res.error) || "unknown";
           reportOnce(planId + "/failed", `HarnessGrid ${planId} 启动失败 (${reason})：${detailMsg}`);
@@ -2466,6 +2615,8 @@
         }
       } catch (err) {
         state.planExecuting = false;
+        state.planLaunchStartedAt = null;
+        stopElapsedTimer();
         reportOnce(planId + "/unknown", `HarnessGrid ${planId} 未确认启动，请先查询任务状态再决定是否重试。`);
         showToast(t("toastStartFail", { err: err.message }));
         render();
@@ -2754,6 +2905,8 @@
           events: (res.events || []).slice(-8),
           artifacts_manifest: res.artifacts_manifest || [],
           council_progress: res.council_progress || null,
+          execution_summary: res.execution_summary || null,
+          blocker: res.blocker || null,
         });
         state.view = "run";
         applyServerNotifyLedger(recoveredTaskId, res.chat_notify);
@@ -2788,6 +2941,7 @@
       pendingReconcilePlan = null;
       editing=flowPlan=launchedPlan=null; historyStack=[];
       stopPolling();
+      stopElapsedTimer();
       const recoveredTaskId = (sc.view === "plan" && typeof sc.plan_id === "string" && /^pln_[0-9a-f]{10}$/.test(sc.plan_id))
         ? ("tsk_" + sc.plan_id.slice(4))
         : null;
@@ -2826,6 +2980,10 @@
       state.data = sc;
       if (sc.view !== "plan") restoreOutbox(sc.task_id);
       state.view = sc.view || (sc.task_id ? "run" : "console");
+      if (state.view === "run" && ["running", "starting", "waiting_quota"].includes(sc.status) && sc.task_id) {
+        syncRunClock(sc.task_id, sc.timings?.total_ms);
+        startElapsedTimer();
+      }
       render();
       if (recoveredTaskId) {
         if (bridge.initialized) reconcilePlanWithServer(sc);

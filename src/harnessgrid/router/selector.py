@@ -262,7 +262,7 @@ class SmartSelector:
         if strategy == "speed_first":
             return {ModelTier.ECONOMY_FAST: 1.0, ModelTier.BALANCED: 0.7, ModelTier.FLAGSHIP: 0.3}[route.tier]
         # balanced
-        if stage.role_type in {"architect", "verifier"}:
+        if stage.role_type in {"architect", "verifier", "adjudicator"}:
             return {ModelTier.FLAGSHIP: 1.0, ModelTier.BALANCED: 0.85, ModelTier.ECONOMY_FAST: 0.45}[route.tier]
         if route.cost_mode == CostMode.SUBSCRIPTION_QUOTA:
             return 0.9
@@ -278,6 +278,18 @@ class SmartSelector:
         return 0.0
 
     def _score_role_chain(self, route: RouteSpec, stage: StageRequirement) -> float:
+        if stage.role_type == "adjudicator":
+            c_chains = self.config.routing.council_chains
+            r_chains = self.config.routing.role_chains
+            chain = (
+                (c_chains.get(stage.stage_id) if c_chains else None)
+                or (r_chains.get("adjudicator") if r_chains else None)
+                or ()
+            )
+            if route.route_id in chain:
+                idx = chain.index(route.route_id)
+                return round(max(0.5, 3.0 - idx * 0.5), 2)
+            return 0.0
         chains = self.config.routing.role_chains
         if not chains:
             return 0.0
@@ -309,6 +321,13 @@ class SmartSelector:
             and route.remaining_fraction >= 0.50
         ):
             live_bonus = 1.5
+        if stage.role_type == "adjudicator":
+            # Adjudicator never inherits implementer abundant bonus; unknown freshness disables abundant bonus (6.3, 6.4)
+            if eff_tier == QuotaTier.SCARCE:
+                return 0.0 if scarce_exempted else -8.0
+            if route.quota_freshness == QuotaFreshness.UNKNOWN.value:
+                return 0.0
+            return live_bonus + (2.0 if eff_tier == QuotaTier.ABUNDANT else 0.0)
         if eff_tier == QuotaTier.ABUNDANT:
             base = 6.0 if (stage.role_type == "implementer" or stage.write_mode == "sandbox_write") else 4.0
             return base + live_bonus

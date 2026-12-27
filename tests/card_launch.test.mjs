@@ -740,3 +740,249 @@ test("plan card displays bound goal, revision, quota explainability, recomputes 
   assert.equal(execCall.args.goal_digest, "abcd1234abcd1234");
   assert.equal(execCall.args.config_digest, "cfg0000111122223");
 });
+
+test("council plan card renders Ch.6 task taxonomy, D reservation, C proposal, and expandable top-3/why-not breakdown", () => {
+  const context = vm.createContext({
+    window: { addEventListener() {} },
+    document: { documentElement: { dataset: {} }, getElementById() { return null; }, querySelectorAll() { return []; } },
+    navigator: { language: "zh-CN" },
+    setTimeout() {},
+    clearTimeout() {},
+  });
+  vm.runInContext(script, context);
+  const { bridge, state, renderPlanCard } = vm.runInContext("render = showToast = () => {}; ({bridge, state, renderPlanCard})", context);
+
+  const ch6Plan = {
+    view: "plan",
+    plan_id: "pln_aa11bb22cc",
+    task_id: "tsk_aa11bb22cc",
+    plan_revision: 1,
+    goal: "原 Oracle 问题，补充官方文档、两个项目源码、工作流和成本边界核查",
+    playbook_id: "council_decision",
+    workflow_mode: "council",
+    recommendation: {
+      mode: "council",
+      profile: "council",
+      confidence_level: "high",
+      summary_zh: "智能推荐：并行决策 · 源码与架构选型（L3）",
+    },
+    council_dossier: {
+      task_analysis: {
+        primary_category: "source_architecture",
+        primary_label_zh: "源码与架构选型",
+        secondary_categories: ["product_comparison"],
+        epu: { E: 2, P: 2, U: 1, reasons: { E: ["跨源码与文档 (E=2)"], P: ["调用链边界核查 (P=2)"], U: ["边界歧义 (U=1)"] } },
+        risk: { risk_floor: "L3" },
+        final_level: "L3",
+      },
+      d_reservation: {
+        model: "gpt-6.3-astra",
+        rationale_zh: "先预留 gpt-6.3-astra 担任独立裁决 D；状态：待人工确认资格。",
+        backups: [
+          { model: "gpt-6.2-astra", pool_note_zh: "与主选 D 共享配额池，渠道级限流时非独立替补", reroute_plan: null },
+        ],
+        top_candidates: [
+          {
+            model: "gpt-6.3-astra",
+            channel_label: "Codex Plus",
+            rank_index_or_score: 83.1,
+            score_is_calibrated_blind_eval: false,
+            breakdown: { tier_fit: 34, decision_chain_pref: 14 },
+            evidence: { status_label_zh: "暂定", sample_count: 0, evidence_sources: ["config_tag", "user_preference"] },
+          },
+        ],
+        excluded: [{ route_id: "local:antigravity:gemini_sub:claude-opus-5-5", reason: "scarce_excluded_non_scarce_adjudicator_available" }],
+      },
+      ab_allocation: { complementarity_zh: "A 席 gemini-4-carbon 跨文件追踪源码，B 席 grok-4.7 独立核查产品边界。" },
+      c_gate: {
+        enabled: false,
+        proposal: {
+          suggested_route_id: "r_opus",
+          incremental_cost_notice_zh: "当前 C 席保持关闭；若手动启用 claude-opus-5-5 将消耗稀缺第三方配额并重确认。",
+        },
+      },
+      budget_and_quota: { status_zh: "仅使用包月订阅池；未知新鲜度已禁用充沛加分。" },
+      why_not: ["为什么不用 gemini-4-carbon 做 D：优先预留 gpt-6.3-astra 裁决，保留 Carbon 追踪长上下文源码并避免自审。"],
+      unverified_and_unmet: ["裁决与领域分项质量尚无实测盲测样本（当前 0/20，显示为「暂定」）"],
+    },
+    available_models: [
+      { route_id: "r_carbon", account_id: "g", channel_label: "Antigravity", model: "gemini-4-carbon", family: "gemini", harness: "antigravity", cost_mode: "subscription_quota", tier: "flagship", quota_tier: "abundant", quota_freshness: "unknown", supports_model_selection: true },
+      { route_id: "r_grok", account_id: "x", channel_label: "Grok Build", model: "grok-4.7", family: "xai", harness: "grok", cost_mode: "subscription_quota", tier: "balanced", quota_tier: "abundant", quota_freshness: "unknown", supports_model_selection: true },
+      { route_id: "r_astra", account_id: "c", channel_label: "Codex Plus", model: "gpt-6.3-astra", family: "openai", harness: "codex", cost_mode: "subscription_quota", tier: "flagship", quota_tier: "standard", quota_freshness: "unknown", supports_model_selection: true },
+      { route_id: "r_opus", account_id: "g", channel_label: "Antigravity", model: "claude-opus-5-5", family: "anthropic", harness: "antigravity", cost_mode: "subscription_quota", tier: "flagship", quota_tier: "scarce", quota_freshness: "unknown", supports_model_selection: true },
+    ],
+    roster: [
+      { stage_id: "analyst_a", route_id: "r_carbon", fallback_route_ids: [], skipped: false },
+      { stage_id: "analyst_b", route_id: "r_grok", fallback_route_ids: [], skipped: false },
+      { stage_id: "analyst_c", skipped: true },
+      { stage_id: "decision", route_id: "r_astra", fallback_route_ids: [], skipped: false },
+    ],
+  };
+
+  bridge.onToolResult({ structuredContent: ch6Plan });
+  const collapsedHtml = renderPlanCard(state.data);
+  assert.match(collapsedHtml, /源码与架构选型.*L3/);
+  assert.doesNotMatch(collapsedHtml, /E\/P\/U=2\/2\/1/);
+  assert.match(collapsedHtml, /先预留 gpt-6\.3-astra 担任独立裁决 D/);
+  assert.match(collapsedHtml, /C 默认关闭.*稀缺第三方配额/);
+  assert.doesNotMatch(collapsedHtml, /为什么不用 gemini-4-carbon 做 D/);
+
+  // Expand top-3 candidates, sample counts, sources & "why not" explanations
+  context.window._toggleDossierDetails();
+  const expandedHtml = renderPlanCard(state.data);
+  assert.match(expandedHtml, /E\/P\/U=2\/2\/1/);
+  assert.match(expandedHtml, /共享配额池/);
+  assert.match(expandedHtml, /D 前三候选/);
+  assert.match(expandedHtml, /n=0.*config_tag\+user_preference/);
+  assert.match(expandedHtml, /为什么不用 gemini-4-carbon 做 D/);
+
+  // Toggling C on uses the proposed gap-filling route (r_opus) and updates C status banner
+  context.window._planSetSkipC(false);
+  assert.equal(vm.runInContext("flowPlan.items.length", context), 4);
+  assert.equal(vm.runInContext("flowPlan.items[2].ids[0]", context), "r_opus");
+  assert.match(renderPlanCard(state.data), /C 已开启（将增加 1 路独立分析消耗）/);
+});
+
+test("confirm button switches to disabled running state with live elapsed timer and completion renders summary", async () => {
+  const intervals = [];
+  let cleared = 0;
+  let now = 1000000;
+  const clockNodes = [{ textContent: "0s" }];
+  const context = vm.createContext({
+    Date: { now: () => now },
+    window: { addEventListener() {} },
+    document: {
+      documentElement: { dataset: {} },
+      querySelectorAll(sel) { return sel === "[data-elapsed-clock]" ? clockNodes : []; },
+    },
+    navigator: { language: "zh-CN" },
+    setTimeout() {},
+    clearTimeout() {},
+    setInterval(fn, ms) {
+      intervals.push({ fn, ms });
+      return intervals.length;
+    },
+    clearInterval() { cleared += 1; },
+  });
+  vm.runInContext(script, context);
+  const { bridge, state, renderPlanCard, renderCouncilCard } = vm.runInContext(
+    "render = showToast = startPolling = updateCouncilCard = () => {}; ({ bridge, state, renderPlanCard, renderCouncilCard })",
+    context,
+  );
+  state.lang = "zh";
+  const planData = {
+    view: "plan",
+    plan_id: "pln_aa11bb22cc",
+    task_id: "tsk_aa11bb22cc",
+    plan_revision: 1,
+    playbook_id: "council_decision",
+    workflow_mode: "council",
+    goal: "评估方案",
+    roster: [
+      { stage_id: "analyst_a", title: "独立评审 A", route_id: "r1", model: "Alpha", harness: "codex", channel_label: "Codex" },
+      { stage_id: "decision", title: "审核汇总", route_id: "r2", model: "Beta", harness: "claude_code", channel_label: "Claude" },
+    ],
+    available_models: [
+      { route_id: "r1", model: "Alpha", harness: "codex", account_id: "codex", channel_label: "Codex", cost_mode: "subscription_quota" },
+      { route_id: "r2", model: "Beta", harness: "claude_code", account_id: "claude", channel_label: "Claude", cost_mode: "subscription_quota" },
+    ],
+  };
+  bridge.onToolResult({ structuredContent: planData });
+  assert.match(renderPlanCard(state.data), /确认并开始/);
+
+  let resolveLaunch;
+  bridge.callTool = async (name) => {
+    if (name === "hgrid_ui_execute_plan") {
+      return await new Promise((resolve) => { resolveLaunch = resolve; });
+    }
+    return { ok: true };
+  };
+  const launchPromise = context.window._planExecute("pln_aa11bb22cc");
+  // While launch request is in-flight, confirm button is disabled and shows elapsed time
+  const launchingHtml = renderPlanCard(state.data);
+  assert.match(launchingHtml, /已确认执行中/);
+  assert.match(launchingHtml, /disabled/);
+  assert.equal(intervals.length, 1);
+
+  now += 4000;
+  intervals[0].fn();
+  assert.equal(clockNodes[0].textContent, "4s");
+
+  resolveLaunch({ ok: true, task_id: "tsk_aa11bb22cc", status: "running" });
+  await launchPromise;
+  assert.equal(state.view, "run");
+
+  // Running card shows disabled "已确认执行中" indicator with live elapsed timer
+  const runHtml = renderCouncilCard(state.data);
+  assert.match(runHtml, /已确认执行中/);
+  assert.match(runHtml, /data-elapsed-clock="btn"/);
+  assert.match(runHtml, /data-elapsed-clock="run"/);
+
+  // Completed card renders final workflow, changes from preset, and per-stage durations
+  state.data.status = "completed";
+  state.data.timings = { total_ms: 15200, stages_ms: { analyst_a: 6400, decision: 8800 } };
+  state.data.council_progress = {
+    total_reviews: 1,
+    completed_reviews: 1,
+    seats: [{ stage_id: "analyst_a", state: "complete" }, { stage_id: "decision", state: "complete" }],
+    assignments: {
+      analyst_a: { model: "Alpha-Backup", observed: true, channel: "Codex", priority: 1, cost_mode: "subscription_quota" },
+      decision: { model: "Beta", observed: true, channel: "Claude", priority: 0, cost_mode: "subscription_quota" },
+    },
+    subscriptions: { analyst_a: "codex_alt", decision: "claude" },
+    switched: ["analyst_a"],
+    summary: "最终结论",
+  };
+  state.data.execution_summary = {
+    workflow_mode: "council",
+    workflow_label_zh: "并行决策",
+    workflow_label_en: "Council",
+    total_ms: 15200,
+    stages: [
+      { stage_id: "analyst_a", title: "独立评审 A", duration_ms: 6400 },
+      { stage_id: "decision", title: "审核汇总", duration_ms: 8800 },
+    ],
+    changes_from_preset: [
+      { kind: "runtime_failover", summary_zh: "环节「独立评审 A」执行中由 Alpha 切换至第 1 替补 Alpha-Backup（原因：rate_limit）" },
+    ],
+    has_changes: true,
+  };
+  intervals[0].fn();
+  assert.ok(cleared >= 1, "elapsed timer stops automatically on terminal status");
+
+  const doneHtml = renderCouncilCard(state.data);
+  assert.match(doneHtml, /最终流程.*并行决策/);
+  assert.match(doneHtml, /相对预设变更/);
+  assert.match(doneHtml, /切换至第 1 替补 Alpha-Backup/);
+  assert.match(doneHtml, /6\.4s/);
+  assert.match(doneHtml, /8\.8s/);
+
+  state.data.execution_summary.changes_from_preset = [];
+  assert.doesNotMatch(renderCouncilCard(state.data), /相对预设无变更/);
+  state.data.execution_summary.preset_available = true;
+  assert.match(renderCouncilCard(state.data), /相对预设无变更/);
+});
+
+test("waiting and failed cards render localized, escaped blocker suggestions", () => {
+  const context = vm.createContext({
+    window: { addEventListener() {} }, document: { documentElement: { dataset: {} } },
+    navigator: { language: "en" }, setTimeout() {},
+  });
+  vm.runInContext(script, context);
+  const { state, renderCouncilCard } = vm.runInContext("({ state, renderCouncilCard })", context);
+  const data = {
+    playbook_id: "code_strict",
+    status: "waiting_quota",
+    blocker: {
+      suggested_actions: ["等待额度恢复"],
+      suggested_actions_en: ["Check <quota>"],
+    },
+  };
+  state.lang = "zh";
+  assert.match(renderCouncilCard(data), /下一步建议[\s\S]*等待额度恢复/);
+  state.lang = "en";
+  data.status = "failed";
+  assert.match(renderCouncilCard(data), /Suggested next steps[\s\S]*Check &lt;quota&gt;/);
+  data.status = "running";
+  assert.doesNotMatch(renderCouncilCard(data), /Suggested next steps/);
+});

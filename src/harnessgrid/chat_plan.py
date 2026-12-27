@@ -51,16 +51,53 @@ def preview(plan):
              f"目标：{plan['goal']}", f"工作区：{plan['workspace_path']}"]
     if plan.get("check_command"):
         lines.append(f"验证命令：{plan['check_command']}")
+    dossier = plan.get("council_dossier")
+    if isinstance(dossier, Mapping):
+        ta = dossier.get("task_analysis") or {}
+        lines.append(
+            f"任务分析：{ta.get('primary_label_zh', ta.get('primary_category', '通用'))} · "
+            f"难度 {ta.get('final_level', 'L1')}"
+        )
+        epu = ta.get("epu") or {}
+        epu_hits = [
+            *(epu.get("reasons", {}).get("E") or ()),
+            *(epu.get("reasons", {}).get("P") or ()),
+            *(epu.get("reasons", {}).get("U") or ()),
+        ]
+        if epu_hits:
+            lines.append("分级依据：" + "；".join(epu_hits))
+        d_res = dossier.get("d_reservation") or {}
+        if d_res.get("rationale_zh"):
+            lines.append("裁决席 D 依据：" + str(d_res["rationale_zh"]))
+        ab_alloc = dossier.get("ab_allocation") or {}
+        if ab_alloc.get("complementarity_zh"):
+            lines.append("A/B 互补分工：" + str(ab_alloc["complementarity_zh"]))
+        c_gate = dossier.get("c_gate") or {}
+        c_prop = c_gate.get("proposal")
+        lines.append("C 席状态：" + ("开启" if c_gate.get("enabled") else "关闭"))
+        if isinstance(c_prop, Mapping) and not c_gate.get("enabled"):
+            lines.append("C 席缺口建议：" + str(c_prop.get("incremental_cost_notice_zh") or ""))
+        bq = dossier.get("budget_and_quota") or {}
+        if bq.get("status_zh"):
+            lines.append("预算与配额：" + str(bq["status_zh"]))
+        unmet = dossier.get("unverified_and_unmet") or []
+        if unmet:
+            lines.append("未验证与待补项：" + "；".join(str(u) for u in unmet))
+        if ta.get("single_route_hint"):
+            lines.append("提示：" + str(ta["single_route_hint"]))
+    elif (plan.get("recommendation") or {}).get("summary_zh"):
+        lines.append("任务分析：" + plan["recommendation"]["summary_zh"])
     costs = plan["route_cost_modes"]
     metered = []
 
     def display(route):
         if not route:
             return "待选择"
+        name = route.rsplit(":", 1)[-1]
         if costs.get(route) == "metered_api":
             metered.append(route)
-            return f"{route}（按量计费）"
-        return route
+            return f"{name}（按量计费，{route}）"
+        return f"{name}（{route.split(':')[2]}）" if route.count(":") >= 3 else name
 
     for row in plan["roster"]:
         primary = plan.get("pinned_routes", {}).get(row["stage_id"], row.get("route_id"))
@@ -175,5 +212,53 @@ def edit(ctl, plan, args):
                        family=route.family if route else None, account_id=route.account_id if route else None,
                        channel_label=ctl._channel_label(route.harness, route.account_id) if route else None)
     plan.update(pinned_routes=merged, plan_revision=plan["plan_revision"] + 1)
+    if plan.get("playbook_id") == "council_decision":
+        # The preview's decision record fixes capabilities and pool identities.
+        # confirm_plan_routes above separately checks live eligibility and billing.
+        from .workflow.replay import _route_from_snapshot
+
+        record = ctl.state_db.get_decision_record(plan.get("decision_record_id")) or {}
+        snapshot = record.get("replay_snapshot") or {}
+        frozen = {r.route_id: r for r in map(_route_from_snapshot, snapshot.get("candidates", []))}
+        if any(rid not in frozen for chain in chains.values() for rid in chain):
+            return error("stale_chat_preview", "候选快照不可用，请重新生成预览。")
+        plan["council_comparison"] = None
+        dossier = plan.get("council_dossier")
+        if dossier and "decision" in chains:
+            dossier.pop("offline_comparison", None)
+            primary, *alternates = (frozen[rid] for rid in chains["decision"])
+            pool = primary.effective_quota_pool_id
+            old = dossier.get("d_reservation") or {}
+            if primary.route_id != old.get("route_id"):
+                old = dossier["d_reservation"] = dict(
+                    route_id=primary.route_id, model=primary.model, reserved_quota_pool_id=pool,
+                    qualification_status="pending_human_approval",
+                    rationale_zh=f"用户指定 {primary.model}，请复核裁决资格及额度。")
+                dossier["requires_qualification_approval"] = True
+            details = {b["route_id"]: b for b in old.get("backups", [])}
+            old["backups"] = []
+            for r in alternates:
+                same = r.effective_quota_pool_id == pool
+                old["backups"].append(details.get(r.route_id) or dict(
+                    route_id=r.route_id, model=r.model, quota_pool_id=r.effective_quota_pool_id,
+                    pool_independence="shared_pool_with_primary" if same else "independent_pool",
+                    pool_note_zh="与主选共享配额池" if same else "独立配额池"))
+            dossier["c_gate"] = {"enabled": "analyst_c" in chains}
+            if {"analyst_a", "analyst_b"}.intersection(pins):
+                allocation = dossier["ab_allocation"]
+                notes = []
+                for sid, label in (("analyst_a", "A"), ("analyst_b", "B")):
+                    route = frozen[chains[sid][0]] if chains.get(sid) else None
+                    if not route:
+                        allocation[sid] = None
+                        continue
+                    notes.append(f"{label} 席 {route.model}（{route.family}，{'/'.join(route.capabilities)}）")
+                    if route.route_id != (allocation.get(sid) or {}).get("route_id"):
+                        allocation[sid] = dict(route_id=route.route_id, model=route.model, family=route.family,
+                                               tier=route.tier.value, quota_pool_id=route.effective_quota_pool_id)
+                allocation.update(pair_score=None, pair_breakdown=None, complementarity_zh=(
+                    " 与 ".join(notes) + "独立回答同一完整问题，交叉核对证据与反例。"
+                    if len(notes) == 2 else "分析席未完整就绪，请补齐独立分析席。"))
+            dossier["confirmed_routes"] = chains
     atomic_write_json(ctl.engine.runs_dir / "_plans" / f"{pid}.json", plan)
     return preview(plan)

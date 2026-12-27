@@ -182,6 +182,23 @@ CREATE TABLE IF NOT EXISTS plan_confirmations (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS seat_capability_evaluations (
+    model_version TEXT NOT NULL,
+    harness TEXT NOT NULL,
+    task_category TEXT NOT NULL,
+    seat_role TEXT NOT NULL CHECK (seat_role IN ('analyst', 'adjudicator')),
+    sample_count INTEGER NOT NULL DEFAULT 0,
+    last_evaluated_at TEXT,
+    mean_score REAL,
+    score_lower REAL,
+    score_upper REAL,
+    subscores_json TEXT NOT NULL DEFAULT '{}',
+    critical_errors INTEGER NOT NULL DEFAULT 0,
+    evidence_source TEXT NOT NULL DEFAULT 'blind_eval',
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (model_version, harness, task_category, seat_role)
+);
 """
 
 
@@ -978,10 +995,16 @@ class StateDB:
             cd_rows = conn.execute("SELECT * FROM cooldowns").fetchall()
             ps_rows = conn.execute("SELECT * FROM quota_pool_states").fetchall()
             sb_rows = conn.execute(
-                "SELECT route_id, success_count, repair_needed_count, rate_limit_count "
+                "SELECT route_id, success_count, repair_needed_count, rate_limit_count, avg_duration_ms "
                 "FROM route_scoreboard WHERE task_category = ?",
                 (task_category,),
             ).fetchall()
+            lease_rows = conn.execute(
+                "SELECT quota_pool_id, COUNT(*) AS cnt FROM pool_leases "
+                "WHERE status = 'active' AND expires_at > ? GROUP BY quota_pool_id",
+                (ref.isoformat(timespec="seconds"),),
+            ).fetchall()
+            eval_rows = conn.execute("SELECT * FROM seat_capability_evaluations").fetchall()
             spend_rows = conn.execute(
                 """
                 SELECT account_id,
@@ -1040,10 +1063,36 @@ class StateDB:
             pool_states[str(d["quota_pool_id"])] = d
 
         win_rates: dict[str, float] = {}
+        scoreboard_stats: dict[str, dict[str, Any]] = {}
         for row in sb_rows:
             succ = int(row["success_count"])
-            total = succ + int(row["repair_needed_count"]) + int(row["rate_limit_count"])
-            win_rates[str(row["route_id"])] = (succ + 1.0) / (total + 2.0)
+            rep = int(row["repair_needed_count"])
+            rl = int(row["rate_limit_count"])
+            total = succ + rep + rl
+            rid = str(row["route_id"])
+            win_rates[rid] = (succ + 1.0) / (total + 2.0)
+            scoreboard_stats[rid] = {
+                "success_count": succ,
+                "repair_needed_count": rep,
+                "rate_limit_count": rl,
+                "total_runs": total,
+                "avg_duration_ms": float(row["avg_duration_ms"] or 0.0),
+                "win_rate": win_rates[rid],
+            }
+
+        active_pool_leases: dict[str, int] = {
+            str(r["quota_pool_id"]): int(r["cnt"]) for r in lease_rows
+        }
+
+        seat_evaluations: dict[str, dict[str, Any]] = {}
+        for row in eval_rows:
+            d = dict(row)
+            try:
+                d["subscores"] = json.loads(d.pop("subscores_json", "{}") or "{}")
+            except ValueError:
+                d["subscores"] = {}
+            key = f"{d['model_version']}|{d['harness']}|{d['task_category']}|{d['seat_role']}"
+            seat_evaluations[key] = d
 
         daily_spend: dict[str, dict[str, float]] = {}
         for row in spend_rows:
@@ -1056,6 +1105,9 @@ class StateDB:
             "cooldowns": cooldowns,
             "pool_states": pool_states,
             "win_rates": win_rates,
+            "scoreboard_stats": scoreboard_stats,
+            "active_pool_leases": active_pool_leases,
+            "seat_evaluations": seat_evaluations,
             "daily_spend": daily_spend,
         }
 
@@ -1328,17 +1380,20 @@ class StateDB:
         sanitized.setdefault("created_at", ts)
         sanitized["updated_at"] = ts
 
-        # Keep SQLite state.sqlite3 compact (so PRAGMA quick_check stays <0.1ms even after thousands of plans)
-        # by offloading replay_snapshot into a 0600 sidecar JSON file under state_dir/decisions/.
+        # Keep bulky audit details out of the pages scanned by SQLite quick_check.
         replay_snap = sanitized.get("replay_snapshot")
         db_record = dict(sanitized)
         if replay_snap is not None:
-            snap_encoded = canonical_json(replay_snap)
+            from ..security import atomic_write_text
+            audit = {k: db_record.pop(k) for k in list(db_record)
+                     if k == "stage_decisions" or k.startswith("council_")}
+            snap_encoded = canonical_json({"snapshot": replay_snap, "audit": audit})
+            db_record["snapshot_format"] = 2
             assert_no_secret_literals(snap_encoded, context=f"decision_snapshot:{rec_id}")
             if self._decisions_dir is None or not self._decisions_dir.is_dir():
                 self._decisions_dir = ensure_secure_dir(self.state_dir / "decisions", mode=0o700)
             snap_path = self._decisions_dir / f"{rec_id}.snapshot.json"
-            snap_path.write_text(snap_encoded, encoding="utf-8")
+            atomic_write_text(snap_path, snap_encoded, check_secrets=False)
             db_record.pop("replay_snapshot", None)
             db_record["replay_snapshot_ref"] = snap_path.name
 
@@ -1376,7 +1431,20 @@ class StateDB:
         ref = rec.get("replay_snapshot_ref")
         if ref and "replay_snapshot" not in rec:
             snap_path = self.state_dir / "decisions" / str(ref)
-            if snap_path.is_file():
+            if rec.get("snapshot_format") == 2:
+                try:
+                    data = json.loads(snap_path.read_text(encoding="utf-8"))
+                    audit = data["audit"]
+                    if not isinstance(audit, dict) or not isinstance(data["snapshot"], dict) or any(
+                        k != "stage_decisions" and not k.startswith("council_") for k in audit
+                    ):
+                        raise ValueError("invalid audit")
+                    rec.update(audit)
+                    rec["replay_snapshot"] = data["snapshot"]
+                    rec.pop("snapshot_format")
+                except (OSError, ValueError, TypeError, KeyError) as exc:
+                    raise StateStoreUnavailableError("Invalid decision snapshot") from exc
+            elif snap_path.is_file():
                 try:
                     rec["replay_snapshot"] = json.loads(snap_path.read_text(encoding="utf-8"))
                 except (OSError, ValueError):
@@ -1535,3 +1603,107 @@ class StateDB:
                 "UPDATE plan_confirmations SET result_json = ?, updated_at = ? WHERE plan_id = ?",
                 (encoded, now_utc_iso(), plan_id),
             )
+
+    # ------------------------------------------------------------------
+    # 11. Version-Isolated Domain & Seat Capability Evaluations (Ch. 6.2/6.4)
+    # ------------------------------------------------------------------
+    def upsert_seat_capability_evaluation(
+        self,
+        *,
+        model_version: str,
+        harness: str,
+        task_category: str,
+        seat_role: str,
+        sample_count: int,
+        last_evaluated_at: str | None = None,
+        mean_score: float | None = None,
+        score_lower: float | None = None,
+        score_upper: float | None = None,
+        subscores: Mapping[str, float] | None = None,
+        critical_errors: int = 0,
+        evidence_source: str = "blind_eval",
+    ) -> None:
+        if seat_role not in {"analyst", "adjudicator"}:
+            raise ValueError(f"Invalid seat_role: {seat_role!r}")
+        if int(sample_count) < 0:
+            raise ValueError("sample_count must be >= 0")
+        # Never store fabricated numeric scores when sample_count == 0
+        eff_samples = int(sample_count)
+        eff_mean = float(mean_score) if (eff_samples > 0 and mean_score is not None) else None
+        eff_low = float(score_lower) if (eff_samples > 0 and score_lower is not None) else None
+        eff_high = float(score_upper) if (eff_samples > 0 and score_upper is not None) else None
+        eff_subs = {str(k): float(v) for k, v in (subscores or {}).items()} if eff_samples > 0 else {}
+        ts = now_utc_iso()
+        with self.write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO seat_capability_evaluations (
+                    model_version, harness, task_category, seat_role,
+                    sample_count, last_evaluated_at, mean_score, score_lower, score_upper,
+                    subscores_json, critical_errors, evidence_source, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(model_version, harness, task_category, seat_role) DO UPDATE SET
+                    sample_count = excluded.sample_count,
+                    last_evaluated_at = excluded.last_evaluated_at,
+                    mean_score = excluded.mean_score,
+                    score_lower = excluded.score_lower,
+                    score_upper = excluded.score_upper,
+                    subscores_json = excluded.subscores_json,
+                    critical_errors = excluded.critical_errors,
+                    evidence_source = excluded.evidence_source,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    str(model_version).strip(),
+                    str(harness).strip(),
+                    str(task_category).strip(),
+                    seat_role,
+                    eff_samples,
+                    last_evaluated_at,
+                    eff_mean,
+                    eff_low,
+                    eff_high,
+                    canonical_json(eff_subs),
+                    max(0, int(critical_errors)),
+                    str(evidence_source).strip() or "blind_eval",
+                    ts,
+                ),
+            )
+
+    def list_seat_capability_evaluations(
+        self,
+        *,
+        model_version: str | None = None,
+        harness: str | None = None,
+        task_category: str | None = None,
+        seat_role: str | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if model_version is not None:
+            clauses.append("model_version = ?")
+            params.append(model_version)
+        if harness is not None:
+            clauses.append("harness = ?")
+            params.append(harness)
+        if task_category is not None:
+            clauses.append("task_category = ?")
+            params.append(task_category)
+        if seat_role is not None:
+            clauses.append("seat_role = ?")
+            params.append(seat_role)
+        sql = "SELECT * FROM seat_capability_evaluations"
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY model_version ASC, harness ASC, task_category ASC, seat_role ASC"
+        with self.read_conn() as conn:
+            rows = conn.execute(sql, tuple(params)).fetchall()
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            d = dict(row)
+            try:
+                d["subscores"] = json.loads(d.pop("subscores_json", "{}") or "{}")
+            except ValueError:
+                d["subscores"] = {}
+            out.append(d)
+        return out

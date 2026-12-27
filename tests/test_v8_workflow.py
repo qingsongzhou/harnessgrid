@@ -26,7 +26,7 @@ class WorkflowCardTest(IsolatedEnvTestCase):
         self.work = root / "work"
         self.work.mkdir()
         path = root / "config.toml"
-        path.write_text("version = 1\n[routing]\nauto_discover_harnesses = false\n")
+        path.write_text('version = 1\n[routing]\nauto_discover_harnesses = false\ncouncil_roster_policy = "legacy"\n')
         cfg = load_config(path)
         db = StateDB(root / "state")
         self.calls = []
@@ -91,7 +91,7 @@ class WorkflowCardTest(IsolatedEnvTestCase):
         skipped = self.chat(view, "edit", pinned_routes={"analyst_c":"__skip__"})
         self.assertIn("analyst_c · 跳过", skipped["user_message"])
         restored = self.chat(skipped, "edit", pinned_routes={"analyst_c":self.ids[0]})
-        self.assertIn("analyst_c · " + self.ids[0], restored["user_message"])
+        self.assertIn("analyst_c · one（subscription_quota）", restored["user_message"])
         self.assertFalse(self.calls)
         result = self.chat(restored, "confirm")
         self.assertIn("task_id", result, result)
@@ -521,7 +521,7 @@ class WorkflowCardTest(IsolatedEnvTestCase):
             work = root / "work"
             work.mkdir()
             cfg_path = root / "config.toml"
-            cfg_path.write_text("version = 1\n[routing]\nauto_discover_harnesses = false\n")
+            cfg_path.write_text('version = 1\n[routing]\nauto_discover_harnesses = false\ncouncil_roster_policy = "legacy"\n')
             cfg = load_config(cfg_path)
             db = StateDB(root / "state")
             primary_a = RouteSpec("local", "mock", "acc_a", "xai", "bad-model-a", cost_mode=CostMode.SUBSCRIPTION_QUOTA,
@@ -628,7 +628,7 @@ class WorkflowCardTest(IsolatedEnvTestCase):
             work = root / "work"
             work.mkdir()
             cfg_path = root / "config.toml"
-            cfg_path.write_text("version = 1\n[routing]\nauto_discover_harnesses = false\n")
+            cfg_path.write_text('version = 1\n[routing]\nauto_discover_harnesses = false\ncouncil_roster_policy = "legacy"\n')
             cfg = load_config(cfg_path)
             db = StateDB(root / "state")
             route = RouteSpec("local", "mock", "acc_a", "openai", "m1", cost_mode=CostMode.SUBSCRIPTION_QUOTA,

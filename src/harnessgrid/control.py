@@ -18,7 +18,15 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from . import __version__
-from .config import ConfigError, GridConfig, VALID_QUOTA_TIERS, default_config_path, load_config, parse_config_mapping
+from .config import (
+    ConfigError,
+    GridConfig,
+    VALID_COUNCIL_ROSTER_POLICIES,
+    VALID_QUOTA_TIERS,
+    default_config_path,
+    load_config,
+    parse_config_mapping,
+)
 from .contracts import CostMode, HarnessRequest, ModelTier, QuotaTier, StageRequirement
 from .router.discovery import (
     DEFAULT_HARNESS_MODELS,
@@ -44,6 +52,8 @@ WHITELIST_PATCH_KEYS = frozenset(
         "prefer_subscription_over_metered",
         "enforce_cross_family_review",
         "preferred_families",
+        "council_roster_policy",
+        "council_offline_compare",
         "account_enabled",
         "account_models",
         "account_quota_overrides",
@@ -232,6 +242,22 @@ class SurgicalTomlPatcher:
                         return {"ok": False, "error": "invalid_type:preferred_families"}
                     patched_text = _patch_section_key(
                         patched_text, "routing", "preferred_families", _toml_literal(val)
+                    )
+
+                if "council_roster_policy" in patch:
+                    val = patch["council_roster_policy"]
+                    if not isinstance(val, str) or val not in VALID_COUNCIL_ROSTER_POLICIES:
+                        return {"ok": False, "error": "invalid_type:council_roster_policy"}
+                    patched_text = _patch_section_key(
+                        patched_text, "routing", "council_roster_policy", _toml_literal(val)
+                    )
+
+                if "council_offline_compare" in patch:
+                    val = patch["council_offline_compare"]
+                    if not isinstance(val, bool):
+                        return {"ok": False, "error": "invalid_type:council_offline_compare"}
+                    patched_text = _patch_section_key(
+                        patched_text, "routing", "council_offline_compare", _toml_literal(val)
                     )
 
                 if "account_enabled" in patch:
@@ -682,7 +708,9 @@ class ControlService:
         all_events = [ev for ev in events if int(ev["seq"]) > int(after_seq)]
         sliced = all_events[:limit]
         next_seq = int(sliced[-1]["seq"]) if sliced else int(after_seq)
+        timing_info = timings(task, events)
         progress = self.council_progress(task, events)
+        execution_summary = self.build_execution_summary(task, events, progress, timing_info)
         chat_notify = self.reconcile_chat_notification(
             task_id=task_id,
             plan_id=plan_id,
@@ -701,11 +729,13 @@ class ControlService:
                 "playbook_id": task["playbook_id"],
                 "status": task["status"],
                 "events": sliced,
-                "timings": timings(task, events),
+                "timings": timing_info,
                 "next_seq": next_seq,
                 "has_more": len(all_events) > limit,
                 "artifacts_manifest": self._artifacts_manifest(task_id),
                 "council_progress": progress,
+                "execution_summary": execution_summary,
+                "blocker": self.build_blocker_summary(task_id, task["status"], events),
                 "chat_notify": chat_notify,
             }
         )
@@ -780,6 +810,341 @@ class ControlService:
                          or (planned[seat] and routes.get(seat) and routes[seat] != planned[seat])],
             "next_wakeup_at": task.get("next_wakeup_at"),
             "summary": summary,
+        }
+
+    def build_blocker_summary(
+        self,
+        task_id: str,
+        status: str,
+        all_events: list[dict[str, Any]],
+    ) -> dict[str, Any] | None:
+        """Extract concise failure/pause diagnostics so chat hosts can report why a task blocked."""
+        if status not in {"failed", "waiting_quota"}:
+            return None
+        stage_id: str | None = None
+        code: str | None = None
+        user_message: str | None = None
+        for ev in reversed(all_events):
+            ev_type = ev.get("event_type")
+            if ev_type not in {
+                "stage_failed", "stage_timeout", "task_failed_closed", "waiting_quota",
+                "task_waiting_quota", "route_failover", "task_failed",
+            }:
+                continue
+            detail = ev.get("tech_detail") or {}
+            event_code = detail.get("code")
+            if ev_type in {"waiting_quota", "task_waiting_quota"}:
+                event_code = event_code or "waiting_quota"
+            if ev_type == "task_failed" and detail.get("failed_stages"):
+                event_code = event_code or "quorum_insufficient"
+            if not user_message:
+                user_message = str(ev.get("user_message") or "").strip() or None
+            stage_id = stage_id or ev.get("stage_id")
+            if code is None and event_code:
+                code = str(event_code)
+            if stage_id and code:
+                break
+        if not user_message and all_events:
+            last = all_events[-1]
+            stage_id = stage_id or last.get("stage_id")
+            user_message = str(last.get("user_message") or "").strip() or None
+            tech = last.get("tech_detail")
+            if not code and isinstance(tech, Mapping) and tech.get("code"):
+                code = str(tech["code"])
+
+        detail_excerpt: str | None = None
+        run_dir = self.engine.runs_dir / task_id
+        candidates: list[Path] = []
+        if stage_id:
+            candidates.append(run_dir / "stages" / f"{stage_id}.rejected.md")
+        stages_dir = run_dir / "stages"
+        if stages_dir.is_dir():
+            candidates.extend(sorted(stages_dir.glob("*.rejected.md")))
+        candidates.append(run_dir / "stage_errors.log")
+        for path in candidates:
+            if path.is_file():
+                try:
+                    raw = path.read_text(encoding="utf-8", errors="replace").strip()
+                except OSError:
+                    continue
+                if raw:
+                    detail_excerpt = sanitize_text(raw)[-1500:]
+                    break
+
+        code_lc = (code or "").lower()
+        if status == "waiting_quota":
+            suggested_actions = [
+                "查看额度重置时间，等待额度恢复后继续执行。",
+                "如需立即执行，可重新配置并改选其他可用订阅渠道。",
+            ]
+            suggested_actions_en = [
+                "Check the quota reset time and resume once quota is available.",
+                "Reconfigure with another available subscription channel to start sooner.",
+            ]
+        elif any(k in code_lc for k in ("quota", "rate_limit", "429", "cooldown", "all_routes_exhausted")):
+            suggested_actions = [
+                "检查订阅渠道的可用额度，恢复后从断点继续，或改选其他可用订阅渠道。",
+            ]
+            suggested_actions_en = [
+                "Check subscription quota, then resume when quota is available or select another channel.",
+            ]
+        elif "timeout" in code_lc or "deadline" in code_lc:
+            suggested_actions = [
+                "查看超时环节日志，确认卡住的位置。可缩小任务范围或换用响应更快的模型后重试。",
+            ]
+            suggested_actions_en = [
+                "Check the timed-out stage logs, then retry with a smaller scope or faster model.",
+            ]
+        elif any(k in code_lc for k in ("worker_lost", "worker_error", "interrupt")):
+            suggested_actions = [
+                "检查目标工作区与最后一次调用日志，确认无残留冲突后从断点恢复。",
+            ]
+            suggested_actions_en = ["Inspect the workspace and last run log, then resume from the checkpoint."]
+        elif any(k in code_lc for k in ("quorum", "invalid", "empty", "preamble")):
+            suggested_actions = [
+                "查看缺席或无效席位的错误详情（stage_errors.log）。",
+                "重新配置并更换异常席位模型，或调整并行评审人数后重试。",
+            ]
+            suggested_actions_en = [
+                "Check stage_errors.log for missing or invalid reviews.",
+                "Replace the affected model or adjust the review seats, then retry.",
+            ]
+        elif any(k in code_lc for k in ("gate", "check", "repair", "verify", "fail_closed")):
+            suggested_actions = [
+                "查看 stage_errors.log 与失败的验证输出，确认具体报错原因。",
+                "修正问题或调整验证命令后重新执行。",
+            ]
+            suggested_actions_en = [
+                "Check stage_errors.log and the failed verification output.",
+                "Fix the issue or adjust the verification command, then rerun.",
+            ]
+        else:
+            suggested_actions = [
+                "查看失败环节详情与 stage_errors.log 确认原因。",
+                "重新配置模型或从断点恢复执行。",
+            ]
+            suggested_actions_en = [
+                "Check the failed stage details and stage_errors.log.",
+                "Reconfigure the model or resume from the checkpoint.",
+            ]
+        return {
+            "status": status,
+            "stage_id": stage_id,
+            "code": code,
+            "user_message": sanitize_text(user_message) if user_message else None,
+            "detail_excerpt": detail_excerpt,
+            "suggested_actions": suggested_actions,
+            "suggested_actions_en": suggested_actions_en,
+        }
+
+    @staticmethod
+    def _workflow_mode_label(mode: str, parallel: bool = False) -> tuple[str, str]:
+        if mode == "council":
+            return ("并行决策", "Council")
+        if mode == "relay":
+            return ("接力实现", "Relay")
+        if mode == "custom":
+            return ("自定义并行", "Custom Parallel") if parallel else ("自定义串行", "Custom Sequential")
+        return (mode, mode)
+
+    def build_execution_summary(
+        self,
+        task: Mapping[str, Any],
+        events: Sequence[Mapping[str, Any]],
+        progress: Mapping[str, Any] | None,
+        timing_info: Mapping[str, Any] | None,
+    ) -> dict[str, Any]:
+        """Build structured summary of final workflow, per-stage models/timings, and deviations from preset."""
+        task_id = str(task.get("task_id") or "")
+        playbook_id = str(task.get("playbook_id") or "")
+        plan_id = "pln_" + task_id.removeprefix("tsk_") if task_id.startswith("tsk_") else ""
+        plan_rec = self.load_plan(plan_id) if plan_id else None
+        actual_wf = {}
+        run_plan_path = self.engine.runs_dir / task_id / "plan.json"
+        workflow_paths = [run_plan_path]
+        if plan_rec:
+            workflow_paths.append(self.engine.runs_dir / "_plans" / f"{plan_id}.launch.json")
+        for path in workflow_paths:
+            try:
+                record = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(record, Mapping) and isinstance(record.get("workflow"), Mapping):
+                actual_wf = record["workflow"]
+                break
+        if not actual_wf and isinstance((plan_rec or {}).get("workflow"), Mapping):
+            actual_wf = plan_rec["workflow"]
+        actual_mode = str(
+            actual_wf.get("workflow_mode")
+            or (plan_rec or {}).get("workflow_mode")
+            or ("council" if playbook_id == "council_decision" else "relay")
+        )
+        actual_parallel = bool(actual_wf.get("parallel", actual_mode == "council"))
+        wf_label_zh, wf_label_en = self._workflow_mode_label(actual_mode, actual_parallel)
+        wf_title = str(actual_wf.get("workflow_title") or "").strip() or None
+
+        prog = progress or {}
+        roster = prog.get("roster") or []
+        roster_by_id = {str(r.get("stage_id")): r for r in roster if isinstance(r, Mapping) and r.get("stage_id")}
+        assignments = prog.get("assignments") or {}
+        subscriptions = prog.get("subscriptions") or {}
+        seats = prog.get("seats") or []
+        switched = set(prog.get("switched") or [])
+
+        timings_map = timing_info or {}
+        stages_ms = timings_map.get("stages_ms") if isinstance(timings_map.get("stages_ms"), Mapping) else {}
+        stage_exec_ms = (
+            timings_map.get("stage_execution_ms")
+            if isinstance(timings_map.get("stage_execution_ms"), Mapping)
+            else {}
+        )
+
+        # Match failover reasons to the route that actually started.
+        failover_reasons: dict[str, str] = {}
+        route_reasons: dict[tuple[str, str], str] = {}
+        for ev in events:
+            sid = ev.get("stage_id")
+            if not sid:
+                continue
+            detail = ev.get("tech_detail") or {}
+            if ev.get("event_type") == "route_failover" and detail.get("next_route") and detail.get("code"):
+                route_reasons[sid, detail["next_route"]] = detail["code"]
+            elif ev.get("event_type") == "stage_started":
+                reason = detail.get("reason") or route_reasons.pop((sid, detail.get("route_id")), None)
+                if reason:
+                    failover_reasons[sid] = reason
+
+        stages_out: list[dict[str, Any]] = []
+        active_stage_ids: list[str] = []
+        for seat in seats:
+            sid = str(seat.get("stage_id") or "")
+            if not sid:
+                continue
+            active_stage_ids.append(sid)
+            r = roster_by_id.get(sid) or {}
+            a = assignments.get(sid) if isinstance(assignments, Mapping) else None
+            a = a if isinstance(a, Mapping) else {}
+            dur = stage_exec_ms.get(sid)
+            if dur is None:
+                dur = stages_ms.get(sid)
+            stages_out.append(
+                {
+                    "stage_id": sid,
+                    "title": r.get("title") or sid,
+                    "state": seat.get("state", "pending"),
+                    "planned_route_id": r.get("route_id"),
+                    "planned_model": r.get("model"),
+                    "planned_channel": r.get("channel_label") or r.get("harness"),
+                    "final_model": a.get("model") or r.get("model"),
+                    "observed": bool(a.get("observed", False)),
+                    "channel": a.get("channel") or r.get("channel_label") or r.get("harness"),
+                    "subscription": subscriptions.get(sid) if isinstance(subscriptions, Mapping) else None,
+                    "priority": a.get("priority"),
+                    "cost_mode": a.get("cost_mode") or r.get("cost_mode"),
+                    "switched": sid in switched,
+                    "duration_ms": dur,
+                }
+            )
+
+        changes: list[dict[str, Any]] = []
+        preset = (plan_rec or {}).get("preset_snapshot")
+        if isinstance(preset, Mapping):
+            preset_mode = str(preset.get("workflow_mode") or "")
+            preset_parallel = bool(preset.get("parallel", preset_mode == "council"))
+            if preset_mode and (preset_mode != actual_mode or (actual_mode == "custom" and preset_parallel != actual_parallel)):
+                p_zh, p_en = self._workflow_mode_label(preset_mode, preset_parallel)
+                changes.append(
+                    {
+                        "kind": "workflow_mode",
+                        "from": preset_mode,
+                        "to": actual_mode,
+                        "summary_zh": f"流程模式由「{p_zh}」调整为「{wf_label_zh}」",
+                        "summary_en": f"Workflow changed from {p_en} to {wf_label_en}",
+                    }
+                )
+            preset_stages = [s for s in (preset.get("stages") or []) if isinstance(s, Mapping)]
+            preset_active = {str(s["stage_id"]): s for s in preset_stages if s.get("stage_id") and not s.get("skipped")}
+            actual_active_set = set(active_stage_ids)
+            if roster:
+                for sid, ps in preset_active.items():
+                    if sid not in actual_active_set:
+                        changes.append(
+                            {
+                                "kind": "stage_removed",
+                                "stage_id": sid,
+                                "summary_zh": f"移除/跳过预设环节「{ps.get('title') or sid}」",
+                                "summary_en": f"Removed/skipped preset stage {ps.get('title') or sid}",
+                            }
+                        )
+                for st in stages_out:
+                    sid = st["stage_id"]
+                    if sid not in preset_active:
+                        changes.append(
+                            {
+                                "kind": "stage_added",
+                                "stage_id": sid,
+                                "summary_zh": f"新增环节「{st['title']}」（{st['planned_model'] or st['final_model'] or '未指定'}）",
+                                "summary_en": f"Added stage {st['title']} ({st['planned_model'] or st['final_model'] or 'unspecified'})",
+                            }
+                        )
+                    else:
+                        ps = preset_active[sid]
+                        p_route = ps.get("route_id")
+                        c_route = st.get("planned_route_id")
+                        if p_route and c_route and p_route != c_route:
+                            p_model = ps.get("model") or p_route
+                            c_model = st.get("planned_model") or c_route
+                            changes.append(
+                                {
+                                    "kind": "user_model_override",
+                                    "stage_id": sid,
+                                    "from_route": p_route,
+                                    "to_route": c_route,
+                                    "from_model": p_model,
+                                    "to_model": c_model,
+                                    "summary_zh": f"环节「{st['title']}」确认前由预设 {p_model} 改选为 {c_model}",
+                                    "summary_en": f"Stage {st['title']} changed before launch from {p_model} to {c_model}",
+                                }
+                            )
+
+        for st in stages_out:
+            if st["switched"]:
+                sid = st["stage_id"]
+                prio = st.get("priority")
+                reason = failover_reasons.get(sid)
+                from_m = st.get("planned_model") or "原主选"
+                to_m = st.get("final_model") or "替补模型"
+                prio_zh = f"第 {int(prio)} 替补" if isinstance(prio, int) and prio > 0 else "替补"
+                prio_en = f"backup #{int(prio)}" if isinstance(prio, int) and prio > 0 else "backup"
+                reason_zh = f"（原因：{reason}）" if reason else ""
+                reason_en = f" ({reason})" if reason else ""
+                changes.append(
+                    {
+                        "kind": "runtime_failover",
+                        "stage_id": sid,
+                        "priority": prio,
+                        "from_model": from_m,
+                        "to_model": to_m,
+                        "channel": st.get("channel"),
+                        "subscription": st.get("subscription"),
+                        "reason": reason,
+                        "summary_zh": f"环节「{st['title']}」执行中由 {from_m} 切换至{prio_zh} {to_m}{reason_zh}",
+                        "summary_en": f"Stage {st['title']} failed over from {from_m} to {prio_en} {to_m}{reason_en}",
+                    }
+                )
+
+        return {
+            "workflow_mode": actual_mode,
+            "workflow_label_zh": wf_label_zh,
+            "workflow_label_en": wf_label_en,
+            "workflow_title": wf_title,
+            "playbook_id": playbook_id,
+            "parallel": actual_parallel,
+            "total_ms": timings_map.get("total_ms"),
+            "stages": stages_out,
+            "preset_available": isinstance(preset, Mapping),
+            "changes_from_preset": changes,
+            "has_changes": bool(changes),
         }
 
     def read_artifact(
@@ -1067,6 +1432,8 @@ class ControlService:
                 "prefer_subscription_over_metered": self.config.routing.prefer_subscription_over_metered,
                 "enforce_cross_family_review": self.config.routing.enforce_cross_family_review,
                 "preferred_families": list(self.config.routing.preferred_families),
+                "council_roster_policy": self.config.routing.council_roster_policy,
+                "council_offline_compare": self.config.routing.council_offline_compare,
             },
             "accounts": {
                 acc_id: {
@@ -1129,6 +1496,9 @@ class ControlService:
         host_profile_hint: str | None = None,
         now_dt: datetime | None = None,
         persist_decision: bool = True,
+        council_policy_override: str | None = None,
+        provided_inputs: Mapping[str, Any] | None = None,
+        preset_snapshot: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Compute upfront collaboration roster & persist a pre-flight plan (0 tokens, 0 external CLI/HTTP calls)."""
         from .workflow.planner import (
@@ -1239,6 +1609,7 @@ class ControlService:
                     pinned_routes[stage.stage_id] = matches[0].route_id
 
         stage_decisions: dict[str, SelectionDecision] = {}
+        council_meta: dict[str, Any] = {}
         roster = self.engine._build_execution_roster(
             playbook,
             pinned_routes=dict(pinned_routes or {}),
@@ -1248,6 +1619,10 @@ class ControlService:
             now_dt=ref_dt,
             decision_collector=stage_decisions,
             routing_snapshot=routing_snap,
+            goal=goal,
+            council_policy_override=council_policy_override,
+            provided_inputs=provided_inputs,
+            council_meta_out=council_meta,
         )
         full_relay_roster: list[dict[str, Any]] = []
         if full_relay_playbook is not None:
@@ -1307,9 +1682,27 @@ class ControlService:
             for r in synced
             if r.usable
         ]
+        # An offline alternative must not impose its execution gates on the active roster.
+        council_dossier = council_meta.get("dossier") if council_meta.get("policy") == "adjudicator_first" else None
+        council_comparison = council_meta.get("comparison")
+        if council_dossier and recommendation and recommendation.get("mode") == "council" and not recommendation.get("conflict_detected"):
+            ta = council_dossier.get("task_analysis") or {}
+            d_res = council_dossier.get("d_reservation") or {}
+            c_gate = council_dossier.get("c_gate") or {}
+            recommendation = {
+                **recommendation,
+                "summary_zh": (
+                    f"智能推荐：并行决策 · {ta.get('primary_label_zh', '多视角评审')} "
+                    f"（{ta.get('final_level', 'L1')}；"
+                    f"先预留 D={d_res.get('model') or '待选'}，C={'开启' if c_gate.get('enabled') else '关闭'}）"
+                ),
+            }
+            if ta.get("single_route_hint"):
+                recommendation["single_route_hint"] = ta["single_route_hint"]
+
         explicit_pins = dict(pinned_routes or {})
         enriched_roster: list[dict[str, Any]] = []
-        risk_notices: list[str] = []
+        risk_notices: list[str] = list(council_meta.get("risk_notices") or [])
         if recommendation and recommendation.get("conflict_detected") and recommendation.get("conflict_reason"):
             risk_notices.append(str(recommendation["conflict_reason"]))
         elif recommendation and recommendation.get("fallback_to_manual"):
@@ -1374,7 +1767,11 @@ class ControlService:
                     "has_design_context": bool(design_context),
                     "check_command": list(check_command) if check_command else None,
                     "pinned_routes": dict(pinned_routes or {}),
-                    "host_mode_hint": host_mode_hint,
+                    "host_mode_hint": (
+                        (host_mode_hint or "council")
+                        if (wf_mode == "council" or playbook_id == "council_decision")
+                        else host_mode_hint
+                    ),
                     "host_profile_hint": host_profile_hint,
                     "skip_c": any(r.get("stage_id") == "analyst_c" and r.get("skipped") for r in roster),
                 },
@@ -1387,6 +1784,8 @@ class ControlService:
                         "enforce_cross_family_review": self.config.routing.enforce_cross_family_review,
                         "auto_discover_harnesses": False,
                         "preferred_families": list(self.config.routing.preferred_families),
+                        "council_roster_policy": council_policy_override or self.config.routing.council_roster_policy,
+                        "council_offline_compare": self.config.routing.council_offline_compare,
                         "role_chains": {k: list(v) for k, v in self.config.routing.role_chains.items()},
                         "council_chains": {k: list(v) for k, v in self.config.routing.council_chains.items()},
                     },
@@ -1428,10 +1827,17 @@ class ControlService:
                 ],
                 "pool_states": pool_states,
                 "cooldowns": cooldowns_snap,
+                "scoreboard": list((routing_snap.get("scoreboard_stats") or {}).items()),
+                "seat_evaluations": list((routing_snap.get("seat_evaluations") or {}).values()),
+                "provided_inputs": dict(provided_inputs or {}),
             }
             decision_record = {
                 "record_id": decision_record_id,
-                "rule_version": f"{PLANNER_RULE_VERSION}+{SELECTOR_RULE_VERSION}",
+                "rule_version": (
+                    f"{PLANNER_RULE_VERSION}+{SELECTOR_RULE_VERSION}+{council_dossier['scheduler_version']}+{council_dossier['taxonomy_version']}"
+                    if council_dossier
+                    else f"{PLANNER_RULE_VERSION}+{SELECTOR_RULE_VERSION}"
+                ),
                 "plan_id": plan_id,
                 "task_id": task_id,
                 "plan_revision": plan_revision,
@@ -1452,6 +1858,19 @@ class ControlService:
                 "confidence_score": (recommendation or {}).get("confidence_score", 1.0),
                 "fallback_to_manual": bool((recommendation or {}).get("fallback_to_manual", False)),
                 "stage_decisions": {sid: d.to_audit_dict() for sid, d in stage_decisions.items()},
+                **(
+                    {
+                        "council_task_analysis": council_dossier.get("task_analysis"),
+                        "council_d_reservation": council_dossier.get("d_reservation"),
+                        "council_ab_allocation": council_dossier.get("ab_allocation"),
+                        "council_c_gate": council_dossier.get("c_gate"),
+                        "council_pin_conflicts": council_dossier.get("pin_conflicts"),
+                        "council_correlation_warnings": council_dossier.get("correlation_warnings"),
+                        "council_comparison": council_comparison,
+                    }
+                    if council_dossier
+                    else {}
+                ),
                 "user_overrides": {},
                 "runtime_failovers": [],
                 "replay_snapshot": replay_snapshot,
@@ -1461,6 +1880,26 @@ class ControlService:
 
         plans_dir = self.engine.runs_dir / "_plans"
         plans_dir.mkdir(parents=True, exist_ok=True)
+        resolved_preset = (
+            dict(preset_snapshot)
+            if isinstance(preset_snapshot, Mapping)
+            else {
+                "workflow_mode": eff_mode,
+                "playbook_id": playbook_id,
+                "parallel": bool((effective_workflow or {}).get("parallel", eff_mode == "council")),
+                "stages": [
+                    {
+                        "stage_id": r["stage_id"],
+                        "title": r.get("title"),
+                        "route_id": r.get("route_id"),
+                        "model": r.get("model"),
+                        "channel_label": r.get("channel_label"),
+                        "skipped": bool(r.get("skipped")),
+                    }
+                    for r in enriched_roster
+                ],
+            }
+        )
         plan_record = {
             "workflow": effective_workflow,
             "workflow_mode": eff_mode,
@@ -1477,7 +1916,10 @@ class ControlService:
             "pinned_routes": dict(pinned_routes or {}),
             "check_command": list(check_command) if check_command else None,
             "roster": enriched_roster,
+            "preset_snapshot": resolved_preset,
             "recommendation": recommendation,
+            "council_dossier": council_dossier,
+            "council_comparison": council_comparison,
             "risk_notices": list(dict.fromkeys(risk_notices)),
             "decision_record_id": decision_record_id,
             "available_route_ids": [m["route_id"] for m in available_models],
@@ -1510,6 +1952,8 @@ class ControlService:
                 "roster": enriched_roster,
                 "full_relay_roster": full_relay_roster,
                 "recommendation": recommendation,
+                "council_dossier": council_dossier,
+                "council_comparison": council_comparison,
                 "risk_notices": list(dict.fromkeys(risk_notices)),
                 "available_models": available_models,
                 "config_etag": self.patcher.compute_etag(),
@@ -1581,6 +2025,30 @@ class ControlService:
             target_playbook = "code_strict" if source.get("check_command") else "app_builder"
 
         next_rev = int(source.get("plan_revision", 1)) + 1
+        preserved_preset = source.get("preset_snapshot")
+        if not isinstance(preserved_preset, Mapping):
+            src_mode = str(
+                source.get("workflow_mode")
+                or ("council" if source.get("playbook_id") == "council_decision" else "relay")
+            )
+            src_wf = source.get("workflow") if isinstance(source.get("workflow"), Mapping) else {}
+            preserved_preset = {
+                "workflow_mode": src_mode,
+                "playbook_id": source.get("playbook_id"),
+                "parallel": bool(src_wf.get("parallel", src_mode == "council")),
+                "stages": [
+                    {
+                        "stage_id": r["stage_id"],
+                        "title": r.get("title"),
+                        "route_id": r.get("route_id"),
+                        "model": r.get("model"),
+                        "channel_label": r.get("channel_label"),
+                        "skipped": bool(r.get("skipped")),
+                    }
+                    for r in (source.get("roster") or [])
+                    if isinstance(r, Mapping) and r.get("stage_id")
+                ],
+            }
         return self.plan_task(
             goal=str(goal) if goal is not None else str(source["goal"]),
             workspace_path=str(source["workspace_path"]),
@@ -1594,6 +2062,7 @@ class ControlService:
             plan_revision=next_rev,
             host_profile_hint=host_profile_hint,
             now_dt=now_dt,
+            preset_snapshot=preserved_preset,
         )
 
     def validate_plan_confirmation(
@@ -1715,6 +2184,13 @@ class ControlService:
                     and plan["playbook_id"] == "council_decision"):
                 primary_routes[stage_id] = primary
                 continue
+            if not primary or primary == "unavailable":
+                raise ValueError(f"Unmet capability or missing model for {stage_id}.")
+            # Block launch if an unresolved hard pin conflict remains on this exact pinned route
+            dossier = plan.get("council_dossier") or {}
+            for conflict in dossier.get("pin_conflicts") or ():
+                if conflict.get("stage_id") == stage_id and conflict.get("route_id") == primary:
+                    raise ValueError(f"Conflicting pin on {stage_id} ({conflict.get('code')}): adjust model before starting.")
             chain = backups.get(stage_id, [
                 route for route in seat.get("fallback_route_ids", []) if route != primary
             ])
@@ -1734,6 +2210,12 @@ class ControlService:
                 raise ValueError(f"Select currently available routes for {stage_id}.")
             primary_routes[stage_id] = primary
             confirmed[stage_id] = ordered_ids
+        if plan.get("council_dossier"):
+            models = [routes[rid].model for sid, rid in primary_routes.items()
+                      if sid in {"analyst_a", "analyst_b", "analyst_c", "decision"}
+                      and rid != SKIP_ROUTE_SENTINEL]
+            if len(models) != len(set(models)):
+                raise ValueError("Independent council seats require distinct models.")
         return primary_routes, confirmed
 
     def sync_channel_models(self, *, account_id: str) -> dict[str, Any]:

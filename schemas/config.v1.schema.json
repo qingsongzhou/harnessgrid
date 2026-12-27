@@ -26,7 +26,13 @@
         "enforce_cross_family_review": { "type": "boolean", "default": true },
         "auto_discover_harnesses": { "type": "boolean", "default": true },
         "preferred_families": { "type": "array", "items": { "type": "string" } },
-        "on_all_routes_exhausted": { "type": "string", "enum": ["fail", "wait_reset"], "default": "wait_reset" }
+        "on_all_routes_exhausted": { "type": "string", "enum": ["fail", "wait_reset"], "default": "wait_reset" },
+        "council_roster_policy": {
+          "type": "string",
+          "enum": ["adjudicator_first", "preview_only_compare", "legacy"],
+          "default": "adjudicator_first"
+        },
+        "council_offline_compare": { "type": "boolean", "default": false }
       },
       "additionalProperties": false
     },

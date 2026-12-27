@@ -40,7 +40,7 @@
         "properties": {
           "title": {"type": "string"},
           "stage_id": { "type": "string" },
-          "role_type": { "type": "string", "enum": ["architect", "implementer", "verifier", "deterministic_gate"] },
+          "role_type": { "type": "string", "enum": ["architect", "implementer", "verifier", "adjudicator", "deterministic_gate"] },
           "write_mode": { "type": "string", "enum": ["read_only", "sandbox_write"] },
           "required_capabilities": { "type": "array", "items": { "type": "string" } },
           "preferred_tier": { "type": "string", "enum": ["flagship", "balanced", "economy_fast"] },

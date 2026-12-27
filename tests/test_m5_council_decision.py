@@ -114,7 +114,7 @@ class TestCouncilDecision(IsolatedEnvTestCase):
                 return HarnessResponse(0, "Evidence supports option A. Risk is bounded by the rollback plan.",
                                        "", req.route.model)
 
-            engine = WorkflowEngine(GridConfig(routing=RoutingConfig(early_synthesis=True)), db,
+            engine = WorkflowEngine(GridConfig(routing=RoutingConfig(early_synthesis=True, council_roster_policy="legacy")), db,
                                     adapters={"mock": MockHarnessAdapter(handler)})
             result = engine.run_task(goal="choose", workspace_path=root, playbook_id="council_decision")
             key = result["task_id"]
@@ -144,7 +144,7 @@ class TestCouncilDecision(IsolatedEnvTestCase):
                     raise RuntimeError("simulated interruption")
                 return HarnessResponse(0, "OK_" + req.stage_id, "", req.route.model)
 
-            engine = WorkflowEngine(GridConfig(), db, adapters={"mock": MockHarnessAdapter(handler)})
+            engine = WorkflowEngine(GridConfig(routing=RoutingConfig(council_roster_policy="legacy")), db, adapters={"mock": MockHarnessAdapter(handler)})
             key = "tsk_crash"
             with self.assertRaises(RuntimeError):
                 engine.run_task(task_id=key, goal="choose", workspace_path=root, playbook_id="council_decision")
@@ -165,6 +165,7 @@ class TestCouncilDecision(IsolatedEnvTestCase):
                 routing=RoutingConfig(
                     mode="auto",
                     strategy="balanced",
+                    council_roster_policy="legacy",
                     preferred_families=("gemini", "openai", "deepseek"),
                 )
             )
@@ -265,7 +266,7 @@ class TestCouncilDecision(IsolatedEnvTestCase):
             work.mkdir()
             db = StateDB(root / "state")
             r_gem, r_oai, r_ds = _seed_three_families(db)
-            cfg = GridConfig(routing=RoutingConfig(mode="auto"))
+            cfg = GridConfig(routing=RoutingConfig(mode="auto", council_roster_policy="legacy"))
 
             def handler(req: HarnessRequest, _attempt: int) -> HarnessResponse:
                 return HarnessResponse(
@@ -380,7 +381,7 @@ class TestCouncilDecision(IsolatedEnvTestCase):
             (work / "README.md").write_text("original", encoding="utf-8")
             db = StateDB(root / "state")
             _seed_three_families(db)
-            cfg = GridConfig(routing=RoutingConfig(mode="auto", preferred_families=("gemini", "openai", "deepseek")))
+            cfg = GridConfig(routing=RoutingConfig(mode="auto", preferred_families=("gemini", "openai", "deepseek"), council_roster_policy="legacy"))
 
             streamed: list[dict] = []
 
@@ -421,7 +422,7 @@ class TestCouncilDecision(IsolatedEnvTestCase):
             work.mkdir()
             db = StateDB(root / "state")
             _seed_three_families(db)
-            cfg = GridConfig(routing=RoutingConfig(mode="auto", preferred_families=("gemini", "openai", "deepseek")))
+            cfg = GridConfig(routing=RoutingConfig(mode="auto", preferred_families=("gemini", "openai", "deepseek"), council_roster_policy="legacy"))
             seen_d_prompt = ""
 
             def handler(req: HarnessRequest, _attempt: int) -> HarnessResponse:
@@ -465,7 +466,7 @@ class TestCouncilDecision(IsolatedEnvTestCase):
             work.mkdir()
             db = StateDB(root / "state")
             _seed_three_families(db)
-            cfg = GridConfig(routing=RoutingConfig(mode="auto", preferred_families=("gemini", "openai", "deepseek")))
+            cfg = GridConfig(routing=RoutingConfig(mode="auto", preferred_families=("gemini", "openai", "deepseek"), council_roster_policy="legacy"))
 
             def handler(req: HarnessRequest, _attempt: int) -> HarnessResponse:
                 if req.stage_id in {"analyst_a", "analyst_b"}:

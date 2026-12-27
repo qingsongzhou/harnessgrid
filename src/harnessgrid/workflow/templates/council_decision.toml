@@ -33,9 +33,9 @@ diversify_within_group = true
 
 [[stages]]
 stage_id = "decision"
-role_type = "implementer"
+role_type = "adjudicator"
 write_mode = "read_only"
-required_capabilities = ["reasoning", "architecture"]
+required_capabilities = ["reasoning", "verification"]
 preferred_tier = "flagship"
 collect_from_group = "analysts"
 max_repairs = 1

@@ -54,7 +54,7 @@ WORKFLOW_FIELDS = {
         "type": "object", "required": ["title"], "properties": {
             "title": {"type": "string", "maxLength": 80},
             "stage_id": {"type": "string", "pattern": "^[a-z0-9_]{1,32}$"},
-            "role_type": {"type": "string", "enum": ["architect", "implementer", "verifier"]},
+            "role_type": {"type": "string", "enum": ["architect", "implementer", "verifier", "adjudicator"]},
         }}},
 }
 
@@ -507,6 +507,8 @@ class HarnessGridMCPServer:
                                           check_command=args.get("check_command"),
                                           pinned_routes=pins or {})
             if not plan.get("ok") or not plan.get("roster"):
+                return blocked
+            if pins is None and (plan.get("council_dossier") or {}).get("requires_qualification_approval"):
                 return blocked
             eligible = {r.route_id for r in self.state_db.list_routes()
                         if r.cost_mode == CostMode.SUBSCRIPTION_QUOTA and self.engine.selector._is_eligible(r)[0]}
@@ -990,6 +992,8 @@ class HarnessGridMCPServer:
                         council_decision_md = stream.read(65537)
             all_events = self.state_db.list_events(task_id)
             events = all_events[-20:] if self.ui_enabled else all_events[-100:]
+            timing_info = timings(task, all_events)
+            progress = self.control.council_progress(task, all_events)
             payload: dict[str, Any] = {
                 "view": "decision" if council_decision_md else "run",
                 "task_id": task_id,
@@ -1006,9 +1010,10 @@ class HarnessGridMCPServer:
                 "deliverables": deliverables,
                 "council_decision_summary": (council_decision_md[:1200] if council_decision_md else None),
                 "events": events,
-                "timings": timings(task, all_events),
+                "timings": timing_info,
                 "last_seq": events[-1]["seq"] if events else 0,
-                "council_progress": self.control.council_progress(task, all_events),
+                "council_progress": progress,
+                "execution_summary": self.control.build_execution_summary(task, all_events, progress, timing_info),
             }
             if self.ui_enabled:
                 payload["artifacts_manifest"] = self.control._artifacts_manifest(task_id)
@@ -1017,7 +1022,7 @@ class HarnessGridMCPServer:
             if council_decision_md:
                 payload["decision_truncated"] = len(council_decision_md) > 65536
             if task["status"] in {"failed", "waiting_quota"}:
-                blocker = self._build_blocker_summary(task_id, task["status"], all_events)
+                blocker = self.control.build_blocker_summary(task_id, task["status"], all_events)
                 if blocker:
                     payload["blocker"] = blocker
             return enforce_response_size_guard(payload)
@@ -1171,63 +1176,6 @@ class HarnessGridMCPServer:
             return self.control.sync_channel_models(account_id=str(arguments["account_id"]))
 
         raise ValueError(f"Unknown MCP tool: {name}")
-
-    def _build_blocker_summary(
-        self,
-        task_id: str,
-        status: str,
-        all_events: list[dict[str, Any]],
-    ) -> dict[str, Any] | None:
-        """Extract concise failure/pause diagnostics so chat hosts can report why a task blocked."""
-        stage_id: str | None = None
-        code: str | None = None
-        user_message: str | None = None
-        for ev in reversed(all_events):
-            ev_type = str(ev.get("event_type") or "")
-            if ev_type in {"stage_failed", "task_failed_closed", "task_waiting_quota", "route_failover", "task_failed"}:
-                stage_id = ev.get("stage_id") or stage_id
-                user_message = str(ev.get("user_message") or "").strip() or user_message
-                tech = ev.get("tech_detail")
-                if isinstance(tech, Mapping) and tech.get("code"):
-                    code = str(tech["code"])
-                if ev_type != "route_failover":
-                    break
-        if not user_message and all_events:
-            last = all_events[-1]
-            stage_id = stage_id or last.get("stage_id")
-            user_message = str(last.get("user_message") or "").strip() or None
-            tech = last.get("tech_detail")
-            if not code and isinstance(tech, Mapping) and tech.get("code"):
-                code = str(tech["code"])
-
-        detail_excerpt: str | None = None
-        run_dir = self.engine.runs_dir / task_id
-        candidates: list[Path] = []
-        if stage_id:
-            candidates.append(run_dir / "stages" / f"{stage_id}.rejected.md")
-        stages_dir = run_dir / "stages"
-        if stages_dir.is_dir():
-            candidates.extend(sorted(stages_dir.glob("*.rejected.md")))
-        candidates.append(run_dir / "stage_errors.log")
-        for path in candidates:
-            if path.is_file():
-                try:
-                    raw = path.read_text(encoding="utf-8", errors="replace").strip()
-                except OSError:
-                    continue
-                if raw:
-                    detail_excerpt = sanitize_text(raw)[-1500:]
-                    break
-
-        if not any((stage_id, code, user_message, detail_excerpt)):
-            return None
-        return {
-            "status": status,
-            "stage_id": stage_id,
-            "code": code,
-            "user_message": sanitize_text(user_message) if user_message else None,
-            "detail_excerpt": detail_excerpt,
-        }
 
     def _project_llm_text_payload(self, tool_name: str, data: Mapping[str, Any]) -> Mapping[str, Any]:
         if data.get("interaction") == "chat" and "preview_id" in data:

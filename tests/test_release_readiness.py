@@ -193,7 +193,8 @@ class ReleaseTests(IsolatedEnvTestCase):
         metered_acc = AccountConfig("paid", "metered_api", "deepseek", "mock", daily_budget=5.0, attempt_reserve=0.5)
         cfg = GridConfig(
             accounts={"sub": sub_acc, "paid": metered_acc},
-            routing=RoutingConfig(auto_discover_harnesses=False, prefer_subscription_over_metered=True),
+            routing=RoutingConfig(auto_discover_harnesses=False, prefer_subscription_over_metered=True,
+                                  council_roster_policy="legacy"),
         )
         invoked_routes: list[str] = []
 

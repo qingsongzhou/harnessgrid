@@ -51,7 +51,7 @@ class TestM6PluginMCPApp(IsolatedEnvTestCase):
             work = root / "ws"
             work.mkdir()
             path = root / "config.toml"
-            path.write_text("version = 1\n[routing]\nauto_discover_harnesses = false\n")
+            path.write_text('version = 1\n[routing]\nauto_discover_harnesses = false\ncouncil_roster_policy = "legacy"\n')
             cfg = load_config(path)
             db = StateDB(root / "state")
             a = RouteSpec("local", "mock", "a", "alpha", "one", capabilities=("reasoning", "architecture"))
@@ -305,7 +305,7 @@ class TestM6PluginMCPApp(IsolatedEnvTestCase):
                 cost_mode=CostMode.SUBSCRIPTION_QUOTA,
             )
             db.upsert_route(route)
-            cfg = GridConfig(routing=RoutingConfig(mode="auto"))
+            cfg = GridConfig(routing=RoutingConfig(mode="auto", council_roster_policy="legacy"))
 
             big_text = "SECTION_START\n" + ("B" * 4000) + "\nSECTION_END"
             engine = WorkflowEngine(
@@ -555,7 +555,7 @@ class TestM6PluginMCPApp(IsolatedEnvTestCase):
             work.mkdir()
             db = StateDB(root / "state")
             cfg_path = root / "config.toml"
-            original_toml = 'version = 1\n\n[routing]\nmode = "auto"\n'
+            original_toml = 'version = 1\n\n[routing]\nmode = "auto"\ncouncil_roster_policy = "legacy"\n'
             cfg_path.write_text(original_toml, encoding="utf-8")
             cfg = load_config(cfg_path)
 
@@ -667,7 +667,7 @@ class TestM6PluginMCPApp(IsolatedEnvTestCase):
                 workspace = root / "workspace"
                 workspace.mkdir()
                 db = StateDB(root / "state")
-                cfg = GridConfig(routing=RoutingConfig(auto_discover_harnesses=False))
+                cfg = GridConfig(routing=RoutingConfig(auto_discover_harnesses=False, council_roster_policy="legacy"))
                 models = ("primary", "backup-one", "backup-two", "outside-plan", "review-b", "review-c", "decision")
                 routes = {}
                 for model in models:
@@ -995,7 +995,7 @@ class TestM6PluginMCPApp(IsolatedEnvTestCase):
             work.mkdir()
             db = StateDB(root / "state")
             cfg_path = root / "config.toml"
-            cfg_path.write_text('version = 1\n\n[routing]\nmode = "auto"\nauto_discover_harnesses = false\n', encoding="utf-8")
+            cfg_path.write_text('version = 1\n\n[routing]\nmode = "auto"\nauto_discover_harnesses = false\ncouncil_roster_policy = "legacy"\n', encoding="utf-8")
             cfg = load_config(cfg_path)
 
             r_a = RouteSpec(
@@ -1240,7 +1240,7 @@ class TestM6PluginMCPApp(IsolatedEnvTestCase):
             ws = root / "ws"
             ws.mkdir()
             db = StateDB(root / "state")
-            cfg = GridConfig(routing=RoutingConfig(auto_discover_harnesses=False))
+            cfg = GridConfig(routing=RoutingConfig(auto_discover_harnesses=False, council_roster_policy="legacy"))
             for idx, fam in enumerate(("gemini", "xai", "openai"), start=1):
                 db.upsert_route(
                     RouteSpec(

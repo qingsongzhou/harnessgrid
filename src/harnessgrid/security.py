@@ -11,7 +11,8 @@ import tempfile
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from collections.abc import Mapping
+from typing import Any, Iterable
 
 REDACTED = "[REDACTED]"
 
@@ -156,7 +157,9 @@ def sanitize_mapping(payload: Mapping[str, Any], extra_secrets: Iterable[str] = 
             if node not in masked:
                 masked[node] = sanitize_text(node, extra_secrets=secrets)
             return masked[node]
-        if isinstance(node, Mapping):
+        if type(node) in (int, float, bool) or node is None:
+            return node
+        if type(node) is dict or isinstance(node, Mapping):
             return {str(k): _walk(v) for k, v in node.items()}
         if isinstance(node, (list, tuple)):
             return [_walk(item) for item in node]
