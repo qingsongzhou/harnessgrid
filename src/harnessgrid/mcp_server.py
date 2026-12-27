@@ -17,6 +17,7 @@ from typing import Any, Mapping, TextIO
 
 from . import __version__
 from .chat_plan import CHAT_TOOL, handle_chat
+from .interaction import Interaction
 from .config import GridConfig
 from .control import ControlService, MAX_MCP_PAYLOAD_BYTES, enforce_response_size_guard
 from .router.discovery import probe_local_harnesses, sync_discovered_routes
@@ -412,6 +413,7 @@ class HarnessGridMCPServer:
         self._starting: dict[str, tuple[float, str]] = {}
         self._launches: dict[str, Any] = {}
         self._chat_confirmation_required = False
+        self.interaction = Interaction(state_db.state_dir)
         self.engine = engine or WorkflowEngine(config, state_db)
         self.control = ControlService(config, state_db, engine=self.engine, config_path=config_path)
         env_mode = os.environ.get("HGRID_MCP_UI", "auto").strip().lower()
@@ -426,7 +428,7 @@ class HarnessGridMCPServer:
     def _direct_council_enabled() -> bool:
         return os.environ.get("HGRID_ALLOW_DIRECT_COUNCIL", "").strip().lower() in {"1", "true", "yes"}
 
-    def _tools_for_client(self) -> list[dict[str, Any]]:
+    def _tools_for_client(self, *, chat=False) -> list[dict[str, Any]]:
         if os.environ.get("HGRID_CHILD_WORKER", "").strip() == "1":
             return []
         if not self.ui_enabled:
@@ -438,7 +440,8 @@ class HarnessGridMCPServer:
             if item["name"] == "hgrid_run":
                 continue
             if item["name"] == "hgrid_plan":
-                item["_meta"] = INLINE_UI_META
+                if not chat:
+                    item["_meta"] = INLINE_UI_META
                 schema = item["inputSchema"]
                 item["inputSchema"] = {**schema, "properties": {
                     **schema["properties"],
@@ -461,7 +464,8 @@ class HarnessGridMCPServer:
                                    "request_id": {"type": "string", "minLength": 1},
                                    "pinned_routes": {"type": "object", "additionalProperties": {"type": "string"}}}},
             })
-        enriched.extend(UI_TOOLS_MANIFEST)
+        if not chat:
+            enriched.extend(UI_TOOLS_MANIFEST)
         return enriched
 
     def _start_council(self, args: Mapping[str, Any]) -> dict[str, Any]:
@@ -533,10 +537,17 @@ class HarnessGridMCPServer:
         confirmed_routes: dict[str, list[str]] | None = None,
         confirmed_task_id: str | None = None,
         chat_snapshot: Mapping[str, Any] | None = None,
+        request_params: Mapping[str, Any] | None = None,
+        text_only: bool = False,
     ) -> dict[str, Any]:
         if name == "hgrid_chat_plan":
+            if arguments.get("action") == "mode":
+                return self.interaction.resolve(request_params or {}, self.ui_enabled, arguments)
             self._chat_confirmation_required = True
-            return handle_chat(self, arguments)
+            result = handle_chat(self, arguments)
+            if result.get("ok") and arguments.get("action") in ("create", "show"):
+                self.interaction.resolve(request_params or {}, self.ui_enabled, {"mode": "chat"})
+            return result
         if name == "hgrid_capabilities":
             probed = probe_local_harnesses()
             synced = sync_discovered_routes(self.config, self.state_db, probe_report=probed)
@@ -580,7 +591,7 @@ class HarnessGridMCPServer:
                 pinned_routes=arguments.get("pinned_routes"),
                 check_command=arguments.get("check_command"),
             )
-            if not self.ui_enabled and plan.get("ok"):
+            if plan.get("ok") and (not self.ui_enabled or text_only):
                 self._chat_confirmation_required = True
                 chat = handle_chat(self, {"action": "show", "plan_id": plan["plan_id"]})
                 if not chat.get("ok"):
@@ -1219,7 +1230,7 @@ class HarnessGridMCPServer:
         }
 
     def _project_llm_text_payload(self, tool_name: str, data: Mapping[str, Any]) -> Mapping[str, Any]:
-        if data.get("interaction") == "chat":
+        if data.get("interaction") == "chat" and "preview_id" in data:
             return {k: data[k] for k in ("ok", "interaction", "plan_id", "preview_id", "plan_revision",
                                         "user_message", "requires_metered_approval", "routes")}
         if not self.ui_enabled or not data.get("ok", True) or "error" in data:
@@ -1290,6 +1301,8 @@ class HarnessGridMCPServer:
             params = msg.get("params") or {}
             if isinstance(params, Mapping) and not self.ui_enabled:
                 self.ui_enabled = _client_supports_ui(params)
+            if isinstance(params, Mapping):
+                self.interaction.initialize(params, self.ui_enabled)
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -1327,7 +1340,8 @@ class HarnessGridMCPServer:
             }
 
         if method == "tools/list":
-            return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": self._tools_for_client()}}
+            chat = self.interaction.resolve(msg.get("params") or {}, self.ui_enabled)["interaction"] == "chat"
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": self._tools_for_client(chat=chat)}}
 
         if method == "tools/call":
             if os.environ.get("HGRID_CHILD_WORKER", "").strip() == "1":
@@ -1336,11 +1350,12 @@ class HarnessGridMCPServer:
             params = msg.get("params") or {}
             tool_name = str(params.get("name", ""))
             args = params.get("arguments") or {}
-            if not self.ui_enabled and tool_name.startswith("hgrid_ui_"):
+            chat = self.interaction.resolve(params, self.ui_enabled)["interaction"] == "chat"
+            if tool_name.startswith("hgrid_ui_") and chat:
                 return {"jsonrpc": "2.0", "id": req_id,
                         "error": {"code": -32601, "message": "Use hgrid_chat_plan for text confirmation"}}
             try:
-                data = enforce_response_size_guard(self._call_tool(tool_name, args))
+                data = enforce_response_size_guard(self._call_tool(tool_name, args, request_params=params, text_only=chat))
                 # Keep wire envelope strictly <= MAX_MCP_PAYLOAD_BYTES (512 KiB)
                 llm_view = self._project_llm_text_payload(tool_name, data)
                 compact_text = json.dumps(llm_view, ensure_ascii=False, separators=(",", ":"))

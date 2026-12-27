@@ -11,6 +11,8 @@ from .security import atomic_write_json, sha256_json
 CHAT_TOOL = {
     "name": "hgrid_chat_plan",
     "description": (
+        "Use action=mode to inspect interaction, mode=chat for invisible cards or mobile, "
+        "mode=plugin only on explicit request to restore cards. Never confirms a task. "
         "For mobile or text conversations use create with plan (hgrid_plan arguments) to preview without a card. "
         "Show user_message. Use show for the same plan_id, edit to revise, cancel to discard. "
         "Only confirm after explicit user approval of the latest displayed preview. "
@@ -22,7 +24,8 @@ CHAT_TOOL = {
         "properties": {
             "plan_id": {"type": "string"},
             "preview_id": {"type": "string"},
-            "action": {"type": "string", "enum": ["create", "show", "edit", "cancel", "confirm"]},
+            "action": {"type": "string", "enum": ["create", "show", "edit", "cancel", "confirm", "mode"]},
+            "mode": {"type": "string", "enum": ["chat", "plugin"]},
             "plan": {"type": "object", "required": ["goal", "workspace_path"],
                      "description": "Preview only. Same arguments as hgrid_plan without execute_defaults or request_id."},
             "workflow_mode": {"type": "string", "enum": ["relay", "council"]},

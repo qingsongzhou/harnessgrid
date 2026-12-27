@@ -1,6 +1,7 @@
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 try:
@@ -106,6 +107,87 @@ class WorkflowCardTest(IsolatedEnvTestCase):
         self.assertEqual({r.get("task_id") for r in results}, {view["task_id"]}, results)
         self.assertEqual(sum(bool(r.get("replayed")) for r in results), 1)
         self.assertEqual(sum(req.stage_id == "implement" for req in self.calls), 1)
+
+    def rpc(self, method="tools/call", **params):
+        return self.server.handle_message(dict(id=1, method=method, params=params))["result"]
+
+    def mode(self, thread=None, **changes):
+        return self.rpc(name="hgrid_chat_plan", arguments=dict(action="mode", **changes),
+                        _meta={"threadId": thread})["structuredContent"]
+
+    def has_card(self, thread=None):
+        tools = self.rpc("tools/list", _meta={"threadId": thread})["tools"]
+        return "_meta" in next(t for t in tools if t["name"] == "hgrid_plan")
+
+    def reconnect(self, ui=True):
+        self.server = HarnessGridMCPServer(self.server.config, self.server.state_db, ui_enabled=ui)
+
+    def test_mobile_override_and_reconnect(self):
+        init = dict(clientInfo={"name": "Codex iOS"}, _meta={"conversationId": "phone"})
+        self.rpc("initialize", **init)
+        self.assertFalse(self.has_card())
+        self.reconnect()
+        self.assertFalse(self.has_card("phone"))
+        self.assertTrue(self.has_card("desktop"))
+        self.assertEqual(self.mode("phone", mode="plugin")["interaction"], "plugin")
+        self.reconnect()
+        self.rpc("initialize", **init)
+        self.assertTrue(self.has_card())
+        self.assertFalse(self.calls)
+
+    def test_no_ui_cannot_enable_card(self):
+        self.reconnect(False)
+        self.rpc("initialize", clientInfo={"name": "terminal"}, _meta={"threadId": "plain"})
+        self.assertEqual(self.mode(mode="plugin")["error"], "ui_unavailable")
+        self.reconnect()
+        self.assertFalse(self.has_card("plain"))
+        self.assertTrue(self.has_card("other"))
+
+    def test_invisible_card_latches_future_plans(self):
+        args = dict(goal="研究 Android 手机看不到卡片的原因", workspace_path=str(self.work))
+        def plan():
+            return self.rpc(name="hgrid_plan", arguments=args, _meta={"threadId": "a"})["structuredContent"]
+        card = plan()
+        self.assertNotIn("preview_id", card)
+        show = self.rpc(name="hgrid_chat_plan", arguments=dict(action="show", plan_id=card["plan_id"]),
+                        _meta={"threadId": "a"})["structuredContent"]
+        self.assertEqual(show["plan_id"], card["plan_id"])
+        self.assertEqual(plan()["interaction"], "chat")
+        self.assertTrue(self.has_card("b"))
+        self.assertFalse(self.has_card("a"))
+        self.assertFalse(self.mode("a", mode="plugin", plan_id=card["plan_id"])["ok"])
+        self.assertFalse(self.mode("a", mode="invalid")["ok"])
+        self.assertFalse(self.has_card("a"))
+        self.assertTrue(self.mode("a", mode="plugin")["ok"])
+        self.assertNotIn("preview_id", plan())
+        self.assertFalse(self.calls)
+
+    @patch.dict("os.environ", {"CODEX_THREAD_ID": "env-thread"})
+    def test_host_thread_and_stale_card(self):
+        self.reconnect()
+        self.assertTrue(self.mode(mode="chat")["ok"])
+        self.reconnect()
+        self.assertFalse(self.has_card("env-thread"))
+        self.assertTrue(self.has_card("other-thread"))
+        stale = self.server.handle_message(dict(id=1, method="tools/call",
+            params=dict(name="hgrid_ui_execute_plan", arguments={})))
+        self.assertEqual(stale["error"]["code"], -32601)
+        self.assertFalse(self.calls)
+
+    @patch.dict("os.environ", {"CODEX_THREAD_ID": ""})
+    def test_connection_fallback_and_metadata(self):
+        self.reconnect()
+        self.assertEqual(self.mode(mode="chat")["scope"], "connection")
+        self.assertFalse(self.has_card())
+        self.reconnect()
+        self.assertTrue(self.has_card())
+        for key, value in (("platform", "Android"), ("cardVisible", False), ("uiSupported", False)):
+            self.rpc("tools/list", _meta={"threadId": key, key: value})
+            self.assertFalse(self.has_card(key))
+        self.assertTrue(self.has_card())
+        for path in self.server.interaction.directory.glob("*.json"):
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertNotIn("Android", path.read_text())
 
     def test_text_rpc(self):
         self.server.ui_enabled = False

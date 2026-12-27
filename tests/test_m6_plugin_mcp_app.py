@@ -196,6 +196,7 @@ class TestM6PluginMCPApp(IsolatedEnvTestCase):
             self.assertNotIn("env://DEEPSEEK_API_KEY", redacted)
             self.assertIn("[REDACTED_SECRET_URI]", redacted)
 
+    @patch.dict("os.environ", {"CODEX_THREAD_ID": ""})  # Independent clients, no shared conversation.
     def test_mcp_sep1865_resources_dynamic_tool_filtering_and_app_only_tools(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
