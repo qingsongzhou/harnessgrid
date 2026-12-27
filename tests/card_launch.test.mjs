@@ -193,7 +193,64 @@ test("original frame discovers external recovery and replays unacknowledged hist
   assert.equal(sent.length,4);
 });
 
-test("fast completion does not cancel an earlier rejected notification", async () => {
+function notificationFixture() {
+  const context = vm.createContext({
+    window: {addEventListener() {}}, document: {documentElement: {dataset: {}}},
+    navigator: {language: "zh"}, setTimeout() {}, clearTimeout() {},
+  });
+  vm.runInContext(script, context);
+  const api = vm.runInContext("showToast = () => {}; ({bridge,state,reportOnce,reportEvents,notifyTaskCompletion,latestMilestone,restoreOutbox,writeNotifyStore})", context);
+  api.state.notifyChatTaskId = "mine";
+  api.state.data = {task_id:"mine",status:"running",playbook_id:"council_decision"};
+  api.sent = [];
+  api.bridge.sendMessage = async text => {api.sent.push(text); return true;};
+  return api;
+}
+
+test("blocked host skips superseded milestones and terminal backlog but preserves failover", async () => {
+  const a = notificationFixture();
+  let resume;
+  const send = a.bridge.sendMessage;
+  a.bridge.sendMessage = text => new Promise(resolve => {resume = () => resolve(true);});
+  const start = a.reportOnce("mine/start","start");
+  a.bridge.sendMessage = send;
+  a.latestMilestone.set("mine","mine/progress/3");
+  const old = a.reportOnce("mine/progress/3","partial");
+  a.latestMilestone.set("mine","mine/milestone/4");
+  const newer = a.reportOnce("mine/milestone/4","synthesis");
+  const alert = a.reportOnce("mine/5","fallback");
+  a.state.data.status = "ready_to_apply";
+  const done = a.notifyTaskCompletion("mine","ready_to_apply");
+  resume();
+  await Promise.all([start,old,newer,alert,done]);
+  assert.equal(a.sent.length,2);
+  assert.equal(a.sent[0],"fallback");
+  assert.match(a.sent[1],/ready_to_apply/);
+});
+
+test("restored outbox retires obsolete launch, progress and waiting messages", async () => {
+  const a = notificationFixture();
+  a.state.data.status = "failed";
+  a.writeNotifyStore("outbox",["start","progress/1","milestone/2","wait/3","4"].map(k=>JSON.stringify(["mine","mine/"+k,k])));
+  a.restoreOutbox("mine");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(a.sent.length,1);
+  assert.match(a.sent[0],/此前.*4/);
+});
+
+test("Codex routine progress stays on card, fallback still reaches chat", async () => {
+  const a = notificationFixture();
+  a.bridge.hostName = "Codex";
+  a.reportEvents("mine",{status:"running",events:[
+    {seq:1,event_type:"stage_started",stage_id:"decision",tech_detail:{priority:0}},
+    {seq:2,event_type:"stage_started",stage_id:"decision",tech_detail:{priority:1,model:"backup",reason:"unavailable"}},
+  ]});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(a.sent.length,1);
+  assert.match(a.sent[0],/unavailable.*backup/);
+});
+
+test("fast completion retires a rejected launch without replay", async () => {
   const timers = [], messages = [];
   const context = vm.createContext({
     window: {addEventListener() {}}, document: {documentElement: {dataset: {}}},
@@ -208,8 +265,8 @@ test("fast completion does not cancel an earlier rejected notification", async (
   await card.reportOnce("start", "started");
   await card.notifyTaskCompletion("mine", "completed");
   await timers.pop()();
-  assert.equal(messages.length, 3);
-  assert.match(messages[2], /此前.*started/);
+  assert.equal(messages.length, 2);
+  assert.match(messages[1], /completed/);
 });
 
 test("intermediate notification retries rejection and deduplicates acknowledgments", async () => {

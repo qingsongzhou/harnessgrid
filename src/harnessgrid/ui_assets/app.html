@@ -755,6 +755,7 @@
             appCapabilities: {},
           });
           this.hostCapabilities = (res && res.hostCapabilities) || {};
+          this.hostName = res?.hostInfo?.name || "";
           if (res && res.hostContext) this.applyHostContext(res.hostContext);
           this.notify("ui/notifications/initialized", {});
           this.initialized = true;
@@ -1146,7 +1147,20 @@
       }).catch(() => {});
     }
 
-    async function sendMessage(text) {
+    const latestMilestone = new Map();
+    function transientNotice(key) {
+      return /^(?:[^/]+\/)?(?:start|(?:milestone|progress|wait)\/\d+)$/.test(key);
+    }
+    function obsoleteNotice(owner, key) {
+      if (!owner || !transientNotice(key)) return false;
+      const data = state.data || {};
+      if (hasNotifiedTask(owner) || (data.task_id && data.task_id !== owner)) return true;
+      if (key.includes("/wait/")) return data.status !== "waiting_quota";
+      if (data.status && !["starting", "running"].includes(data.status)) return true;
+      if (key.includes("/milestone/") || key.includes("/progress/")) return latestMilestone.get(owner) !== key;
+      return latestMilestone.has(owner);
+    }
+    async function sendMessage(text, skip) {
       const prev = sendMessageTail;
       let release;
       const gate = new Promise(resolve => { release = resolve; });
@@ -1155,6 +1169,7 @@
         try { await prev; } catch (_) {}
       }
       try {
+        if (skip?.()) return true;
         return await bridge.sendMessage(text);
       } finally {
         if (sendMessageTail === gate) sendMessageTail = null;
@@ -1176,8 +1191,10 @@
       if (owner && !readNotifyStore("outbox").includes(entry))
         writeNotifyStore("outbox", readNotifyStore("outbox").concat(entry));
       try {
+        const skip = () => obsoleteNotice(owner, key);
         const late = owner && (hasNotifiedTask(owner) || state.data?.status === "failed");
-        if (await sendMessage(late ? "此前执行记录（以最新结果为准）：" + text : text)) {
+        const hint = transientNotice(key) ? localText(" 若延迟送达，先核对最新状态，已结束或已汇报则忽略本条。", " Ignore stale or previously reported updates. Check current status if delayed.") : "";
+        if (skip() || await sendMessage(late ? "此前执行记录（以最新结果为准）：" + text : text + hint, skip)) {
           notices.add(key);
           writeNotifyStore("outbox", readNotifyStore("outbox").filter(item => item !== entry));
           writeNotifyStore("events", readNotifyStore("events").concat(key));
@@ -1213,6 +1230,9 @@
         return;
       }
       if (res.status === "running" && !res.has_more && events.length) {
+        // Codex queues each ui/message as another user turn while the host is busy.
+        // Keep routine progress live on the card, preserving alerts and completion.
+        if (/codex|chatgpt/i.test(bridge.hostName || "")) return;
         const progress = res.council_progress || state.data?.council_progress || {};
         const planned = ((state.data?.roster && state.data.roster.length ? state.data.roster : progress.roster) || []).filter(item => !item.skipped);
         const playbookId = state.data?.playbook_id || res.playbook_id;
@@ -1229,20 +1249,21 @@
           const latest = handoffStarts[handoffStarts.length - 1];
           const d = latest.tech_detail || {}, seat = latest.stage_id;
           const key = id + "/milestone/" + latest.seq;
+          latestMilestone.set(id, key);
           if (isCouncil) {
             const totalRev = progress.total_reviews || planned.filter(r => r.stage_id.startsWith("analyst_")).length || 1;
             const doneRev = progress.completed_reviews ?? totalRev;
             reportOnce(key, localText(
-              `HarnessGrid ${id} 阶段进展：独立评审已完成（${doneRev}/${totalRev}），正在由 ${d.model || "汇总模型"}（${d.channel || "默认渠道"}）进行审核汇总。无需调用工具，请简要告知用户当前进度并继续等待完成通知。`,
-              `HarnessGrid ${id} stage progress: independent reviews completed (${doneRev}/${totalRev}); ${d.model || "synthesizer"} (${d.channel || "default channel"}) is now running final synthesis. Acknowledge briefly without calling tools and wait for completion.`
+              `HarnessGrid ${id} 阶段进展：独立评审已完成（${doneRev}/${totalRev}），正在由 ${d.model || "汇总模型"}（${d.channel || "默认渠道"}）进行审核汇总。`,
+              `HarnessGrid ${id} stage progress: independent reviews completed (${doneRev}/${totalRev}); ${d.model || "synthesizer"} (${d.channel || "default channel"}) is now running final synthesis.`
             ));
           } else {
             const idx = planned.findIndex(r => r.stage_id === seat);
             const stepLabel = stageTitle(seat, d.title || planned[idx]?.title);
             const pos = idx >= 0 ? `${idx + 1}/${planned.length}` : seat;
             reportOnce(key, localText(
-              `HarnessGrid ${id} 阶段进展（${pos}）：前序环节已完成，正在由 ${d.model || "当前模型"}（${d.channel || "默认渠道"}）执行「${stepLabel}」。无需调用工具，请简要告知用户当前进度并继续等待完成通知。`,
-              `HarnessGrid ${id} stage progress (${pos}): prior stage completed; ${d.model || "active model"} (${d.channel || "default channel"}) is now running "${stepLabel}". Acknowledge briefly without calling tools and wait for completion.`
+              `HarnessGrid ${id} 阶段进展（${pos}）：前序环节已完成，正在由 ${d.model || "当前模型"}（${d.channel || "默认渠道"}）执行「${stepLabel}」。`,
+              `HarnessGrid ${id} stage progress (${pos}): prior stage completed; ${d.model || "active model"} (${d.channel || "default channel"}) is now running "${stepLabel}".`
             ));
           }
         } else {
@@ -1259,9 +1280,11 @@
             }).join("、");
             const totalCount = isCouncil ? (progress.total_reviews || Math.max(1, seats.length - 1)) : (seats.length || planned.length || 1);
             const doneCount = isCouncil ? (progress.completed_reviews || doneSeats.length) : doneSeats.length;
-            reportOnce(id + "/progress/" + lastComp.seq, localText(
-              `HarnessGrid ${id} 阶段进展：已完成 ${names}（当前完成 ${doneCount}/${totalCount}），其余并行席位仍在执行中。无需调用工具，请简要告知用户当前进度并继续等待后续通知。`,
-              `HarnessGrid ${id} stage progress: completed ${names} (${doneCount}/${totalCount} done); remaining parallel seats are still running. Acknowledge briefly without calling tools and wait for further updates.`
+            const key = id + "/progress/" + lastComp.seq;
+            latestMilestone.set(id, key);
+            reportOnce(key, localText(
+              `HarnessGrid ${id} 阶段进展：已完成 ${names}（当前完成 ${doneCount}/${totalCount}），其余并行席位仍在执行中。`,
+              `HarnessGrid ${id} stage progress: completed ${names} (${doneCount}/${totalCount} done); remaining parallel seats are still running.`
             ));
           }
         }
@@ -1355,7 +1378,9 @@
         if (once || generation !== pollGeneration || state.data?.task_id !== taskId) return;
         const delay = typeof overrideDelay === "number"
           ? overrideDelay
-          : POLL_BACKOFF_MS[Math.min(step, POLL_BACKOFF_MS.length - 1)];
+          : !failures && state.data?.status === "running"
+            ? (step ? 2000 : 1000)
+            : POLL_BACKOFF_MS[Math.min(step, POLL_BACKOFF_MS.length - 1)];
         step += 1;
         state.pollTimer = setTimeout(poll, delay);
       };

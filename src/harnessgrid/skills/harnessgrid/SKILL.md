@@ -22,6 +22,7 @@ Read only the guide for the requested operation when needed.
 - [Discovery and playbooks](references/routing.md) for capabilities, routes and selecting a playbook. Discovery and previews never launch work.
 - [Execution](references/execution.md) before dispatch, including council pins, confirmation, CLI fallback and control-plane settings.
 - [Monitoring](references/monitoring.md) for status, follow-through, recovery and reporting.
+- For delayed card notifications, reconcile by task ID and report only the newest unreported state. Never replay progress after completion.
 
 ## Authorization and costs
 

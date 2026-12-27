@@ -1,5 +1,7 @@
 # Chat during interactive runs
 
+Coalesce queued notifications per task against current status before replying. Skip duplicate updates and superseded starts or stages. Preserve previously unreported failovers and their reasons in the latest report, even after completion. Never restart a task from a notification.
+
 - Put only the task, seat responsibilities and constraints in goal. Keep preview and confirmation instructions outside goal.
 - In an interactive UI host the card shows the Collaboration Roster. Before confirmation, reply with a single fixed sentence in the user's language (Chinese: `请在卡片中选择模型并确认执行。` / English: `Choose the models in the card and confirm to start.` / equivalent single sentence for other languages). Do NOT add a second sentence, repeat the roster/backups, or start answering the task. Text-only hosts still show a compact roster before confirmation.
 - Card confirmation can launch outside chat. Check `hgrid_status` with the task ID or original `pln_` ID before reporting status. Never infer non-execution from silence or relaunch on lookup failure.
