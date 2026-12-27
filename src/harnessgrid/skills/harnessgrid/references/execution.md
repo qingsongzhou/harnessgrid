@@ -4,7 +4,7 @@
 
 1. **MCP Tools (`hgrid mcp` / `harnessgrid_harnessgrid`)**:
    - **Interactive confirmation**:
-     - For explicit @HarnessGrid tasks open hgrid_plan immediately and wait. In remembered text mode use hgrid_chat_plan create instead. A visibility complaint switches to chat via show on the same plan or action=mode with mode=chat. Restore cards only on explicit request via action=mode with mode=plugin. Neither switch confirms execution. Only explicit execution with defaults now allows execute_defaults=true with a stable request_id and playbook, without overrides.
+     - For explicit @HarnessGrid tasks open hgrid_plan immediately and wait. In remembered text mode use hgrid_chat_plan create instead. A visibility complaint switches to chat via action=mode with mode=chat, followed by show on the same pending plan. Show alone preserves the interaction mode. Restore cards only on explicit request via action=mode with mode=plugin. Neither switch confirms execution. Only explicit execution with defaults now allows execute_defaults=true with a stable request_id and playbook, without overrides.
      - Never use hgrid_start_council for explicit @HarnessGrid tasks, even when the legacy tool is enabled.
      - The card shows the main model and ordered subscription backups for each seat. The user can adjust them for this run. Confirmation locks those routes. Newly confirmed active cards poll with gentle backoff (with Pause/Refresh controls); replayed history cards refresh on demand.
    - **Global settings & side-pane monitor (UI hosts with control-plane entrypoints)**:

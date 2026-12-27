@@ -1635,47 +1635,6 @@
         p.items.splice(2,0,p.extraC || makeStep("analyst_c","独立决策",2,propSource));
       }
     });
-    window._toggleDossierDetails = ()=>{ state.dossierOpen = !state.dossierOpen; render(); };
-    function renderCouncilDossierBlock(dossier, count) {
-      if (!dossier || typeof dossier !== "object") return "";
-      const L = localText;
-      const ta = dossier.task_analysis || {}, epu = ta.epu || {}, risk = ta.risk || {};
-      const dRes = dossier.d_reservation || {}, ab = dossier.ab_allocation || {};
-      const cGate = dossier.c_gate || {}, bq = dossier.budget_and_quota || {};
-      const epuHits = [].concat(epu.reasons?.E || [], epu.reasons?.P || [], epu.reasons?.U || []);
-      const secCats = Array.isArray(ta.secondary_categories) && ta.secondary_categories.length
-        ? ` (${L("次类","Secondary")}: ${ta.secondary_categories.join(", ")})` : "";
-      const topCands = Array.isArray(dRes.top_candidates) ? dRes.top_candidates : [];
-      const dBackups = Array.isArray(dRes.backups) ? dRes.backups : [];
-      const whyNot = Array.isArray(dossier.why_not) ? dossier.why_not : [];
-      const unmet = Array.isArray(dossier.unverified_and_unmet) ? dossier.unverified_and_unmet : [];
-      const dExcluded = Array.isArray(dRes.excluded) ? dRes.excluded.slice(0, 5) : [];
-      const cEnabledNow = count === 4 || Boolean(cGate.enabled);
-      return `<div class="council-notice" style="background:var(--bg-subtle);border-color:var(--border-hairline);margin:6px 0;font-size:11.5px;line-height:1.45;">
-        <div><strong>${L("任务分析","Task Analysis")}：</strong>${esc(ta.primary_label_zh || ta.primary_category || "—")} · <b>${esc(ta.final_level || "L1")}</b></div>
-        ${dRes.rationale_zh ? `<div><strong>${L("裁决席 D 保障","Adjudicator D")}：</strong>${esc(dRes.rationale_zh)}</div>` : ""}
-        ${ab.complementarity_zh ? `<div><strong>${L("A/B 互补视角","A/B Complementarity")}：</strong>${esc(ab.complementarity_zh)}</div>` : ""}
-        <div><strong>${L("C 席与预算","Seat C & Budget")}：</strong>C ${cEnabledNow ? L("已开启（将增加 1 路独立分析消耗）","Enabled (+1 analyst cost)") : L("默认关闭","Closed")}${!cEnabledNow && cGate.proposal?.incremental_cost_notice_zh ? " · " + esc(cGate.proposal.incremental_cost_notice_zh) : ""}${bq.status_zh ? " · " + esc(bq.status_zh) : ""}</div>
-        ${unmet.length ? `<div style="color:var(--text-secondary);"><strong>${L("未验证与待补项","Unverified / Gaps")}：</strong>${esc(unmet.join("；"))}</div>` : ""}
-        <div style="margin-top:4px;"><button type="button" class="btn-tertiary" aria-expanded="${Boolean(state.dossierOpen)}" onclick="_toggleDossierDetails()">${L("候选依据、样本量与排除原因","Top candidates, samples & exclusions")} ${state.dossierOpen ? "▴" : "▾"}</button></div>
-        ${state.dossierOpen ? `<div style="margin-top:6px;padding-top:6px;border-top:1px solid var(--border-hairline);">
-          <div>${esc(secCats)} E/P/U=${Number(epu.E||0)}/${Number(epu.P||0)}/${Number(epu.U||0)} · ${L("风险下限","Risk floor")} ${esc(risk.risk_floor || "L1")}</div>
-          ${epuHits.length ? `<div>${L("分级依据","Signals")}：${esc(epuHits.join("；"))}</div>` : ""}
-          ${dBackups.length ? `<div>${L("D 替补与池关系","D Backups")}：${esc(dBackups.slice(0,2).map(b => b.model + " (" + b.pool_note_zh + (b.reroute_plan ? "；" + b.reroute_plan.note_zh : "") + ")").join(" ｜ "))}</div>` : ""}
-          ${topCands.length ? `<div><strong>${L("D 前三候选","Top-3 D Candidates")}：</strong>${topCands.map((c, idx) => {
-            const ev = c.evidence || {};
-            const srcs = (ev.evidence_sources || []).join("+");
-            const subTxt = ev.subscores && Object.keys(ev.subscores).length
-              ? Object.entries(ev.subscores).map(([k,v]) => `${k}:${v}`).join(", ")
-              : Object.entries(c.breakdown || {}).map(([k,v]) => `${k}:${v}`).join(", ");
-            const scoreLabel = c.score_is_calibrated_blind_eval ? `${L("盲测总分","Calibrated")}=${c.rank_index_or_score}` : `${L("暂排指数","Provisional idx")}=${c.rank_index_or_score} (${esc(ev.status_label_zh || "暂定")})`;
-            return `<div class="mono" style="font-size:11px;margin-top:2px;">${idx+1}. ${esc(c.model)} [${esc(c.channel_label || c.family)}] · ${scoreLabel} · n=${Number(ev.sample_count||0)} · ${L("来源","src")}:${esc(srcs)} · {${esc(subTxt)}}</div>`;
-          }).join("")}</div>` : ""}
-          ${whyNot.length ? `<div style="margin-top:4px;"><strong>${L("取舍说明","Why Not")}：</strong>${whyNot.map(w => `<div>• ${esc(w)}</div>`).join("")}</div>` : ""}
-          ${dExcluded.length ? `<div style="margin-top:4px;color:var(--text-muted);"><strong>${L("硬过滤排除项","Excluded")}：</strong>${esc(dExcluded.map(e => `${e.route_id.split(":").pop()}: ${e.reason}`).join("；"))}</div>` : ""}
-        </div>` : ""}
-      </div>`;
-    }
     window._toggleRelayStage = stageId=>changeFlow(()=>{
       const p=flowPlan;
       if(!p || p.mode!=="relay") return;
@@ -1867,7 +1826,6 @@
         ${historyStack.length?`<button onclick="_undoFlow()">↶ ${L("撤销","Undo")}</button>`:""}</div>
         ${custom&&library().length?`<div class="line">${L("我的流程","My workflows")} ${library().map((f,i)=>`<button onclick="_loadFlow(${i})">${esc(f.title)}</button>`).join("")}</div>`:""}
         ${d.recommendation&&(p.mode===d.recommendation.mode)?`<small style="display:block;color:var(--accent);font-weight:500;">✦ ${esc(L(d.recommendation.summary_zh||"",d.recommendation.summary_en||""))}${d.recommendation.confidence_level ? ` (${L("置信度","Confidence")}: ${esc(d.recommendation.confidence_level)})` : ""}</small>`:""}
-        ${council && d.council_dossier ? renderCouncilDossierBlock(d.council_dossier, count) : ""}
         ${pruningEntries.length && p.mode === "relay" ? `<small style="display:block;color:var(--text-secondary);margin-top:2px;">${L("裁剪理由","Pruned")}: ${esc(pruningEntries.map(([sid, rsn]) => stageTitle(sid) + " - " + rsn).join("；"))}</small>` : ""}
         <small>${council?L("独立判断后集中审核 · 只读","Independent reviews · Read only"):p.parallel?L("分别输出结果 · 只读","Separate outputs · Read only"):L("按顺序交接，每一步都能看到上一步的成果。","Each stage receives prior outputs.")}</small>
         <div id="flow">${p.items.map((s,i)=>{

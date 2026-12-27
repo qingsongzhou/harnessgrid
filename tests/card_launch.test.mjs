@@ -741,7 +741,7 @@ test("plan card displays bound goal, revision, quota explainability, recomputes 
   assert.equal(execCall.args.config_digest, "cfg0000111122223");
 });
 
-test("council plan card renders Ch.6 task taxonomy, D reservation, C proposal, and expandable top-3/why-not breakdown", () => {
+test("council card keeps concise roster and preserves optional C seat recommendation", () => {
   const context = vm.createContext({
     window: { addEventListener() {} },
     document: { documentElement: { dataset: {} }, getElementById() { return null; }, querySelectorAll() { return []; } },
@@ -823,24 +823,17 @@ test("council plan card renders Ch.6 task taxonomy, D reservation, C proposal, a
   const collapsedHtml = renderPlanCard(state.data);
   assert.match(collapsedHtml, /源码与架构选型.*L3/);
   assert.doesNotMatch(collapsedHtml, /E\/P\/U=2\/2\/1/);
-  assert.match(collapsedHtml, /先预留 gpt-6\.3-astra 担任独立裁决 D/);
-  assert.match(collapsedHtml, /C 默认关闭.*稀缺第三方配额/);
+  assert.doesNotMatch(collapsedHtml, /任务分析|Task Analysis|先预留 gpt-6\.3-astra/);
   assert.doesNotMatch(collapsedHtml, /为什么不用 gemini-4-carbon 做 D/);
 
-  // Expand top-3 candidates, sample counts, sources & "why not" explanations
-  context.window._toggleDossierDetails();
-  const expandedHtml = renderPlanCard(state.data);
-  assert.match(expandedHtml, /E\/P\/U=2\/2\/1/);
-  assert.match(expandedHtml, /共享配额池/);
-  assert.match(expandedHtml, /D 前三候选/);
-  assert.match(expandedHtml, /n=0.*config_tag\+user_preference/);
-  assert.match(expandedHtml, /为什么不用 gemini-4-carbon 做 D/);
+  assert.match(collapsedHtml, /gpt-6\.3-astra/);
+  assert.match(collapsedHtml, /确认并开始/);
 
   // Toggling C on uses the proposed gap-filling route (r_opus) and updates C status banner
   context.window._planSetSkipC(false);
   assert.equal(vm.runInContext("flowPlan.items.length", context), 4);
   assert.equal(vm.runInContext("flowPlan.items[2].ids[0]", context), "r_opus");
-  assert.match(renderPlanCard(state.data), /C 已开启（将增加 1 路独立分析消耗）/);
+  assert.doesNotMatch(renderPlanCard(state.data), /任务分析|Task Analysis/);
 });
 
 test("confirm button switches to disabled running state with live elapsed timer and completion renders summary", async () => {

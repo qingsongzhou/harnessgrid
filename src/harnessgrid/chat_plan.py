@@ -14,7 +14,7 @@ CHAT_TOOL = {
         "Use action=mode to inspect interaction, mode=chat for invisible cards or mobile, "
         "mode=plugin only on explicit request to restore cards. Never confirms a task. "
         "For mobile or text conversations use create with plan (hgrid_plan arguments) to preview without a card. "
-        "Show user_message. Use show for the same plan_id, edit to revise, cancel to discard. "
+        "Show user_message. Use show for the same plan_id without changing interaction mode, edit to revise, cancel to discard. "
         "Only confirm after explicit user approval of the latest displayed preview. "
         "Copy preview_id from that preview. Never silently refresh a stale approval. "
         "Set approve_metered only with separate explicit authorization for the listed charges."

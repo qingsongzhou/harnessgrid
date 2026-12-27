@@ -4,6 +4,62 @@ import sys
 from pathlib import Path
 
 from playwright.sync_api import sync_playwright
+from test_v8_workflow import WorkflowCardTest
+
+
+def check_confirm_bridge(path: Path) -> None:
+    """Click the real iframe button through postMessage and the real MCP handler."""
+    fixture = WorkflowCardTest()
+    fixture.setUp()
+    try:
+        meta = {"threadId": "browser-native"}
+        def rpc(name, arguments):
+            return fixture.server.handle_message({"jsonrpc": "2.0", "id": 1,
+                "method": "tools/call", "params": {"name": name, "arguments": arguments,
+                "_meta": meta}})
+
+        plan = rpc("hgrid_plan", {"goal": "接力实现", "workspace_path": str(fixture.work)})["result"]
+        plan_id = plan["structuredContent"]["plan_id"]
+        rpc("hgrid_chat_plan", {"action": "show", "plan_id": plan_id})
+        launches = []
+        messages = []
+
+        def dispatch(request):
+            method = request["method"]
+            params = request.get("params", {})
+            if method == "tools/call":
+                reply = rpc(params["name"], params["arguments"])
+                if params["name"] == "hgrid_ui_execute_plan":
+                    launches.append(reply)
+                return {**reply, "id": request["id"]}
+            if method == "ui/message":
+                messages.append(params)
+            result = {"hostCapabilities": {"message": {}}, "hostContext": {"locale": "zh-CN"}} if method == "ui/initialize" else {}
+            return {"jsonrpc": "2.0", "id": request["id"], "result": result}
+
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(channel="chrome")
+            page = browser.new_page()
+            page.expose_function("dispatchRPC", dispatch)
+            parent = '''<iframe src="https://card.invalid/card" width="700" height="600"></iframe>
+                <script>window.addEventListener('message', async e => {
+                    if (e.data.id) e.source.postMessage(await dispatchRPC(e.data), '*');
+                });</script>'''
+            page.route("https://card.invalid/**", lambda route: route.fulfill(content_type="text/html",
+                body=parent if route.request.url.endswith("/host") else path.read_text(encoding="utf-8")))
+            page.goto("https://card.invalid/host")
+            frame = page.frame_locator("iframe")
+            page.evaluate("plan => document.querySelector('iframe').contentWindow.postMessage({method:'ui/notifications/tool-result', params:plan}, '*')", plan)
+            frame.locator("#go").click(timeout=10000)
+            page.wait_for_function("() => !document.querySelector('iframe').contentDocument.querySelector('#go')", timeout=10000)
+            assert len(launches) == 1, launches
+            result = launches[0]["result"]["structuredContent"]
+            assert result.get("task_id"), result
+            fixture.join_mock_worker(fixture.server, result["task_id"])
+            assert fixture.calls
+            browser.close()
+    finally:
+        fixture.doCleanups()
 
 
 def check_card(path: Path) -> None:
@@ -214,4 +270,6 @@ def check_card(path: Path) -> None:
 
 if __name__ == "__main__":
     default = Path(__file__).resolve().parents[1] / "src/harnessgrid/ui_assets/app.html"
-    check_card(Path(sys.argv[1]) if len(sys.argv) > 1 else default)
+    path = Path(sys.argv[1]) if len(sys.argv) > 1 else default
+    check_confirm_bridge(path)
+    check_card(path)

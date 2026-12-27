@@ -95,7 +95,7 @@ TOOLS_MANIFEST: list[dict[str, Any]] = [
     },
     {
         "name": "hgrid_plan",
-        "description": "FIRST action for explicit @HarnessGrid tasks including evaluation, comparison, copy/description optimization, proposals and diagnostics. Use council_decision for evaluations, comparisons, reviews, diagnostics, optimization proposals and recommendations. Show picker before work. If cards are unavailable or invisible, present the text preview or call hgrid_chat_plan show with this plan_id. Keep constraints in goal. Never substitute chat answers or host subagents. Wait for confirmation unless user explicitly requests execution with defaults.",
+        "description": "FIRST action for explicit @HarnessGrid tasks including evaluation, comparison, copy/description optimization, proposals and diagnostics. Use council_decision for evaluations, comparisons, reviews, diagnostics, optimization proposals and recommendations. Show picker before work. If cards are unavailable or invisible, set hgrid_chat_plan mode=chat then show this plan_id. Keep constraints in goal. Never substitute chat answers or host subagents. Wait for confirmation unless user explicitly requests execution with defaults.",
         "inputSchema": {
             "type": "object",
             "required": ["goal", "workspace_path"],
@@ -547,7 +547,7 @@ class HarnessGridMCPServer:
                 return self.interaction.resolve(request_params or {}, self.ui_enabled, arguments)
             self._chat_confirmation_required = True
             result = handle_chat(self, arguments)
-            if result.get("ok") and arguments.get("action") in ("create", "show"):
+            if result.get("ok") and arguments.get("action") == "create":
                 self.interaction.resolve(request_params or {}, self.ui_enabled, {"mode": "chat"})
             return result
         if name == "hgrid_capabilities":

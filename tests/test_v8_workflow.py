@@ -152,6 +152,8 @@ class WorkflowCardTest(IsolatedEnvTestCase):
         show = self.rpc(name="hgrid_chat_plan", arguments=dict(action="show", plan_id=card["plan_id"]),
                         _meta={"threadId": "a"})["structuredContent"]
         self.assertEqual(show["plan_id"], card["plan_id"])
+        self.assertTrue(self.has_card("a"))
+        self.assertTrue(self.mode("a", mode="chat")["ok"])
         self.assertEqual(plan()["interaction"], "chat")
         self.assertTrue(self.has_card("b"))
         self.assertFalse(self.has_card("a"))
@@ -161,6 +163,19 @@ class WorkflowCardTest(IsolatedEnvTestCase):
         self.assertTrue(self.mode("a", mode="plugin")["ok"])
         self.assertNotIn("preview_id", plan())
         self.assertFalse(self.calls)
+
+    def test_read_preview_then_native_confirm(self):
+        meta = {"threadId": "desktop-native"}
+        card = self.rpc(name="hgrid_plan", arguments=dict(goal="接力实现", workspace_path=str(self.work)), _meta=meta)["structuredContent"]
+        show = self.rpc(name="hgrid_chat_plan", arguments=dict(action="show", plan_id=card["plan_id"]), _meta=meta)["structuredContent"]
+        self.assertEqual(show["plan_id"], card["plan_id"])
+        self.assertTrue(self.has_card("desktop-native"))
+        stages = [row["stage_id"] for row in card["roster"]]
+        args = dict(plan_id=card["plan_id"], pinned_routes=dict.fromkeys(stages, self.ids[0]), fallback_routes={stage: [] for stage in stages})
+        result = self.rpc(name="hgrid_ui_execute_plan", arguments=args, _meta=meta)["structuredContent"]
+        self.assertIn("task_id", result, result)
+        self.join_mock_worker(self.server, result["task_id"])
+        self.assertTrue(self.calls)
 
     @patch.dict("os.environ", {"CODEX_THREAD_ID": "env-thread"})
     def test_host_thread_and_stale_card(self):
