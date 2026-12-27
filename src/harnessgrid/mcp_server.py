@@ -23,7 +23,7 @@ from .control import ControlService, MAX_MCP_PAYLOAD_BYTES, enforce_response_siz
 from .router.discovery import probe_local_harnesses, sync_discovered_routes
 from .router.state_db import StateDB
 from .security import atomic_write_json, sanitize_text
-from .ui_assets import APP_HTML_MIME, APP_HTML_URI, load_app_html
+from .ui_assets import APP_HTML_MIME, APP_HTML_URI, LEGACY_APP_HTML_URI, load_app_html
 from .workflow.engine import WorkflowEngine
 from .workflow.planner import looks_like_council_goal as _looks_like_council_goal
 from .workflow.playbooks import list_playbooks
@@ -1267,7 +1267,7 @@ class HarnessGridMCPServer:
         if method == "resources/read":
             params = msg.get("params") or {}
             uri = str(params.get("uri", ""))
-            if not self.ui_enabled or uri != APP_HTML_URI:
+            if not self.ui_enabled or uri not in (APP_HTML_URI, LEGACY_APP_HTML_URI):
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -1279,7 +1279,7 @@ class HarnessGridMCPServer:
                 "result": {
                     "contents": [
                         {
-                            "uri": APP_HTML_URI,
+                            "uri": uri,
                             "mimeType": APP_HTML_MIME,
                             "text": load_app_html(),
                         }

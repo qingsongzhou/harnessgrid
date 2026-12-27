@@ -37,7 +37,9 @@ class CodexPluginPackageTest(IsolatedEnvTestCase):
                 (ROOT / "src/harnessgrid/skills/harnessgrid/SKILL.md").read_bytes(),
             )
             server = json.loads((installed / manifest["mcpServers"]).read_text())["mcpServers"]["harnessgrid"]
-            uri = "ui://harnessgrid/app.html"
+            import hashlib
+            digest = hashlib.sha256((ROOT / "src/harnessgrid/ui_assets/app.html").read_bytes()).hexdigest()[:16]
+            uri = f"ui://harnessgrid/{digest}/app.html"
             messages = [
                 {
                     "id": 1,

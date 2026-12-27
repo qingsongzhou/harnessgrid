@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from hashlib import sha256
 from pathlib import Path
 
-APP_HTML_URI = "ui://harnessgrid/app.html"
+LEGACY_APP_HTML_URI = "ui://harnessgrid/app.html"
+_digest = sha256(Path(__file__).with_name("app.html").read_bytes()).hexdigest()[:16]
+APP_HTML_URI = f"ui://harnessgrid/{_digest}/app.html"
 APP_HTML_MIME = "text/html;profile=mcp-app"
 
 
