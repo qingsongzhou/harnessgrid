@@ -99,8 +99,11 @@ def preview(plan):
             return f"{name}（按量计费，{route}）"
         return f"{name}（{route.split(':')[2]}）" if route.count(":") >= 3 else name
 
+    shared = {}
     for row in plan["roster"]:
         primary = plan.get("pinned_routes", {}).get(row["stage_id"], row.get("route_id"))
+        if plan.get("council_dossier") and primary and primary != "__skip__":
+            shared.setdefault(row.get("model") or primary.rsplit(":", 1)[-1], []).append(row["stage_id"])
         if primary == "__skip__" or (row.get("skipped") and not primary):
             detail = "跳过"
         else:
@@ -108,6 +111,9 @@ def preview(plan):
             backups = [display(r) for r in row.get("fallback_route_ids", []) if r != primary]
             detail += "，替补 " + (" → ".join(backups) or "无")
         lines.append(f"{row['stage_id']} · {detail}")
+    for model, seats in shared.items():
+        if len(seats) > 1:
+            lines.append(f"{'、'.join(seats)} 使用同一模型 {model}，独立上下文，判断仍可能相关。")
     lines.extend(s.replace("在卡片手动确认", "在对话中确认") for s in plan.get("risk_notices", []))
     if metered:
         lines.append("包含按量计费模型，需明确授权费用。")

@@ -30,6 +30,8 @@ class CodexAdapter(HarnessAdapter):
         argv = [
             self.binary,
             "exec",
+            # Council invocations must not persist a reusable conversation for a later seat.
+            *(["--ephemeral"] if request.stage_id in {"analyst_a", "analyst_b", "analyst_c", "decision"} else []),
             "-c",
             "mcp_servers={}",
             "--skip-git-repo-check",

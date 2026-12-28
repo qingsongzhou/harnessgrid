@@ -1597,6 +1597,7 @@ class WorkflowEngine:
                 collected_for_gate = group_outputs.get(base_stage.collect_from_group) or {}
                 q_ok, q_code, q_msg = check_adjudication_quorum_and_perspectives(
                     collected_for_gate,
+                    pinned_routes=pinned_routes,
                     task_analysis=council_runtime_meta.get("task_analysis"),
                     planned_roster=roster,
                 )
@@ -1633,13 +1634,20 @@ class WorkflowEngine:
                         )
 
                 # Enforce anti-self-adjudication on failover whenever pool had enough distinct models for all active seats
-                if not stage_pin and distinct_pool_models >= active_seat_count:
+                if (not stage_pin or eff_confirmed) and distinct_pool_models >= active_seat_count:
                     candidate_ids = (
                         list(eff_confirmed)
                         if eff_confirmed is not None
                         else [item.route.route_id for item in self.selector.rank_routes(base_stage, strategy_override=strategy_override)]
                     )
-                    # Exclude routes that already authored an analyst report in this run (unless explicitly single-pinned across all seats)
+                    # A manual exception applies to the primary only, never to a backup.
+                    def explicitly_shared(rid: str) -> bool:
+                        return rid == stage_pin and all(
+                            pinned_routes.get(sid) and pinned_routes[sid] == report.get("route")
+                            for sid, report in collected_for_gate.items()
+                            if report.get("model") == by_rid[rid].model
+                        )
+
                     explicit_all_same = (
                         eff_confirmed is not None
                         and len(eff_confirmed) == 1
@@ -1649,7 +1657,8 @@ class WorkflowEngine:
                         non_self_ids = [
                             rid
                             for rid in candidate_ids
-                            if rid in by_rid and by_rid[rid].model not in active_analyst_models
+                            if rid in by_rid and (by_rid[rid].model not in active_analyst_models
+                                                  or explicitly_shared(rid))
                         ]
                         eligible_non_self = [rid for rid in non_self_ids if self.selector._is_eligible(by_rid[rid])[0]]
                         if not eligible_non_self:

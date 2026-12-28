@@ -2211,11 +2211,13 @@ class ControlService:
             primary_routes[stage_id] = primary
             confirmed[stage_id] = ordered_ids
         if plan.get("council_dossier"):
-            models = [routes[rid].model for sid, rid in primary_routes.items()
-                      if sid in {"analyst_a", "analyst_b", "analyst_c", "decision"}
-                      and rid != SKIP_ROUTE_SENTINEL]
-            if len(models) != len(set(models)):
-                raise ValueError("Independent council seats require distinct models.")
+            owners: dict[str, list[str]] = {}
+            for sid, rid in primary_routes.items():
+                if sid in {"analyst_a", "analyst_b", "analyst_c", "decision"} and rid != SKIP_ROUTE_SENTINEL:
+                    owners.setdefault(routes[rid].model, []).append(sid)
+            for seats in owners.values():
+                if len(seats) > 1 and any(pins.get(s) != primary_routes[s] for s in seats):
+                    raise ValueError("Repeated council models require explicit pins for all shared seats.")
         return primary_routes, confirmed
 
     def sync_channel_models(self, *, account_id: str) -> dict[str, Any]:

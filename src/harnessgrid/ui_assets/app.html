@@ -1831,7 +1831,12 @@
       const taskBadge = d.task_id ? ` · ${d.task_id}` : "";
       const pruningEntries = d.recommendation && d.recommendation.pruning_reasons
         ? Object.entries(d.recommendation.pruning_reasons) : [];
-      const riskNotices = Array.isArray(d.risk_notices) ? d.risk_notices : [];
+      const riskNotices = Array.isArray(d.risk_notices) ? [...d.risk_notices] : [];
+      const models = p.items.map(s => routeFor(s.ids[0])?.model).filter(Boolean);
+      if (council && new Set(models).size < models.length) {
+        riskNotices.push(L("同一模型使用独立上下文，判断仍可能相关。",
+          "Repeated models use separate contexts but may share blind spots."));
+      }
       return `<div class="shell-card"><div class="card v8"><div class="pad">
         <header class="line"><b>HarnessGrid<span class="mono" style="font-size:11px;font-weight:400;color:var(--text-muted);">${esc(taskBadge + revBadge)}</span></b>${renderLangButton()}</header>
         ${d.goal ? `<div class="council-notice" style="background:var(--bg-subtle);border-color:var(--border-hairline);margin:4px 0 8px;"><strong style="font-size:11.5px;color:var(--text-secondary);">${L("任务目标","Goal")}：</strong><span>${esc(d.goal)}</span></div>` : ""}

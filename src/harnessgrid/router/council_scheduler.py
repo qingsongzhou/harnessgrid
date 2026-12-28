@@ -1178,7 +1178,8 @@ def schedule_adjudicator_first_council(
                     if total_distinct_models >= 2 and (ra.route_id == rb.route_id or ra.model == rb.model):
                         continue
                     if distinct_models_outside_d >= 2 and d_route is not None:
-                        if ra.model == d_route.model or rb.model == d_route.model:
+                        if ((ra.model == d_route.model and not (eff_a_pin and d_pin))
+                                or (rb.model == d_route.model and not (eff_b_pin and d_pin))):
                             continue
                 pa_id = rpool_by_id[ra.route_id]
                 pb_id = rpool_by_id[rb.route_id]
@@ -1366,6 +1367,13 @@ def schedule_adjudicator_first_council(
             continue
         previous = owners.setdefault(route.model, sid)
         if previous != sid:
+            if pins.get(sid) == route.route_id and pins.get(previous) in route_by_id and (
+                route_by_id[pins[previous]].model == route.model
+            ):
+                risk_notices.append(
+                    f"{previous} 与 {sid} 手动指定同一模型 {route.model}，使用独立上下文，判断仍可能相关。"
+                )
+                continue
             pin_conflicts.append({
                 "stage_id": sid, "route_id": route.route_id, "model": route.model,
                 "code": "pinned_model_collision",

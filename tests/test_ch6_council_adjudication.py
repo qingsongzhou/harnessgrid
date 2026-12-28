@@ -154,6 +154,69 @@ class TestChapter6CouncilAdjudication(IsolatedEnvTestCase):
             self.assertNotIn("优化前", text["user_message"])
             self.assertEqual(len(adapter.calls), 0)
 
+    def test_manual_shared_decision_and_fresh_codex_contexts(self):
+        from unittest.mock import patch
+        from harnessgrid.contracts import HarnessRequest
+        from harnessgrid.harnesses.codex import CodexAdapter
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg, db, dt, _ = _seed_db_from_frozen_snapshot(root)
+            srv = HarnessGridMCPServer(cfg, db, engine=WorkflowEngine(cfg, db))
+            ws = root / "ws"
+            ws.mkdir()
+            astra = "local:codex:codex_plus:gpt-6.3-astra"
+            grok = "local:grok:grok_build:grok-4.7"
+            pins = dict(analyst_a=astra, analyst_b=grok, decision=astra)
+            plan = srv.control.plan_task(goal=SIX_CANONICAL_CASES[1][1], workspace_path=str(ws),
+                playbook_id="council_decision", workflow={"workflow_mode": "council"},
+                pinned_routes=pins, now_dt=dt)
+            chosen, _ = srv.control.confirm_plan_routes(plan, pins, {})
+            for seat, rid in pins.items():
+                self.assertEqual(chosen[seat], rid)
+            route = next(r for r in db.list_routes() if r.route_id == astra)
+            with patch("harnessgrid.harnesses.codex.run_subprocess_isolated",
+                       return_value=(0, "{}", "", 1, False)) as run:
+                adapter = CodexAdapter()
+                for sid, prompt in [("analyst_a", "PRIVATE_A"), ("decision", "REPORT_A REPORT_B")]:
+                    adapter.invoke(HarnessRequest("test", sid, route, prompt, ws))
+                self.assertEqual(run.call_count, 2)
+                for call in run.call_args_list:
+                    self.assertIn("--ephemeral", call.args[0])
+                    self.assertNotIn("resume", call.args[0])
+                self.assertEqual(run.call_args.kwargs["stdin_text"], "REPORT_A REPORT_B")
+
+            prompts = {}
+
+            def handler(req, _attempt):
+                prompts[req.stage_id] = (req.route.route_id, req.prompt)
+                report = (f"## EVIDENCE_{req.stage_id}\n- Concrete evidence line 1\n"
+                          "- Risk boundary line 2\n建议：需核对。")
+                if req.stage_id == "decision":
+                    report = ("OUTCOME: SYNTHESIZE\n关键依据：综合 Seat A 的证据和 Seat B 的权限边界。\n"
+                              "未采纳理由：全局授权范围过大。\n残余风险：工具支持情况仍需核查。\n"
+                              "改变结论的条件：客户端支持回调。\n下一步：按阶段验证权限。")
+                return HarnessResponse(0, report, "", req.route.model)
+
+            mock = MockHarnessAdapter(handler)
+            engine = WorkflowEngine(cfg, db, adapters={"codex": mock, "grok": mock})
+            result = engine.run_task(goal="评估子任务权限继承与恢复方案", workspace_path=ws,
+                playbook_id="council_decision", pinned_routes=pins,
+                confirmed_routes={seat: [rid] for seat, rid in pins.items()})
+            self.assertEqual({s: p[0] for s, p in prompts.items()}, pins)
+            for seat in ("analyst_a", "analyst_b"):
+                self.assertNotIn("EVIDENCE_analyst_", prompts[seat][1])
+                self.assertIn("EVIDENCE_" + seat, prompts["decision"][1])
+            self.assertTrue((engine.runs_dir / result["task_id"] / "council" / "decision.md").exists())
+            shared = {"analyst_a": astra, "analyst_b": astra}
+            reports = {s: dict(model="astra", route=r, content=s) for s, r in shared.items()}
+            gate = check_adjudication_quorum_and_perspectives
+            self.assertFalse(gate(reports)[0])
+            self.assertTrue(gate(reports, pinned_routes=shared)[0])
+            self.assertFalse(gate(reports, pinned_routes=pins)[0])
+            reports["analyst_b"]["content"] = "analyst_a"
+            self.assertFalse(gate(reports, pinned_routes=shared)[0])
+
     def test_snapshot_roundtrip_and_legacy_read(self):
         from harnessgrid.router.state_db import StateStoreUnavailableError
         with tempfile.TemporaryDirectory() as tmp:
@@ -624,10 +687,12 @@ class TestChapter6CouncilAdjudication(IsolatedEnvTestCase):
                 playbook_id="council_decision", workflow={"workflow_mode": "council"},
                 pinned_routes=pins, now_dt=eval_dt,
             )
-            self.assertIn("pinned_model_collision", [
+            self.assertNotIn("pinned_model_collision", [
                 item["code"] for item in duplicate["council_dossier"]["pin_conflicts"]])
-            with self.assertRaises(ValueError):
-                ctl.confirm_plan_routes(duplicate, pins, {})
+            chosen, _ = ctl.confirm_plan_routes(duplicate, pins, {})
+            self.assertEqual(chosen["analyst_a"], chosen["analyst_b"])
+            with self.assertRaisesRegex(ValueError, "explicit pins"):
+                ctl.confirm_plan_routes(duplicate, {"analyst_a": carbon}, {})
             pinned_ok = ctl.plan_task(
                 goal=SIX_CANONICAL_CASES[1][1],
                 workspace_path=str(ws),
@@ -933,6 +998,13 @@ class TestChapter6CouncilAdjudication(IsolatedEnvTestCase):
             stale = srv._call_tool("hgrid_chat_plan", {
                 "action": "confirm", "plan_id": v1["plan_id"], "preview_id": v3_chat["preview_id"]})
             self.assertEqual(stale["error"], "stale_chat_preview")
+            astra = "local:codex:codex_plus:gpt-6.3-astra"
+            shared = srv._call_tool("hgrid_chat_plan", {
+                "action": "edit", "plan_id": v1["plan_id"], "preview_id": edited["preview_id"],
+                "pinned_routes": {"analyst_a": astra, "decision": astra,
+                                  "analyst_b": "local:grok:grok_build:grok-4.7"}})
+            self.assertTrue(shared["ok"], shared)
+            self.assertIn("独立上下文", shared["user_message"])
             self.assertEqual(len(adapter.calls), 0)
 
             # Offline preview_only_compare switch preserves legacy active roster while recording new roster diff!

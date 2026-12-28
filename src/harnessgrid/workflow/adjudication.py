@@ -76,6 +76,7 @@ def check_adjudication_quorum_and_perspectives(
     *,
     task_analysis: CouncilTaskAnalysis | None = None,
     planned_roster: Sequence[Mapping[str, Any]] | None = None,
+    pinned_routes: Mapping[str, str] | None = None,
     min_valid_reports: int = 2,
 ) -> tuple[bool, str | None, str | None]:
     """Verify >= 2 valid independent reports AND presence of any mandatory specialist perspective (6.5)."""
@@ -89,11 +90,19 @@ def check_adjudication_quorum_and_perspectives(
         if len(witnesses) < (2 if task_analysis.requires_dual_vision else 1):
             return False, "critical_visual_perspective_missing", "有效目视报告不足，暂停裁决，需补齐视觉证据。"
     minimum = max(2, min_valid_reports)
-    models = {str(info.get("model") or planned.get(sid, {}).get("model") or "").strip()
-              for sid, info in valid.items()} - {"", "unknown"}
+    # Only the explicitly selected primary may share a model. A fallback is not a manual pin.
+    models: dict[str, list[str]] = {}
+    for sid, info in valid.items():
+        model = str(info.get("model") or planned.get(sid, {}).get("model") or "").strip()
+        models.setdefault(model, []).append(sid)
+    unexpected = any(
+        len(seats) > 1 and any(not (pinned_routes or {}).get(sid)
+                               or pinned_routes[sid] != valid[sid].get("route") for sid in seats)
+        for seats in models.values()
+    )
     contents = {info["content"].strip() for info in valid.values()}
-    if min(len(models), len(contents)) < minimum or len(models) != len(valid) or len(contents) != len(valid):
-        return False, "insufficient_independent_reports", f"需要至少 {minimum} 份来自不同模型且内容独立的有效报告。"
+    if unexpected or {"", "unknown"}.intersection(models) or len(contents) < minimum or len(contents) != len(valid):
+        return False, "insufficient_independent_reports", f"需要至少 {minimum} 份内容独立的有效报告，同模型席位须手动指定。"
 
     return True, None, None
 
