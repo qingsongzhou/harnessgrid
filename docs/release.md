@@ -27,7 +27,7 @@
    - `dsh` (`dsh --profile headless`) exposes `profile-default` (`supports_model_selection = false`) with no unfulfillable per-stage model picker.
    - `README.md`, `README.zh-CN.md`, and `SECURITY.md` accurately disclose `agy --dangerously-skip-permissions` (`sandbox_write`), `dsh --approval-policy never` (all invocations), and that Git worktrees / folder copies isolate edits rather than providing an OS/VM sandbox.
 4. On **each** desktop client (Codex and Antigravity), use a clean profile and a synthetic repository. Record versions, package hash, first-run timing, redacted screenshots, observed routes, and verdict in the table below. Use approved test channels only. Simulate rate limits with test adapters; never spend live quota to cause them.
-5. Keep a separate record per scenario below. Mark any skipped or unobserved item explicitly. Require passing CI on the final candidate commit, zero gitleaks findings, no unapproved charges, no unapproved substitutions, no false success, no user file loss, and owner approval before public visibility or publishing artifacts.
+5. Keep a separate record per scenario below. Mark any skipped or unobserved item explicitly. Manually dispatch the Release checks workflow on the final candidate ref and require all eight Linux/macOS jobs on Python 3.11–3.14 to pass before promotion. Daily main/PR CI checks Linux on Python 3.11 and 3.13; the full matrix also runs weekly and on `v*` tags. Require zero gitleaks findings, no unapproved charges, no unapproved substitutions, no false success, no user file loss, and owner approval before public visibility or publishing artifacts.
 
 ### Native host clean-environment acceptance · 原生宿主干净环境验收（P0-4）
 

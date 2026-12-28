@@ -6,9 +6,16 @@ import vm from "node:vm";
 const html = readFileSync(new URL("../src/harnessgrid/ui_assets/app.html", import.meta.url), "utf8");
 const script = html.split("<script>")[1].split("</script>")[0];
 
+function createCardContext(globals) {
+  return vm.createContext({
+    ...globals,
+    document: { addEventListener() {}, ...globals.document },
+  });
+}
+
 test("preview waits, default launch displays progress without a second execute", () => {
   const polls = [];
-  const context = vm.createContext({
+  const context = createCardContext({
     window: { addEventListener() {} }, document: { documentElement: { dataset: {} } },
     navigator: { language: "en" }, setTimeout() {}, clearTimeout() {}, polls,
   });
@@ -26,7 +33,7 @@ test("preview waits, default launch displays progress without a second execute",
 });
 
 test("light preset selects distinct subscription channels and skips C", () => {
-  const context = vm.createContext({
+  const context = createCardContext({
     window: { addEventListener() {} }, document: { documentElement: { dataset: {} } },
     navigator: { language: "en" }, setTimeout() {},
   });
@@ -45,7 +52,7 @@ test("light preset selects distinct subscription channels and skips C", () => {
 for (const mode of ["accepted", "unsupported", "rejected", "error", "launchFailed", "replayed"]) {
   test("card launch notification: " + mode, async () => {
     const messages = [], polls = [], toasts = [];
-    const context = vm.createContext({
+    const context = createCardContext({
       window: { addEventListener() {} }, document: { documentElement: { dataset: {} } },
       navigator: { language: "en" }, setTimeout() {}, clearTimeout() {}, polls, toasts,
     });
@@ -122,7 +129,7 @@ for (const mode of ["accepted", "unsupported", "rejected", "error", "launchFaile
 test("only original frame restores pending delivery and retries until acknowledged", async () => {
   const history = {state: {host: 1}, replaceState(value) { this.state = value; }};
   function load(history) {
-    const context = vm.createContext({
+    const context = createCardContext({
       window: {history, addEventListener() {}}, document: {documentElement: {dataset: {}}},
       navigator: {language: "en"}, setTimeout() {}, clearTimeout() {},
     });
@@ -156,7 +163,7 @@ test("only original frame restores pending delivery and retries until acknowledg
 test("original frame discovers external recovery and replays unacknowledged history", async () => {
   const history = {state:{}, replaceState(v) {this.state = v;}}, timers = [], sent = [];
   function load() {
-    const context = vm.createContext({
+    const context = createCardContext({
       window:{history, addEventListener() {}}, document:{documentElement:{dataset:{}}},
       navigator:{language:"en"}, setTimeout(fn, ms) {return timers.push({fn, ms});}, clearTimeout() {},
     });
@@ -194,7 +201,7 @@ test("original frame discovers external recovery and replays unacknowledged hist
 });
 
 function notificationFixture() {
-  const context = vm.createContext({
+  const context = createCardContext({
     window: {addEventListener() {}}, document: {documentElement: {dataset: {}}},
     navigator: {language: "zh"}, setTimeout() {}, clearTimeout() {},
   });
@@ -252,7 +259,7 @@ test("Codex routine progress stays on card, fallback still reaches chat", async 
 
 test("fast completion retires a rejected launch without replay", async () => {
   const timers = [], messages = [];
-  const context = vm.createContext({
+  const context = createCardContext({
     window: {addEventListener() {}}, document: {documentElement: {dataset: {}}},
     navigator: {language: "en"}, setTimeout(fn) { timers.push(fn); }, clearTimeout() {},
   });
@@ -270,7 +277,7 @@ test("fast completion retires a rejected launch without replay", async () => {
 });
 
 test("intermediate notification retries rejection and deduplicates acknowledgments", async () => {
-  const context = vm.createContext({
+  const context = createCardContext({
     window: {addEventListener() {}}, document: {documentElement: {dataset: {}}},
     navigator: {language: "en"}, setTimeout() {}, clearTimeout() {},
   });
@@ -285,7 +292,7 @@ test("intermediate notification retries rejection and deduplicates acknowledgmen
 });
 
 test("fallback feedback is scoped to the launching card and event", async () => {
-  const context = vm.createContext({
+  const context = createCardContext({
     window: { addEventListener() {} }, document: { documentElement: { dataset: {} } },
     navigator: { language: "en" }, setTimeout() {}, clearTimeout() {},
   });
@@ -305,7 +312,7 @@ test("fallback feedback is scoped to the launching card and event", async () => 
 test("concurrent failover and terminal notifications serialize ui/message calls", async () => {
   const events = [];
   let inFlight = 0, maxInFlight = 0;
-  const context = vm.createContext({
+  const context = createCardContext({
     window: { addEventListener() {} }, document: { documentElement: { dataset: {} } },
     navigator: { language: "en" }, setTimeout() {}, clearTimeout() {},
   });
@@ -341,7 +348,7 @@ test("reloaded plan card recovers active run polling when task notify is pending
       hgrid_pending_notify_tasks_v1: ["tsk_abcdef0123"],
     },
   };
-  const context = vm.createContext({
+  const context = createCardContext({
     window: { addEventListener() {}, history: { state: historyState, replaceState(s) { this.state = s; } } },
     document: { documentElement: { dataset: {} } },
     navigator: { language: "en" }, setTimeout() {}, clearTimeout() {}, polls,
@@ -356,7 +363,7 @@ test("reloaded plan card recovers active run polling when task notify is pending
 });
 
 test("relay card displays auto-pruned stages and allows one-click stage toggle restore", () => {
-  const context = vm.createContext({
+  const context = createCardContext({
     window: { addEventListener() {} },
     document: { documentElement: { dataset: {} }, getElementById() { return null; }, querySelectorAll() { return []; } },
     navigator: { language: "zh-CN" }, setTimeout() {}, clearTimeout() {},
@@ -404,7 +411,7 @@ test("relay card displays auto-pruned stages and allows one-click stage toggle r
 
 test("primary-only (priority=0) council and relay runs emit milestone progress notifications without failover", async () => {
   const sent = [];
-  const context = vm.createContext({
+  const context = createCardContext({
     window: { addEventListener() {} }, document: { documentElement: { dataset: {} } },
     navigator: { language: "zh-CN" }, setTimeout() {}, clearTimeout() {},
   });
@@ -599,7 +606,7 @@ test("freshly remounted opaque-origin iframe (null history.state + SecurityError
         throw new Error("SecurityError: Failed to execute 'replaceState' on 'History'");
       },
     };
-    const ctx = vm.createContext({
+    const ctx = createCardContext({
       window: { addEventListener() {}, history: opaqueHistory },
       document: { documentElement: { dataset: {} } },
       navigator: { language: "zh-CN" },
@@ -682,7 +689,7 @@ test("freshly remounted opaque-origin iframe (null history.state + SecurityError
 
 test("plan card displays bound goal, revision, quota explainability, recomputes on mode switch, and sends identity on execute", async () => {
   const toolCalls = [];
-  const context = vm.createContext({
+  const context = createCardContext({
     window: { addEventListener() {} },
     document: { documentElement: { dataset: {} }, getElementById() { return null; }, querySelectorAll() { return []; } },
     navigator: { language: "zh-CN" },
@@ -799,7 +806,7 @@ test("plan card displays bound goal, revision, quota explainability, recomputes 
 });
 
 test("council card keeps concise roster and preserves optional C seat recommendation", () => {
-  const context = vm.createContext({
+  const context = createCardContext({
     window: { addEventListener() {} },
     document: { documentElement: { dataset: {} }, getElementById() { return null; }, querySelectorAll() { return []; } },
     navigator: { language: "zh-CN" },
@@ -898,7 +905,7 @@ test("confirm button switches to disabled running state with live elapsed timer 
   let cleared = 0;
   let now = 1000000;
   const clockNodes = [{ textContent: "0s" }];
-  const context = vm.createContext({
+  const context = createCardContext({
     Date: { now: () => now },
     window: { addEventListener() {} },
     document: {
@@ -1014,7 +1021,7 @@ test("confirm button switches to disabled running state with live elapsed timer 
 });
 
 test("waiting and failed cards render localized, escaped blocker suggestions", () => {
-  const context = vm.createContext({
+  const context = createCardContext({
     window: { addEventListener() {} }, document: { documentElement: { dataset: {} } },
     navigator: { language: "en" }, setTimeout() {},
   });
