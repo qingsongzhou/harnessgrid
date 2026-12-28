@@ -154,6 +154,77 @@ class TestChapter6CouncilAdjudication(IsolatedEnvTestCase):
             self.assertNotIn("优化前", text["user_message"])
             self.assertEqual(len(adapter.calls), 0)
 
+    def test_grok_terminal_evidence(self):
+        from harnessgrid.harnesses.generic_cli import grok_result
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "events.jsonl"
+            raw = json.dumps(dict(sessionId="test", stopReason="end_turn", text="report"))
+            self.assertEqual(grok_result(raw, path, "test"), (0, "report", ""))
+            self.assertNotEqual(grok_result(raw, path, "other")[0], 0)
+            self.assertNotEqual(grok_result("partial", path, "test")[0], 0)
+            for tool, wait in [("web_fetch", 19), ("shell", 30)]:
+                path.write_text(json.dumps(dict(type="permission_resolved", decision="cancelled",
+                                                tool_name=tool, wait_ms=wait)))
+                self.assertEqual(grok_result(raw, path, "test"), (65, "", "permission_cancelled"))
+            path.write_text('{"type":"permission_resolved","decision":"deny"}')
+            self.assertEqual(grok_result(raw, path, "test")[2], "permission_denied")
+
+    def test_invalid_seat_and_decision_recovery(self):
+        from harnessgrid.workflow.engine import validate_parallel_review
+        progress = "我先按只读范围核对设计文档和现有实现，再独立给出席位 B 的裁决。\n\n设计文档已读到。接下来只核对仓库里的审批、报告校验和候补路径，不改文件、不跑测试。"
+        self.assertFalse(validate_parallel_review(progress)[0])
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            cfg, db, _, _ = _seed_db_from_frozen_snapshot(ws)
+            astra = "local:codex:codex_plus:gpt-6.3-astra"
+            grok = "local:grok:grok_build:grok-4.7"
+            pins = dict(analyst_a=astra, analyst_b=grok, decision=astra)
+            routes = {seat: [rid] for seat, rid in pins.items()}
+            routes["analyst_b"].append(grok + "-build-fast")
+            counts = {}
+            def handler(req, _attempt):
+                sid = req.stage_id
+                counts[sid] = counts.get(sid, 0) + 1
+                text = f"建议保留 {sid} 的校验。依据：缺少事件会导致误判。"
+                if sid == "analyst_b" and req.route.route_id == grok:
+                    text = progress
+                if sid == "decision":
+                    text = "无格式" if counts[sid] == 1 else (
+                        "OUTCOME: SYNTHESIZE\n关键依据：综合 Seat A 的证据和 Seat B 的权限边界。\n"
+                        "未采纳理由：全局授权范围过大。\n残余风险：工具支持情况仍需核查。\n"
+                        "改变结论的条件：客户端支持回调。\n下一步：按阶段验证权限。")
+                return HarnessResponse(0, text, "", req.route.model)
+            mock = MockHarnessAdapter(handler)
+            engine = WorkflowEngine(cfg, db, adapters={"codex": mock, "grok": mock})
+            result = engine.run_task(goal="评估子任务权限继承与恢复方案", workspace_path=ws,
+                playbook_id="council_decision", pinned_routes=pins, confirmed_routes=routes)
+            self.assertEqual(counts, dict(analyst_a=1, analyst_b=3, decision=2), result)
+            run = engine.runs_dir / result["task_id"]
+            self.assertTrue((run / "council" / "decision.md").exists())
+            checkpoint = engine._load_checkpoint(run)
+            checkpoint["completed_stages"].remove("decision")
+            db.update_task(result["task_id"], status="failed")
+            bad = checkpoint["group_outputs"]["analysts"]["analyst_b"]
+            import hashlib
+            bad.update(content=progress, sha256=hashlib.sha256(progress.encode()).hexdigest())
+            engine._save_checkpoint(run, checkpoint)
+            resumed = engine.resume_task(result["task_id"])
+            self.assertEqual(counts, dict(analyst_a=1, analyst_b=6, decision=3), resumed)
+            self.assertEqual(resumed["status"], "ready_to_apply")
+            self.assertTrue((run / "stage_errors.log").is_file())
+
+            def blocked(req, attempt):
+                if req.stage_id == "analyst_b":
+                    return HarnessResponse(65, "", "permission_cancelled", req.route.model)
+                return handler(req, attempt)
+            cancelled = MockHarnessAdapter(blocked)
+            failed = WorkflowEngine(cfg, db, adapters={"codex": cancelled, "grok": cancelled}).run_task(
+                goal="独立评估取消事件", workspace_path=ws, playbook_id="council_decision",
+                pinned_routes=pins, confirmed_routes=routes)
+            self.assertEqual(failed["status"], "failed")
+            self.assertCountEqual([req.stage_id for req in cancelled.calls], ["analyst_a", "analyst_b"])
+            self.assertIn("permission_cancelled", (engine.runs_dir / failed["task_id"] / "stage_errors.log").read_text())
+
     def test_manual_shared_decision_and_fresh_codex_contexts(self):
         from unittest.mock import patch
         from harnessgrid.contracts import HarnessRequest

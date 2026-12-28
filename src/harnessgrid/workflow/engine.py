@@ -131,6 +131,7 @@ def validate_parallel_review(raw_text: str) -> tuple[bool, str | None]:
     parts = [s for s in sentences if s]
     progress_only = parts and all(
         _PREAMBLE_ONLY_ZH_RE.match(s) or _PREAMBLE_ONLY_EN_RE.match(s)
+        or re.match(r"^(?:我先按|接下来(?:只|将|我|会)|.{1,24}已读到$|正在(?:读取|核对|检查))", s)
         or re.match(r"^(?:本次)?(?:评审|分析|检查)范围(?:限定在|为|包括)", s)
         for s in parts
     )
@@ -633,7 +634,8 @@ class WorkflowEngine:
         if clock is None:
             clock = {}
         decision = self.selector.select_routes(stage, strategy_override=strategy_override)
-        ranked = decision.ranked
+        ranked = list(decision.ranked)
+        repairing = None
         if not ranked:
             if decision.requires_confirmation:
                 code = decision.confirmation_reason or "confirmation_required"
@@ -669,7 +671,7 @@ class WorkflowEngine:
                 continue
 
             # Enforce authorization boundary on failover hops (never silently escalate billing or scarce impl)
-            if idx > 0:
+            if idx > 0 and candidate is not repairing:
                 if failover_hops >= MAX_STAGE_FAILOVERS:
                     self._emit_event(
                         task_id=task_id,
@@ -826,7 +828,8 @@ class WorkflowEngine:
                         task_id=task_id,
                         stage_id=stage.stage_id,
                         route=route,
-                        prompt=prompt,
+                        prompt=prompt + ("\n上次输出无效。仅提交完整报告，严格逐行遵守所有必填字段，不要报告进度。"
+                                         if candidate is repairing else ""),
                         cwd=exec_cwd,
                         write_mode=stage.write_mode,
                         extra_env=extra_env,
@@ -860,6 +863,18 @@ class WorkflowEngine:
                                  user_message="本次调用已返回，正在检查结果。",
                                  tech_detail={"duration_ms": resp.duration_ms, "exit_code": resp.exit_code,
                                               "route_id": route.route_id})
+                if resp.exit_code == 65 and resp.stderr in {
+                    "permission_cancelled", "permission_denied", "turn_cancelled",
+                    "grok_events_unreadable", "grok_incomplete_turn", "grok_invalid_result"
+                }:
+                    code = resp.stderr
+                    self._record_stage_error(self.runs_dir / task_id, stage_id=stage.stage_id,
+                                             route_id=route.route_id, exit_code=65, error_code=code,
+                                             stderr=code, stdout="")
+                    self._emit_event(task_id=task_id, stage_id=stage.stage_id, event_type="stage_failed",
+                                     user_message=f"{stage.stage_id} 未正常结束（{code}），保留已完成报告，未重放受阻操作。",
+                                     tech_detail={"code": code, "route_id": route.route_id})
+                    return False, resp, candidate, code
                 # Only retry unavailable reviewers. A negative review must never be shopped around.
                 if stage.role_type == "verifier":
                     output = resp.stdout or ""
@@ -900,6 +915,29 @@ class WorkflowEngine:
                                 user_message=humanize_invalid_review(stage.stage_id, code),
                                 tech_detail={"route_id": route.route_id, "code": code},
                             )
+                            self._record_stage_error(self.runs_dir / task_id, stage_id=stage.stage_id,
+                                                     route_id=route.route_id, exit_code=resp.exit_code,
+                                                     error_code=code, stderr=resp.stderr, stdout=resp.stdout)
+                            if stage.write_mode == "read_only" and stage.parallel_group != "custom_parallel":
+                                if (repairing is None and route.cost_mode == CostMode.SUBSCRIPTION_QUOTA
+                                        and stage.confirmed_route_ids and code != "pending_roster_review"):
+                                    repairing = candidate
+                                    ranked.insert(idx + 1, candidate)
+                                    self._emit_event(task_id=task_id, stage_id=stage.stage_id,
+                                        event_type="repair_triggered", user_message="报告不完整，请原席补交一次。",
+                                        tech_detail={"code": code, "route_id": route.route_id})
+                                    continue
+                                if idx + 1 < len(ranked) and stage.confirmed_route_ids:
+                                    nxt = ranked[idx + 1].route.route_id
+                                    if nxt in stage.confirmed_route_ids and ranked[idx + 1].route.cost_mode == CostMode.SUBSCRIPTION_QUOTA:
+                                        entry = dict(stage=stage.stage_id, skipped_route=route.route_id,
+                                                     next_route=nxt, reason=code)
+                                        failovers.append(entry)
+                                        self.state_db.update_decision_record_execution(task_id=task_id, runtime_failover=entry)
+                                        self._emit_event(task_id=task_id, stage_id=stage.stage_id,
+                                            event_type="route_failover", user_message=f"{stage.stage_id} 报告无效（{code}），转已确认替补 {ranked[idx + 1].route.model}。",
+                                            tech_detail={**entry, "code": code})
+                                        continue
                             return False, resp, candidate, code
                     self.state_db.record_route_outcome(route.route_id, outcome="success", duration_ms=resp.duration_ms)
                     routes_used.append(
@@ -1327,6 +1365,34 @@ class WorkflowEngine:
                         continue
                     active_batch.append(s)
 
+                if playbook.playbook_id == "council_decision":
+                    bucket = group_outputs.setdefault(group_name, {})
+                    for seat in active_batch:
+                        sid = seat.stage_id
+                        if sid not in completed:
+                            continue
+                        info = bucket.get(sid, {})
+                        report = info.get("content") or ""
+                        if sha256_bytes(report.encode()) != info.get("sha256"):
+                            path = run_dir / "council" / f"{sid}.md"
+                            report = path.read_text(encoding="utf-8").removesuffix("\n") if path.is_file() else ""
+                        if info and sha256_bytes(report.encode()) != info.get("sha256"):
+                            self.state_db.update_task(task_id, status="failed")
+                            self._emit_event(task_id=task_id, stage_id=sid, event_type="task_failed_closed",
+                                             user_message="席位报告校验值不匹配，恢复已停止。",
+                                             tech_detail={"code": "incomplete_report"})
+                            return dict(task_id=task_id, status="failed", error_code="incomplete_report")
+                        if validate_parallel_review(report)[0]:
+                            continue
+                        for key in (sid, "decision"):
+                            if key in completed:
+                                completed.remove(key)
+                            stage_outputs.pop(key, None)
+                            hashes.pop(key, None)
+                        bucket.pop(sid, None)
+                        self._emit_event(task_id=task_id, stage_id=sid, event_type="stage_invalid_report",
+                                         user_message=f"{sid} 断点报告无效，仅重做缺失席位和裁决。",
+                                         tech_detail={"code": "invalid_checkpoint_review"})
                 pending_batch = [s for s in active_batch if s.stage_id not in completed]
                 if not pending_batch:
                     continue
@@ -1405,6 +1471,9 @@ class WorkflowEngine:
                         "Lead with a short decision brief. Use headings for evidence, counterevidence, "
                         "risks and action items. Avoid repeating the question. "
                         "Return only the completed independent report without progress updates. "
+                        "Use only permitted read-only tools. Never request new permissions or run tests. "
+                        "If a source is inaccessible, do not retry that action. Identify missing evidence "
+                        "and separate verified findings from assumptions. "
                         "Include concrete findings, supporting evidence, trade-offs, risks and a recommendation. "
                         "Keep the report concise and high-signal (target <= 1,800 words unless exhaustive length was requested)."
                     )

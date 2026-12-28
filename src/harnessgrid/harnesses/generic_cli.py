@@ -2,10 +2,46 @@
 
 from __future__ import annotations
 
+import json
 import shutil
+import uuid
+from pathlib import Path
+from urllib.parse import quote
 from typing import Any, Sequence
 
 from .base import HarnessAdapter, HarnessRequest, HarnessResponse, build_clean_subprocess_env, run_subprocess_isolated
+
+
+def grok_result(raw: str, events: Path, session: str) -> tuple[int, str, str]:
+    """Never count partial print-mode text as a completed Grok turn."""
+    try:
+        with events.open(encoding="utf-8") as stream:
+            for line in stream:
+                event = json.loads(line)
+                if event.get("type") == "permission_resolved":
+                    if event.get("decision") in {"deny", "denied", "reject", "rejected"}:
+                        return 65, "", "permission_denied"
+                    if event.get("decision") == "cancelled":
+                        return 65, "", "permission_cancelled"
+                if event.get("type") == "turn_ended":
+                    if event.get("outcome") == "cancelled":
+                        return 65, "", ("permission_cancelled" if event.get("cancellation_category")
+                                        == "permission_cancelled" else "turn_cancelled")
+                    if event.get("outcome") in {"error", "failed", "timeout"}:
+                        return 65, "", "grok_incomplete_turn"
+    except FileNotFoundError:
+        pass  # Some profiles don't persist sessions. Require a structured final result.
+    except (OSError, ValueError, AttributeError):
+        return 65, "", "grok_events_unreadable"
+    try:
+        result = json.loads(raw)
+        if (result.get("sessionId", result.get("session_id")) != session
+                or result.get("stopReason") != "end_turn" or result.get("is_error")
+                or not isinstance(result.get("text"), str)):
+            return 65, "", "grok_incomplete_turn"
+        return 0, result["text"], ""
+    except (ValueError, AttributeError):
+        return 65, "", "grok_invalid_result"
 
 
 class GenericCLIAdapter(HarnessAdapter):
@@ -45,6 +81,13 @@ class GenericCLIAdapter(HarnessAdapter):
             "write_mode": request.write_mode,
         }
         argv = [part.format(**mapping) for part in self.command_template]
+        council = self.harness_name == "grok" and request.write_mode == "read_only" and (
+            request.stage_id.startswith("analyst_") or request.stage_id == "decision")
+        if council:
+            session = str(uuid.uuid4())
+            argv[1:1] = ["--session-id", session, "--output-format", "json",
+                         "--permission-mode", "dontAsk",
+                         "--tools", "read_file,grep,list_dir,web_search,web_fetch"]
         # Grant non-interactive write permission in isolated sandbox_write stages for agy
         if self.harness_name == "antigravity" and request.write_mode == "sandbox_write":
             if "--dangerously-skip-permissions" not in argv:
@@ -56,6 +99,12 @@ class GenericCLIAdapter(HarnessAdapter):
             env=env,
             timeout_seconds=request.timeout_seconds,
         )
+        if council and rc != 124:
+            events = (Path.home() / ".grok/sessions" / quote(str(request.cwd.resolve()), safe="")
+                      / session / "events.jsonl")
+            code, body, reason = grok_result(stdout, events, session)
+            if rc == 0 or reason in {"permission_cancelled", "permission_denied", "turn_cancelled"}:
+                rc, stdout, stderr = code, body, reason
         return HarnessResponse(
             exit_code=rc,
             stdout=stdout,

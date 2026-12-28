@@ -856,7 +856,7 @@ class TestM6PluginMCPApp(IsolatedEnvTestCase):
             })
             started = server._call_tool("hgrid_ui_execute_plan", {
                 "plan_id": plan["plan_id"],
-                "fallback_routes": {"analyst_a": []},
+                "fallback_routes": {"analyst_a": [], "analyst_c": []},
             })
             task_id = started["task_id"]
             self.join_mock_worker(server, task_id)
@@ -1090,7 +1090,9 @@ class TestM6PluginMCPApp(IsolatedEnvTestCase):
             self.join_mock_worker(srv, launched["task_id"])
             status = srv._call_tool("hgrid_status", {"task_id": launched["task_id"]})
             self.assertEqual(status["status"], "failed")
-            self.assertCountEqual(invoked_stages, ["analyst_a", "analyst_b"])
+            # Invalid A gets one repair and its confirmed backup. B is never rerun.
+            self.assertCountEqual(invoked_stages, ["analyst_a"] * 3 + ["analyst_b"])
+            self.assertIn("route_failover", [e["event_type"] for e in status["events"]])
             self.assertIn("stage_invalid_report", [e["event_type"] for e in status["events"]])
             invalid_a, invalid_d = False, True
             plan = srv._call_tool("hgrid_plan", {
