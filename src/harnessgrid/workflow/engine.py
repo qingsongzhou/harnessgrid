@@ -509,7 +509,7 @@ class WorkflowEngine:
                 version = None
             if not waiting and version == self._quota_version:
                 return
-            refresh = waiting and any(r.harness == "antigravity" for r in self.state_db.list_routes())
+            refresh = waiting and any(r.harness in ("antigravity", "codex", "grok") for r in self.state_db.list_routes())
             if version or refresh:
                 sync_discovered_routes(self.config, self.state_db, quota_only=True, trigger_async_probe=refresh)
             self._quota_version = version

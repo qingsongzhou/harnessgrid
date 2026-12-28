@@ -417,6 +417,35 @@ def read_cached_live_quota_usage(
     return out
 
 
+_cache_lock = threading.Lock()
+
+
+def _merge_usage(state_dir, result, now_dt):
+    state_dir.mkdir(parents=True, exist_ok=True)
+    path = state_dir / "live_quota_usage.json"
+    with _cache_lock, path.with_suffix(".lock").open("a") as lock:
+        if os.name == "posix":
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        cached = read_cached_live_quota_usage(state_dir, now_dt=now_dt)
+        for harness, pools in result.items():
+            cached.setdefault(harness, {}).update(pools)
+        payload = {"updated_at": int(now_dt.timestamp()), "observed_at": now_dt.isoformat(),
+                   "harnesses": cached}
+        tmp = path.with_suffix(f".{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(payload), encoding="utf-8")
+        os.replace(tmp, path)
+        return cached
+
+
+def _subscription_probe(harness, timeout):
+    from .subscription_usage import read_codex, read_grok
+    pool, reader = {"codex": ("default", read_codex), "grok": ("native", read_grok)}[harness]
+    windows = reader(timeout)
+    if windows:
+        return {harness: {pool: {**_summary(windows), "observed_at": datetime.now(timezone.utc).isoformat()}}}
+
+
 class AsyncQuotaProbeManager:
     """Asynchronous background quota probe with per-pool deduplication, timeout, and exponential backoff."""
 
@@ -456,25 +485,7 @@ class AsyncQuotaProbeManager:
             if isinstance(result, Mapping) and result:
                 succeeded = True
                 if state_dir is not None:
-                    now_dt = datetime.now(timezone.utc)
-                    # Preserve unrelated pools with their own observation timestamps.
-                    cached = read_cached_live_quota_usage(state_dir, now_dt=now_dt)
-                    for harness, pools in result.items():
-                        if isinstance(pools, Mapping):
-                            cached.setdefault(str(harness), {}).update(pools)
-                    payload = {
-                        "updated_at": int(now_dt.timestamp()),
-                        "observed_at": now_dt.isoformat(timespec="seconds"),
-                        "harnesses": cached,
-                    }
-                    cache_path = state_dir / "live_quota_usage.json"
-                    try:
-                        cache_path.parent.mkdir(parents=True, exist_ok=True)
-                        tmp_path = cache_path.with_suffix(".json.tmp")
-                        tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-                        os.replace(tmp_path, cache_path)
-                    except OSError:
-                        succeeded = False
+                    _merge_usage(state_dir, result, datetime.now(timezone.utc))
         except Exception:
             succeeded = False
         finally:
@@ -520,7 +531,7 @@ class AsyncQuotaProbeManager:
         state_dir: Path | None = None,
         *,
         probe_fn: Callable[[float], dict[str, dict[str, Any]] | None] | None = None,
-        timeout: float = QUOTA_PROBE_DEFAULT_TIMEOUT,
+        timeout: float = 15.0,
     ) -> bool:
         """Schedule a non-blocking background probe, deduplicated per pool_key with failure backoff."""
         now_mono = time.monotonic()
@@ -532,6 +543,8 @@ class AsyncQuotaProbeManager:
             done_event = threading.Event()
             self._inflight[pool_key] = done_event
         fn = probe_fn or self._default_agy_probe
+        if probe_fn is None and pool_key in ("codex", "grok"):
+            fn = functools.partial(_subscription_probe, pool_key)
         th = threading.Thread(
             target=self._run_probe,
             args=(pool_key, state_dir, fn, timeout, done_event),
@@ -602,21 +615,7 @@ def probe_live_quota_usage(
             pass
     if cache_path is not None and harnesses_usage:
         try:
-            cache_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp_path = cache_path.with_suffix(".json.tmp")
-            tmp_path.write_text(
-                json.dumps(
-                    {
-                        "updated_at": int(ref.timestamp()),
-                        "observed_at": now_iso,
-                        "harnesses": harnesses_usage,
-                    },
-                    ensure_ascii=False,
-                    indent=2,
-                ),
-                encoding="utf-8",
-            )
-            os.replace(tmp_path, cache_path)
+            harnesses_usage = _merge_usage(state_dir, harnesses_usage, ref)
         except OSError:
             pass
     return harnesses_usage
@@ -1264,17 +1263,24 @@ def sync_discovered_routes(
     else:
         live_quota = read_cached_live_quota_usage(state_db.state_dir, now_dt=now_dt)
         if trigger_async_probe and config.routing.auto_discover_harnesses:
-            # Schedule non-blocking background refresh if antigravity cache is missing or stale
-            agy_live = live_quota.get("antigravity") or {}
-            needs_refresh = not agy_live or any(
-                b.get("freshness") != QuotaFreshness.FRESH.value
-                or (b.get("min_remaining") == 0 and (reset := _parse_iso_utc(b.get("reset_time")))
-                    and reset <= (now_dt or datetime.now(timezone.utc))
-                    and (_parse_iso_utc(b.get("observed_at")) or reset) < reset)
-                for b in agy_live.values()
-            )
-            if needs_refresh:
-                GLOBAL_QUOTA_PROBE_MANAGER.schedule_probe("antigravity", state_db.state_dir)
+            installed = probe_report if probe_report is not None else {
+                r.harness: {"installed": True} for r in state_db.list_routes()
+            }
+            for harness in ("antigravity", "codex", "grok"):
+                if not installed.get(harness, {}).get("installed"):
+                    continue
+                accounts = [a for a in config.accounts.values() if a.harness == harness]
+                if accounts and (len(accounts) != 1 or not accounts[0].enabled or accounts[0].kind == "metered_api"):
+                    continue
+                pools = live_quota.get(harness) or {}
+                if not pools or any(
+                    b.get("freshness") != QuotaFreshness.FRESH.value
+                    or (b.get("min_remaining") == 0 and (reset := _parse_iso_utc(b.get("reset_time")))
+                        and reset <= (now_dt or datetime.now(timezone.utc))
+                        and (_parse_iso_utc(b.get("observed_at")) or reset) < reset)
+                    for b in pools.values()
+                ):
+                    GLOBAL_QUOTA_PROBE_MANAGER.schedule_probe(harness, state_db.state_dir)
 
     snap_before = state_db.get_routing_snapshot(now_dt=now_dt, only_usable=True)
     prior_pool_states = snap_before["pool_states"]

@@ -135,7 +135,8 @@ class ReleaseTests(IsolatedEnvTestCase):
             result = server._call_tool("hgrid_plan", dict(goal="compare", workspace_path=str(self.work),
                                                           playbook="council_decision"))
             self.assertEqual(result["view"], "plan")
-            schedule.assert_called_once_with("antigravity", self.db.state_dir)
+            self.assertEqual([c.args for c in schedule.call_args_list],
+                             [(name, self.db.state_dir) for name in ("antigravity", "codex", "grok")])
             spawn.assert_not_called()
 
     def test_explicit_subscription_launch_only_once(self):

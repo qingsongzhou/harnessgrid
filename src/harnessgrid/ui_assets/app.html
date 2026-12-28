@@ -372,6 +372,9 @@
 @media(max-width:650px){div:has(>div>.quota){flex-wrap:wrap}div:has(>.quota){margin-left:auto}.qtip{right:auto;left:-30px}}
 .qtip{line-height:1.7;text-align:left;white-space:pre-line;width:max-content;max-width:min(340px,80vw);overflow-wrap:anywhere}
 .quota[data-empty]{color:var(--dot-red)}
+.quota.dual{display:grid;gap:2px;font-size:11px;line-height:14px}
+.dual .pool-line{display:grid;grid-template-columns:43px 43px 32px;gap:3px;align-items:center;text-align:left}
+.dual .qbar{width:100%}.dual .pool-line b{text-align:right;font-weight:500;color:var(--qc)}
 .quota[data-closed]:hover .qtip{display:none}
   </style>
 </head>
@@ -2283,6 +2286,14 @@
         return label+"  "+percent(w.remaining_fraction)+" · "+(w.remaining_tokens ?? "—")+" token · "+
           localText("恢复 ", "Reset ")+(Number.isFinite(reset) ? new Date(reset).toLocaleString() : "—");
       }));
+      if (account.harness === "antigravity" && pools.some(p => ["gemini","third_party"].includes(p.pool))) {
+        const rows = ["gemini","third_party"].map(key => {
+          const f = pools.find(p => p.pool === key)?.remaining_fraction;
+          const tint = !Number.isFinite(f) ? "--text-muted" : f === 0 ? "--dot-red" : f < .2 ? "--dot-amber" : "--dot-green";
+          return `<span class="pool-line" style="--qc:var(${tint})">${key==="gemini"?"Gemini":localText("第三方","Other")}<span class="qbar"><i style="width:${(f??0)*100}%"></i></span><b>${esc(percent(f))}</b></span>`;
+        });
+        return `<button type="button" class="quota dual" aria-expanded="false" onmouseleave="delete this.dataset.closed">${rows.join("")}<span class="qtip">${esc(lines.join("\n"))}</span></button>`;
+      }
       return `<button type="button" class="quota" ${left===0?"data-empty":""} style="--qc:var(${color})" aria-expanded="false"
         onmouseleave="delete this.dataset.closed"><span class="qbar"><i style="width:${(left ?? 0)*100}%"></i></span>${localText("剩余","Left")} ${esc(percent(left))}<span class="qtip">${esc(lines.join("\n"))}</span></button>`;
     }

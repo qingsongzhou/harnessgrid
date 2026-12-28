@@ -478,7 +478,8 @@ class ControlService:
         self._reload_config_if_present()
         probed = probe_local_harnesses(versions=False)
         snapshot: dict[str, Any] = {}
-        synced = sync_discovered_routes(self.config, self.state_db, probe_report=probed, out_snapshot=snapshot)
+        synced = sync_discovered_routes(self.config, self.state_db, probe_report=probed,
+                                        trigger_async_probe=True, out_snapshot=snapshot)
         quota_by_account = {}
         for route in synced:
             if route.cost_mode != CostMode.SUBSCRIPTION_QUOTA:
@@ -1545,7 +1546,7 @@ class ControlService:
                 self.state_db,
                 probe_report=probed,
                 allow_live_exec=False,
-                trigger_async_probe=bool(probed.get("antigravity", {}).get("installed")),
+                trigger_async_probe=bool(probed),
                 now_dt=ref_dt,
                 out_snapshot=routing_snap,
             )
