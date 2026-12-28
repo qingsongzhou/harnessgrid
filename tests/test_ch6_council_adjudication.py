@@ -166,6 +166,17 @@ class TestChapter6CouncilAdjudication(IsolatedEnvTestCase):
             self.assertEqual(policy, "scoped")
             self.assertEqual(flags[2:], ["--allow", f"WebFetch({url})"])
 
+    def test_backend_search_is_not_fetch_success(self):
+        from harnessgrid.harnesses.generic_cli import grok_result
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "events.jsonl"
+            path.write_text('{"type":"tool_completed","tool_name":"web_fetch","outcome":"error"}\n')
+            history = path.with_name("chat_history.jsonl")
+            history.write_text('{"type":"backend_tool_call","kind":{"tool_type":"web_search"}}\n' * 3)
+            web = []
+            grok_result("{}", path, "test", web)
+            self.assertEqual(web, ["web_search:backend_called", "web_fetch:unsuccessful"])
+
     def test_grok_terminal_evidence(self):
         from harnessgrid.harnesses.generic_cli import grok_result
         with tempfile.TemporaryDirectory() as tmp:

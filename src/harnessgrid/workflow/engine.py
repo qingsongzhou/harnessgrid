@@ -898,8 +898,15 @@ class WorkflowEngine:
                 if reservation is not None:
                     actual = resp.actual_cost if resp.actual_cost is not None else reservation.reserved_amount
                     self.state_db.settle_budget(reservation.reservation_id, actual)
+                notice = "本次调用已返回，正在检查结果。"
+                if "web_fetch:not_allowed" in resp.web_events:
+                    notice = "网页抓取未获准，停止该操作。"
+                elif "web_fetch:unsuccessful" in resp.web_events and "web_fetch:success" not in resp.web_events:
+                    notice = "网页抓取失败，本席未取得原文，汇总时需注明证据缺口。"
+                    if resp.exit_code == 0 and (resp.stdout or "").strip():
+                        resp = replace(resp, stdout=resp.stdout + "\n\n[HarnessGrid] web_fetch 未成功，不能据此认定已核实原文。")
                 self._emit_event(task_id=task_id, stage_id=stage.stage_id, event_type="attempt_finished",
-                                 user_message="本次调用已返回，正在检查结果。",
+                                 user_message=notice,
                                  tech_detail={"duration_ms": resp.duration_ms, "exit_code": resp.exit_code,
                                               "web_events": list(resp.web_events),
                                               "route_id": route.route_id})
