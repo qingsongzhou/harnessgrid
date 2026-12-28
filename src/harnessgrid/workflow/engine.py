@@ -644,6 +644,7 @@ class WorkflowEngine:
         clock: dict[str, float] | None = None,
         extra_start_detail: Mapping[str, Any] | None = None,
         adjudication_seats: tuple[str, ...] | None = None,
+        council_goal: str = "",
     ) -> tuple[bool, Any, RankedRoute | None, str | None]:
         """Attempt stage across ranked eligible routes; pre-validate eligibility, lease pool,
         enforce authorization boundaries, and fail over ONLY within authorized scope."""
@@ -848,6 +849,7 @@ class WorkflowEngine:
                         else sandbox.sandbox_path
                     )
                     req = HarnessRequest(
+                        council_goal=council_goal,
                         task_id=task_id,
                         stage_id=stage.stage_id,
                         route=route,
@@ -870,6 +872,14 @@ class WorkflowEngine:
                         failovers.append({"stage": stage.stage_id, "skipped_route": route.route_id, "reason": reason})
                         continue
                 try:
+                    if council_goal and route.harness == "grok" and stage.write_mode == "read_only":
+                        from ..harnesses.generic_cli import council_web_tools
+                        _, policy = council_web_tools(council_goal)
+                        notice = {"local": "仅使用本地只读资料", "search": "未预授权原文抓取，使用公开搜索与本地资料，标明证据缺口",
+                                  "scoped": "仅开放预授权目标页面的抓取"}[policy]
+                        self._emit_event(task_id=task_id, stage_id=stage.stage_id, event_type="tool_preflight",
+                                         user_message=f"{stage.stage_id} 工具预检完成，{notice}。",
+                                         tech_detail={"web_policy": policy, "route_id": route.route_id})
                     resp = adapter.invoke(req)
                 except OSError as exc:
                     resp = HarnessResponse(
@@ -891,6 +901,7 @@ class WorkflowEngine:
                 self._emit_event(task_id=task_id, stage_id=stage.stage_id, event_type="attempt_finished",
                                  user_message="本次调用已返回，正在检查结果。",
                                  tech_detail={"duration_ms": resp.duration_ms, "exit_code": resp.exit_code,
+                                              "web_events": list(resp.web_events),
                                               "route_id": route.route_id})
                 if resp.exit_code == 65 and resp.stderr in {
                     "permission_cancelled", "permission_denied", "turn_cancelled",
@@ -900,6 +911,26 @@ class WorkflowEngine:
                     self._record_stage_error(self.runs_dir / task_id, stage_id=stage.stage_id,
                                              route_id=route.route_id, exit_code=65, error_code=code,
                                              stderr=code, stdout="")
+                    if (code in {"grok_invalid_result", "grok_incomplete_turn"}
+                            and route.harness == "grok" and stage.write_mode == "read_only"
+                            and (stage.parallel_group or stage.collect_from_group)
+                            and confirmed_set and route.cost_mode == CostMode.SUBSCRIPTION_QUOTA):
+                        others = [item for item in ranked[idx + 1:]
+                                  if item.route.route_id in confirmed_set
+                                  and item.route.harness != route.harness
+                                  and item.route.cost_mode == CostMode.SUBSCRIPTION_QUOTA
+                                  and self.selector._is_eligible(item.route)[0]]
+                        if others and failover_hops < MAX_STAGE_FAILOVERS:
+                            ranked[idx + 1:] = others
+                            nxt = others[0].route
+                            entry = dict(stage=stage.stage_id, skipped_route=route.route_id,
+                                         next_route=nxt.route_id, reason=code)
+                            failovers.append(entry)
+                            self.state_db.update_decision_record_execution(task_id=task_id, runtime_failover=entry)
+                            self._emit_event(task_id=task_id, stage_id=stage.stage_id, event_type="route_failover",
+                                             user_message=f"{stage.stage_id} Grok 未返回有效终态（{code}），切换到已确认的 {nxt.harness} / {nxt.model}。",
+                                             tech_detail={**entry, "code": code})
+                            continue
                     self._emit_event(task_id=task_id, stage_id=stage.stage_id, event_type="stage_failed",
                                      user_message=f"{stage.stage_id} 未正常结束（{code}），保留已完成报告，未重放受阻操作。",
                                      tech_detail={"code": code, "route_id": route.route_id})
@@ -1519,6 +1550,7 @@ class WorkflowEngine:
                     if group_name == "custom_parallel":
                         prompt_text = f"Goal: {plan_payload['goal']}\nIndependent output: {st_req.title}"
                     ok_r, resp_r, chosen_r, err_r = self._invoke_stage_with_failover(
+                        council_goal=plan_payload["goal"] if playbook.playbook_id == "council_decision" else "",
                         task_id=task_id,
                         stage=st_req,
                         prompt=prompt_text,

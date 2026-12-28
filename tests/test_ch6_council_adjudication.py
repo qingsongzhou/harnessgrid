@@ -154,6 +154,18 @@ class TestChapter6CouncilAdjudication(IsolatedEnvTestCase):
             self.assertNotIn("优化前", text["user_message"])
             self.assertEqual(len(adapter.calls), 0)
 
+    def test_council_web_scope(self):
+        from harnessgrid.harnesses.generic_cli import council_web_tools
+        from unittest.mock import patch
+        url = "https://docs.example.org/index.html"
+        with patch.dict("os.environ", HGRID_GROK_READ_URLS=url + " https://*.example.org/*"):
+            self.assertEqual(council_web_tools("离线 " + url)[1], "local")
+            self.assertEqual(council_web_tools("调研 " + url + ".invalid")[1], "search")
+            self.assertNotIn("web_fetch", str(council_web_tools("竞品调研")))
+            flags, policy = council_web_tools("访问 " + url)
+            self.assertEqual(policy, "scoped")
+            self.assertEqual(flags[2:], ["--allow", f"WebFetch({url})"])
+
     def test_grok_terminal_evidence(self):
         from harnessgrid.harnesses.generic_cli import grok_result
         with tempfile.TemporaryDirectory() as tmp:
@@ -168,6 +180,14 @@ class TestChapter6CouncilAdjudication(IsolatedEnvTestCase):
                 self.assertEqual(grok_result(raw, path, "test"), (65, "", "permission_cancelled"))
             path.write_text('{"type":"permission_resolved","decision":"deny"}')
             self.assertEqual(grok_result(raw, path, "test")[2], "permission_denied")
+            web = []
+            path.write_text('{"type":"tool_completed","tool_name":"web_fetch","outcome":"success"}\n'
+                            '{"type":"turn_ended","outcome":"failed"}\n')
+            self.assertEqual(grok_result(raw, path, "test", web)[2], "grok_incomplete_turn")
+            self.assertEqual(web, ["web_fetch:success"])
+            with path.open("a") as stream:
+                stream.write('{"type":"turn_ended","outcome":"cancelled"}')
+            self.assertEqual(grok_result(raw, path, "test")[2], "turn_cancelled")
 
     def test_invalid_seat_and_decision_recovery(self):
         from harnessgrid.workflow.engine import validate_parallel_review
@@ -224,6 +244,22 @@ class TestChapter6CouncilAdjudication(IsolatedEnvTestCase):
             self.assertEqual(failed["status"], "failed")
             self.assertCountEqual([req.stage_id for req in cancelled.calls], ["analyst_a", "analyst_b"])
             self.assertIn("permission_cancelled", (engine.runs_dir / failed["task_id"] / "stage_errors.log").read_text())
+
+            sol = "local:codex:codex_plus:gpt-6.2-sol"
+            routes["analyst_b"].append(sol)
+            for error in ("grok_invalid_result", "grok_incomplete_turn", "permission_denied", "turn_cancelled"):
+                def unavailable(req, attempt):
+                    if req.route.route_id == grok:
+                        return HarnessResponse(65, "", error, req.route.model)
+                    return handler(req, attempt)
+                adapter = MockHarnessAdapter(unavailable)
+                result = WorkflowEngine(cfg, db, adapters={"codex": adapter, "grok": adapter}).run_task(
+                    goal="对比公开调研资料", workspace_path=ws, playbook_id="council_decision",
+                    pinned_routes=pins, confirmed_routes=routes)
+                expected = error.startswith("grok_")
+                self.assertEqual([req.route.route_id for req in adapter.calls if req.stage_id == "analyst_b"],
+                                 [grok, sol] if expected else [grok], result)
+                self.assertEqual(result["status"], "ready_to_apply" if expected else "failed")
 
     def test_manual_shared_decision_and_fresh_codex_contexts(self):
         from unittest.mock import patch

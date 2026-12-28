@@ -1783,6 +1783,15 @@ def schedule_adjudicator_first_council(
                     if (not subscriptions_only or item.route.cost_mode == CostMode.SUBSCRIPTION_QUOTA)
                 ][:2]
             )
+            if sid != "decision" and chosen_r.harness == "grok" and fb_ids:
+                occupied = {r.route_id for r in selected_by_stage.values() if r}
+                other = next((item.route for item in dec_obj.ranked[1:]
+                              if item.route.harness != chosen_r.harness
+                              and item.route.cost_mode == CostMode.SUBSCRIPTION_QUOTA
+                              and item.route.route_id not in occupied
+                              and item.route.route_id not in d_fallback_ids), None)
+                if other and other.route_id not in fb_ids:
+                    fb_ids = [fb_ids[0], other.route_id]
             roster_out.append(
                 {
                     "stage_id": sid,

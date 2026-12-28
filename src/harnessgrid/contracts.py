@@ -213,6 +213,7 @@ class HarnessRequest:
     timeout_seconds: int = 600
     extra_env: Mapping[str, str] = field(default_factory=dict)
     pure_reasoning: bool = False
+    council_goal: str = ""
 
 
 @dataclass(frozen=True)
@@ -229,6 +230,7 @@ class HarnessResponse:
     output_tokens: int | None = None
     actual_cost: float | None = None
     duration_ms: int = 0
+    web_events: tuple[str, ...] = ()
 
 
 class HarnessAdapter(ABC):
