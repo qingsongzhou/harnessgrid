@@ -200,6 +200,29 @@ class TestChapter6CouncilAdjudication(IsolatedEnvTestCase):
                 stream.write('{"type":"turn_ended","outcome":"cancelled"}')
             self.assertEqual(grok_result(raw, path, "test")[2], "turn_cancelled")
 
+    def test_busy_council_does_not_replay_denial(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            cfg, db, _, _ = _seed_db_from_frozen_snapshot(ws)
+            astra = "local:codex:codex_plus:gpt-6.3-astra"
+            pins = dict(analyst_a=astra, analyst_b="local:grok:grok_build:grok-4.7", decision=astra)
+            adapter = MockHarnessAdapter(lambda req, _: HarnessResponse(65, "", "permission_denied", req.route.model))
+            engine = WorkflowEngine(cfg, db, adapters={"codex": adapter, "grok": adapter})
+            acquire = db.acquire_pool_lease
+            for mixed in (False, True):
+                def busy(**kwargs):
+                    if mixed and kwargs["stage_id"] == "analyst_b":
+                        return acquire(**kwargs)
+                    return None
+                with patch.object(db, "acquire_pool_lease", side_effect=busy), patch.object(
+                        engine, "_earliest_cooldown_reset", side_effect=AssertionError("unrelated cooldown")):
+                    result = engine.run_task(goal=f"检查并发 {mixed}", workspace_path=ws,
+                        playbook_id="council_decision", pinned_routes=pins,
+                        confirmed_routes={k:[v] for k,v in pins.items()})
+                self.assertEqual(result["status"], "failed" if mixed else "waiting_quota", result)
+            self.assertEqual(len(adapter.calls), 1)
+
     def test_invalid_seat_and_decision_recovery(self):
         from harnessgrid.workflow.engine import validate_parallel_review
         progress = "我先按只读范围核对设计文档和现有实现，再独立给出席位 B 的裁决。\n\n设计文档已读到。接下来只核对仓库里的审批、报告校验和候补路径，不改文件、不跑测试。"

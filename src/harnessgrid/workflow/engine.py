@@ -1599,7 +1599,7 @@ class WorkflowEngine:
 
                 council_dir = ensure_secure_dir(run_dir / "council")
                 grp_bucket = group_outputs.setdefault(group_name, {})
-                any_exhausted = False
+                busy_stages: set[str] = set()
                 failed_analysts: list[dict[str, Any]] = []
 
                 # First pass: persist ALL succeeded analyst reports so partial results are never lost
@@ -1607,8 +1607,8 @@ class WorkflowEngine:
                     routes_used.extend(l_routes)
                     failovers.extend(l_failovers)
                     if not ok_r:
-                        if err_r == "all_routes_exhausted":
-                            any_exhausted = True
+                        if any(f.get("reason") == "pool_concurrency_full" for f in l_failovers):
+                            busy_stages.add(st_req.stage_id)
                         stderr_excerpt = sanitize_text((resp_r.stderr or resp_r.stdout or "").strip())[:300] if resp_r else ""
                         failed_analysts.append(
                             {
@@ -1679,15 +1679,21 @@ class WorkflowEngine:
                         )
                         continue
 
-                    if any_exhausted and self.config.routing.on_all_routes_exhausted == "wait_reset":
-                        wakeup = self._earliest_cooldown_reset()
+                    errors = {a["error_code"] for a in failed_analysts}
+                    if ("all_routes_exhausted" in errors
+                            and not errors.intersection({"permission_denied", "permission_cancelled", "turn_cancelled"})
+                            and self.config.routing.on_all_routes_exhausted == "wait_reset"):
+                        wakeup = ((datetime.now(timezone.utc) + timedelta(seconds=15)).isoformat(timespec="seconds")
+                                  if busy_stages else self._earliest_cooldown_reset())
                         self.state_db.update_task(task_id, status="waiting_quota", next_wakeup_at=wakeup)
                         for analyst in failed_analysts:
                             if analyst["error_code"] == "all_routes_exhausted":
                                 self._emit_event(
                                     task_id=task_id, stage_id=analyst["stage_id"], event_type="waiting_quota",
-                                    user_message=humanize_waiting_quota(),
-                                    tech_detail={"next_wakeup_at": wakeup},
+                                    user_message=("并发槽位已满，已保留进度，15 秒后可重新检查。"
+                                                  if analyst["stage_id"] in busy_stages else humanize_waiting_quota()),
+                                    tech_detail={"next_wakeup_at": wakeup,
+                                                 "pool_busy": analyst["stage_id"] in busy_stages},
                                 )
                         return {"task_id": task_id, "status": "waiting_quota", "next_wakeup_at": wakeup, "roster": roster}
 
