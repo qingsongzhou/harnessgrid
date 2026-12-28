@@ -14,11 +14,12 @@ except ImportError:
     from tests._env import IsolatedEnvTestCase
 
 from harnessgrid.config import parse_config_mapping
-from harnessgrid.contracts import CostMode, ModelTier, QuotaTier, StageRequirement
+from harnessgrid.contracts import CostMode, ModelTier, QuotaTier, RouteSpec, StageRequirement
 from harnessgrid.control import ControlService
 from harnessgrid.mcp_server import workflow_options
 from harnessgrid.router.discovery import (
     build_routes_from_config,
+    evaluate_quota_snapshot,
     infer_quota_tier,
     parse_agy_usage_json,
     refresh_official_quota_profiles,
@@ -60,6 +61,107 @@ SAMPLE_AGY_USAGE_JSON = json.dumps(
 
 
 class SmartPlannerAndQuotaTests(IsolatedEnvTestCase):
+    def test_shared_pool_filtered_before_scoring_and_low_quota_deprioritized(self):
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            selector = SmartSelector(parse_config_mapping({"version": 1}), StateDB(Path(tmp)))
+            routes = [
+                RouteSpec("local", "mock", "sub", "family", model, quota_pool_id=pool,
+                          quota_freshness="fresh", remaining_fraction=left)
+                for model, pool, left in (("limited", "shared", 0), ("sibling", "shared", None),
+                                          ("low", "second", .1), ("normal", "third", .4))
+            ]
+            stage = StageRequirement("review", "verifier", required_capabilities=("backend_code",))
+            with patch.object(selector, "_score_capability", wraps=selector._score_capability) as score:
+                decision = selector.select_routes(stage, candidates=routes)
+            self.assertEqual([r.route.model for r in decision.ranked], ["normal", "low"])
+            self.assertTrue(all(call.args[0].quota_pool_id != "shared" for call in score.call_args_list))
+            self.assertEqual([e.reason for e in decision.excluded], ["quota_exhausted"] * 2)
+
+    def test_preinvoke_rechecks_sibling_without_pool_row(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = StateDB(Path(tmp))
+            selector = SmartSelector(parse_config_mapping({"version": 1}), db)
+            def route(model, left):
+                return RouteSpec("local", "mock", "sub", "family", model, quota_pool_id="shared",
+                                 quota_freshness="fresh", remaining_fraction=left)
+            primary = route("a", .8)
+            db.upsert_routes_batch([primary, route("b", .7)])
+            self.assertTrue(selector._is_eligible(primary)[0])
+            db.upsert_routes_batch([route("b", 0)])
+            self.assertFalse(db.list_quota_pool_states())
+            self.assertEqual(selector._is_eligible(primary), (False, "quota_exhausted"))
+
+    def test_partial_unnamed_windows_cannot_clear_exhaustion(self):
+        now = datetime.now(timezone.utc)
+        for key in ("—", "daily"):
+            def window(left):
+                return {"window": key, "remaining_fraction": left}
+            for values, expected in [([.7], True), ([.7, .4], False)]:
+                snap = evaluate_quota_snapshot(
+                    quota_pool_id="shared", static_tier=QuotaTier.STANDARD, static_source="static_rule",
+                    cost_mode=CostMode.SUBSCRIPTION_QUOTA, now_dt=now,
+                    prior_pool_state={"exhausted": True, "windows_json": json.dumps([window(0), window(.7)])},
+                    live_bucket={"observed_at": now.isoformat(), "windows": [window(v) for v in values]})
+                self.assertEqual(snap.exhausted, expected)
+
+    def test_window_exhaustion_and_confirmed_recovery(self):
+        cfg = parse_config_mapping({
+            "version": 1, "routing": {"auto_discover_harnesses": False},
+            "accounts": {"sub": {"kind": "subscription_oauth", "family": "gemini",
+                                 "harness": "antigravity",
+                                 "models": ["gemini-4-neon", "gemini-4-carbon", "claude-sonnet-5-5"]}},
+        })
+        with tempfile.TemporaryDirectory() as tmp:
+            db = StateDB(Path(tmp))
+            cache = db.state_dir / "live_quota_usage.json"
+            now = datetime.now(timezone.utc).replace(microsecond=0)
+            reset = now - timedelta(seconds=5)
+            weekly = {"window": "weekly", "remaining_fraction": .8, "remaining_tokens": 123}
+            short = {"window": "5h", "remaining_fraction": 0, "reset_time": reset.isoformat()}
+
+            def write(offset, windows):
+                cache.write_text(json.dumps({
+                    "observed_at": (now + timedelta(seconds=offset)).isoformat(),
+                    "harnesses": {"antigravity": {"gemini": {"windows": windows}}},
+                }))
+
+            write(-10, [weekly, short])
+            ctl = ControlService(cfg, db, config_path=Path(tmp) / "config.toml")
+            pools = ctl.get_console_snapshot()["accounts"][0]["quota_pools"]
+            self.assertEqual(pools[0]["windows"][0]["remaining_tokens"], 123)
+            self.assertIsNone(pools[0]["windows"][1]["remaining_tokens"])
+            self.assertEqual(pools[0]["remaining_fraction"], 0)
+            self.assertIsNone(pools[1]["remaining_fraction"])
+            routes = db.list_routes()
+            shared = [r for r in routes if r.family == "gemini"]
+            self.assertEqual(len(shared), 2)
+            selector = SmartSelector(cfg, db)
+            stage = StageRequirement("review", "verifier", confirmed_route_ids=tuple(r.route_id for r in routes))
+            self.assertEqual(len(selector.select_routes(stage).ranked), 1)
+            pin = StageRequirement("review", "verifier", pinned_route_id=shared[1].route_id)
+            cache.write_text("{")
+            sync_discovered_routes(cfg, db)
+            self.assertFalse(selector.select_routes(pin).ranked)
+            write(-2, [weekly])
+            ctl.engine._refresh_cached_quota(waiting=True)
+            self.assertFalse(selector.select_routes(pin).ranked)
+            write(0, [weekly, dict(short, remaining_fraction=.7)])
+            ctl.engine._refresh_cached_quota()
+            self.assertTrue(selector.select_routes(pin).ranked)
+
+    def test_quota_parser_does_not_invent_percentages(self):
+        data = json.loads(SAMPLE_AGY_USAGE_JSON)
+        buckets = data["command"]["data"]["groups"][0]["buckets"]
+        buckets[:] = [{"window": "weekly", "remaining_fraction": -1},
+                      {"window": "5h", "remaining_tokens": 19}]
+        result = parse_agy_usage_json(json.dumps(data))["gemini"]
+        self.assertIsNone(result["min_remaining"])
+        self.assertEqual(result["windows"][1]["remaining_tokens"], 19)
+        buckets[1]["remaining_tokens"] = 0
+        self.assertEqual(parse_agy_usage_json(json.dumps(data))["gemini"]["min_remaining"], 0)
+
     def test_stage1_mode_detection_and_four_relay_profiles(self) -> None:
         # 1. Explicit user mode overrides
         self.assertEqual(

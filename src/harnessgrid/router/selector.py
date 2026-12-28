@@ -12,7 +12,7 @@ Pipeline:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any, Mapping, Sequence
 
 from ..config import AccountConfig, GridConfig
@@ -98,19 +98,15 @@ class SelectionDecision:
         }
 
 
-def _parse_iso_utc(ts_str: str | None) -> datetime | None:
-    if not ts_str:
-        return None
-    raw = ts_str.strip()
-    if raw.endswith("Z"):
-        raw = raw[:-1] + "+00:00"
-    try:
-        dt = datetime.fromisoformat(raw)
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        return dt.astimezone(timezone.utc)
-    except ValueError:
-        return None
+def shared_pool_states(routes: Sequence[RouteSpec], states: Mapping[str, Mapping[str, Any]]) -> dict[str, Mapping[str, Any]]:
+    """Propagate route observations even for imported snapshots without a pool row."""
+    result = dict(states)
+    for route in routes:
+        if (route.cost_mode == CostMode.SUBSCRIPTION_QUOTA and route.remaining_fraction == 0
+                and route.quota_freshness in {"fresh", "stale"}):
+            pid = route.effective_quota_pool_id
+            result[pid] = {**result.get(pid, {}), "exhausted": True}
+    return result
 
 
 class SmartSelector:
@@ -130,7 +126,6 @@ class SmartSelector:
         """Return (effective_quota_tier, is_exhausted) incorporating pool hysteresis and exhaustion."""
         if route.cost_mode == CostMode.METERED_API:
             return QuotaTier.STANDARD, False
-        ref = (now_dt or datetime.now(timezone.utc)).astimezone(timezone.utc)
         pool_id = route.effective_quota_pool_id
         ps = pool_states.get(pool_id)
 
@@ -141,14 +136,11 @@ class SmartSelector:
             QuotaFreshness.FRESH.value,
             QuotaFreshness.STALE.value,
         }:
-            reset_dt = _parse_iso_utc(route.quota_reset_at)
-            if reset_dt is None or reset_dt > ref:
-                exhausted = True
-                tier = QuotaTier.SCARCE
+            exhausted = True
+            tier = QuotaTier.SCARCE
 
         if ps:
-            ps_reset_dt = _parse_iso_utc(ps.get("reset_at") if isinstance(ps.get("reset_at"), str) else None)
-            if ps.get("exhausted") and (ps_reset_dt is None or ps_reset_dt > ref):
+            if ps.get("exhausted") or ps.get("remaining_fraction") == 0:
                 exhausted = True
                 tier = QuotaTier.SCARCE
             elif ps.get("hysteresis_state") in {HysteresisState.DEGRADED.value, HysteresisState.EXHAUSTED.value}:
@@ -201,6 +193,12 @@ class SmartSelector:
 
         # 3. Cooldown & quota exhaustion checks (route, account, and shared quota pool)
         pool_id = route.effective_quota_pool_id
+        if pool_states is None and route.cost_mode == CostMode.SUBSCRIPTION_QUOTA:
+            # Standalone checks (including immediately before invoke) need sibling observations too.
+            snap = self.state_db.get_routing_snapshot(now_dt=now_dt)
+            pool_states = shared_pool_states(snap["routes"], snap["pool_states"])
+            if cooldowns is None:
+                cooldowns = snap["cooldowns"]
         if cooldowns is not None:
             if f"route:{route.route_id}" in cooldowns:
                 return False, "route_cooldown"
@@ -357,7 +355,9 @@ class SmartSelector:
             now_dt=now_dt, task_category=task_category, only_usable=True
         )
         pool = list(candidates) if candidates is not None else list(snap["routes"])
-        pool_states = snap["pool_states"]
+        pool_states = shared_pool_states(snap["routes"], snap["pool_states"])
+        if candidates is not None:
+            pool_states = shared_pool_states(pool, pool_states)
         cooldowns = snap["cooldowns"]
         win_rates = snap["win_rates"]
         daily_spend = snap["daily_spend"]
@@ -628,6 +628,8 @@ class SmartSelector:
 
             account_spread = -6.0 if (has_alt_account and r.account_id in avoid_accs) else 0.0
             quota_affinity = self._score_quota_affinity(r, eff_tier, stage, scarce_exempted=is_exempt)
+            if r.cost_mode == CostMode.SUBSCRIPTION_QUOTA and r.remaining_fraction is not None and 0 < r.remaining_fraction < .2:
+                quota_affinity -= 3.0
             role_chain_bonus = self._score_role_chain(r, stage)
 
             total = (

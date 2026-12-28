@@ -476,8 +476,25 @@ class ControlService:
 
     def get_console_snapshot(self, *, tab: str | None = None) -> dict[str, Any]:
         self._reload_config_if_present()
-        probed = probe_local_harnesses()
-        synced = sync_discovered_routes(self.config, self.state_db, probe_report=probed)
+        probed = probe_local_harnesses(versions=False)
+        snapshot: dict[str, Any] = {}
+        synced = sync_discovered_routes(self.config, self.state_db, probe_report=probed, out_snapshot=snapshot)
+        quota_by_account = {}
+        for route in synced:
+            if route.cost_mode != CostMode.SUBSCRIPTION_QUOTA:
+                continue
+            pid = route.effective_quota_pool_id
+            pools = quota_by_account.setdefault(route.account_id, {})
+            if pid in pools:
+                continue
+            pool = snapshot["pool_states"].get(pid, {})
+            windows = json.loads(pool.get("windows_json") or "[]") if route.quota_freshness != "unknown" else []
+            pools[pid] = {
+                "pool": pid.rsplit(":", 1)[-1],
+                "remaining_fraction": 0 if pool.get("exhausted") else route.remaining_fraction,
+                "reset_time": route.quota_reset_at,
+                "windows": windows,
+            }
         cooldowns = self._active_cooldowns()
 
         routes_view: list[dict[str, Any]] = []
@@ -516,6 +533,8 @@ class ControlService:
                     "display_name": acc.display_name,
                     "channel_label": self._channel_label(acc.harness, acc_id),
                     "kind": acc.kind,
+                    **({"quota_pools": list(quota_by_account.get(acc_id, {}).values())}
+                       if acc.kind != "metered_api" else {}),
                     "family": acc.family,
                     "harness": acc.harness,
                     "enabled": acc.enabled,
@@ -2229,10 +2248,8 @@ class ControlService:
         supports_model_sel = harness_supports_model_selection(acc.harness)
         live = discover_live_models(acc.harness)
         if acc.harness == "antigravity":
-            from .router.discovery import probe_live_quota_usage
-            # P2 deferred: never fetch external official docs markdown at runtime; only run zero-token local CLI usage probe
-            probe_live_quota_usage(self.state_db.state_dir, ttl_seconds=0, allow_exec=True, timeout=2.0)
-            sync_discovered_routes(self.config, self.state_db, allow_live_exec=False)
+            from .router.discovery import GLOBAL_QUOTA_PROBE_MANAGER
+            GLOBAL_QUOTA_PROBE_MANAGER.schedule_probe("antigravity", self.state_db.state_dir)
         configured = list(acc.models)
         live_models = list(live.get("models") or [])
         if not supports_model_sel:

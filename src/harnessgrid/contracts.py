@@ -74,6 +74,7 @@ class QuotaSnapshot:
     exhausted: bool = False
     hysteresis_state: str = HysteresisState.NORMAL.value
     degrade_reason: str | None = None
+    windows_json: str = "[]"
 
     def to_dict(self) -> dict[str, Any]:
         return {

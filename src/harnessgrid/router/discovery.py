@@ -14,7 +14,8 @@ import time
 import tomllib
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from collections import Counter
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -156,6 +157,38 @@ OFFICIAL_QUOTA_DOC_SOURCES: dict[str, tuple[str, ...]] = {
 }
 
 
+def _fraction(value: Any) -> float | None:
+    if type(value) in (int, float) and 0 <= value <= 1:
+        return float(value)
+    return None
+
+
+def _windows(items: Any) -> list[dict[str, Any]]:
+    result = []
+    for item in items if isinstance(items, list) else ():
+        if not isinstance(item, Mapping):
+            continue
+        tokens = item.get("remaining_tokens")
+        tokens = tokens if type(tokens) is int and tokens >= 0 else None
+        reset = item.get("reset_time")
+        result.append({
+            "window": str(item.get("window") or item.get("id") or "—")[:64],
+            "remaining_fraction": 0.0 if tokens == 0 else _fraction(item.get("remaining_fraction")),
+            "remaining_tokens": tokens,
+            "reset_time": reset if _parse_iso_utc(reset) else None,
+        })
+    return result
+
+
+def _summary(windows: list[dict[str, Any]], bucket: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    known = [w for w in windows if w["remaining_fraction"] is not None]
+    if bucket and (remaining := _fraction(bucket.get("min_remaining"))) is not None:
+        known.append({"remaining_fraction": remaining, "reset_time": bucket.get("reset_time")})
+    tightest = min(known, key=lambda w: w["remaining_fraction"], default={})
+    return {"windows": windows, "min_remaining": tightest.get("remaining_fraction"),
+            "reset_time": tightest.get("reset_time")}
+
+
 def parse_agy_usage_json(raw_text: str) -> dict[str, dict[str, Any]]:
     """Parse `agy usage --json` output into normalized per-pool remaining quota fractions.
 
@@ -170,7 +203,9 @@ def parse_agy_usage_json(raw_text: str) -> dict[str, dict[str, Any]]:
         payload = json.loads(raw_text)
     except ValueError:
         return {}
-    groups = (((payload.get("command") or {}).get("data") or {}).get("groups")) or []
+    command = payload.get("command") if isinstance(payload, dict) else None
+    data = command.get("data") if isinstance(command, dict) else None
+    groups = data.get("groups") if isinstance(data, dict) else None
     if not isinstance(groups, list):
         return {}
     parsed: dict[str, dict[str, Any]] = {}
@@ -183,24 +218,9 @@ def parse_agy_usage_json(raw_text: str) -> dict[str, dict[str, Any]]:
         if not isinstance(buckets, list) or not buckets:
             continue
         pool_key = "gemini" if "gemini" in gname else ("third_party" if ("claude" in gname or "gpt" in gname or "3p" in gname) else gname)
-        min_rem: float | None = None
-        tightest_reset: str | None = None
-        for b in buckets:
-            if not isinstance(b, Mapping):
-                continue
-            rem = b.get("remaining_fraction")
-            if isinstance(rem, (int, float)):
-                rem_f = max(0.0, min(1.0, float(rem)))
-                if min_rem is None or rem_f < min_rem:
-                    min_rem = rem_f
-                    rst = b.get("reset_time")
-                    tightest_reset = str(rst) if isinstance(rst, str) and rst else None
-        if min_rem is not None:
-            parsed[pool_key] = {
-                "min_remaining": round(min_rem, 4),
-                "reset_time": tightest_reset,
-                "models_hint": desc[:240],
-            }
+        windows = parsed.get(pool_key, {}).get("windows", []) + _windows(buckets)
+        if windows:
+            parsed[pool_key] = {**_summary(windows), "models_hint": desc[:240]}
     return parsed
 
 
@@ -382,10 +402,12 @@ def read_cached_live_quota_usage(
             b_obs = bucket.get("observed_at") or obs_iso or updated_at
             b_fresh, b_iso = compute_quota_freshness(b_obs, now_dt=now_dt, hard_ttl=hard_ttl)
             rem = bucket.get("min_remaining")
-            rem_f = max(0.0, min(1.0, float(rem))) if isinstance(rem, (int, float)) else None
+            rem_f = _fraction(rem)
+            windows = _windows(bucket.get("windows"))
             h_out[str(p_key)] = {
-                "min_remaining": round(rem_f, 4) if rem_f is not None else None,
+                "min_remaining": rem_f,
                 "reset_time": bucket.get("reset_time") if isinstance(bucket.get("reset_time"), str) else None,
+                **(_summary(windows, bucket) if windows else {}),
                 "models_hint": str(bucket.get("models_hint", ""))[:240],
                 "observed_at": b_iso,
                 "freshness": b_fresh if b_obs is not None else freshness,
@@ -435,10 +457,15 @@ class AsyncQuotaProbeManager:
                 succeeded = True
                 if state_dir is not None:
                     now_dt = datetime.now(timezone.utc)
+                    # Preserve unrelated pools with their own observation timestamps.
+                    cached = read_cached_live_quota_usage(state_dir, now_dt=now_dt)
+                    for harness, pools in result.items():
+                        if isinstance(pools, Mapping):
+                            cached.setdefault(str(harness), {}).update(pools)
                     payload = {
                         "updated_at": int(now_dt.timestamp()),
                         "observed_at": now_dt.isoformat(timespec="seconds"),
-                        "harnesses": {str(k): dict(v) for k, v in result.items() if isinstance(v, Mapping)},
+                        "harnesses": cached,
                     }
                     cache_path = state_dir / "live_quota_usage.json"
                     try:
@@ -447,7 +474,7 @@ class AsyncQuotaProbeManager:
                         tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
                         os.replace(tmp_path, cache_path)
                     except OSError:
-                        pass
+                        succeeded = False
         except Exception:
             succeeded = False
         finally:
@@ -690,11 +717,16 @@ def evaluate_quota_snapshot(
     prior_exhausted = bool((prior_pool_state or {}).get("exhausted", False))
     prior_reset = (prior_pool_state or {}).get("reset_at")
     prior_reset_dt = _parse_iso_utc(prior_reset if isinstance(prior_reset, str) else None)
-    prior_exhausted_active = bool(prior_exhausted and (prior_reset_dt is None or prior_reset_dt > ref))
+    prior_exhausted = prior_exhausted or (prior_pool_state or {}).get("remaining_fraction") == 0
+    prior = prior_pool_state or {}
+    previous = json.loads(prior.get("windows_json") or "[]")
+    windows = _windows((live_bucket or {}).get("windows"))
+    if windows:
+        live_bucket = {**live_bucket, **_summary(windows, live_bucket)}
 
     # Extract live bucket fields
     rem_raw = live_bucket.get("min_remaining") if isinstance(live_bucket, Mapping) else None
-    rem: float | None = max(0.0, min(1.0, float(rem_raw))) if isinstance(rem_raw, (int, float)) else None
+    rem = _fraction(rem_raw)
     reset_at = live_bucket.get("reset_time") if isinstance(live_bucket, Mapping) and isinstance(live_bucket.get("reset_time"), str) else None
     obs_raw = live_bucket.get("observed_at") if isinstance(live_bucket, Mapping) else None
     if isinstance(live_bucket, Mapping) and live_bucket.get("freshness") in {
@@ -719,6 +751,26 @@ def evaluate_quota_snapshot(
     hyst_state = HysteresisState.NORMAL.value
     exhausted = False
     degrade_reason: str | None = None
+
+    if prior_exhausted:
+        observed = _parse_iso_utc(obs_iso)
+        last = _parse_iso_utc(prior.get("observed_at"))
+        # Duplicate labels (including unnamed windows) need complete evidence of recovery.
+        required = Counter(w["window"] for w in previous)
+        positive = Counter(w["window"] for w in windows if (w["remaining_fraction"] or 0) > 0)
+        blocked = {w["window"] for w in previous if w["remaining_fraction"] == 0}
+        incomplete = {key for key in blocked if positive[key] < required[key]}
+        if (freshness != QuotaFreshness.FRESH.value or rem is None or not observed
+                or (last and observed <= last)
+                or (prior_reset_dt and observed < prior_reset_dt and rem > 0)
+                or (incomplete and rem > 0)):
+            rem, reset_at, obs_iso, windows = 0.0, prior_reset, prior.get("observed_at"), previous
+        elif rem == 0:
+            counts = Counter(w["window"] for w in windows)
+            still_zero = {w["window"] for w in windows if w["remaining_fraction"] == 0}
+            missing = {key for key in incomplete if counts[key] < required[key] or key not in still_zero}
+            windows = ([w for w in windows if w["window"] not in missing]
+                       + [w for w in previous if w["window"] in missing])
 
     if freshness == QuotaFreshness.FRESH.value and rem is not None:
         effective_source = QuotaSource.LIVE_PROBE.value if static_source != QuotaSource.USER_OVERRIDE.value else static_source
@@ -745,7 +797,7 @@ def evaluate_quota_snapshot(
                 effective_tier = static_tier
     elif freshness == QuotaFreshness.STALE.value:
         # Stale data may ONLY conservatively degrade or maintain prior degradation/exhaustion — NEVER upgrade!
-        if (rem is not None and rem <= 0.0) or prior_exhausted_active:
+        if (rem is not None and rem <= 0.0) or prior_exhausted:
             exhausted = True
             hyst_state = HysteresisState.EXHAUSTED.value
             effective_tier = QuotaTier.SCARCE
@@ -765,7 +817,7 @@ def evaluate_quota_snapshot(
         # UNKNOWN (expired > 900s, missing, malformed, probe error):
         # Fall back to static tier, NEVER clearing active known exhaustion or active cooldown!
         rem = None
-        if prior_exhausted_active:
+        if prior_exhausted:
             exhausted = True
             hyst_state = HysteresisState.EXHAUSTED.value
             effective_tier = QuotaTier.SCARCE
@@ -796,6 +848,7 @@ def evaluate_quota_snapshot(
         exhausted=exhausted,
         hysteresis_state=hyst_state,
         degrade_reason=degrade_reason,
+        windows_json=json.dumps(windows, ensure_ascii=False) if windows else "[]",
     )
 
 
@@ -1095,9 +1148,12 @@ def build_routes_from_config(
         h_key = harness.strip().lower()
         live_bucket: Mapping[str, Any] | None = None
         h_live = (live_quota or {}).get(h_key)
-        if isinstance(h_live, Mapping) and h_key == "antigravity":
-            pool_key = "gemini" if fam == "gemini" else "third_party"
-            b = h_live.get(pool_key)
+        if isinstance(h_live, Mapping):
+            pool_key = pool_id.rsplit(":", 1)[-1]
+            b = h_live.get(pool_id)
+            if b is None and sum(a.harness == harness and a.kind != "metered_api"
+                                 for a in config.accounts.values()) <= 1:
+                b = h_live.get(pool_key)
             if isinstance(b, Mapping):
                 live_bucket = b
         snap = evaluate_quota_snapshot(
@@ -1193,6 +1249,7 @@ def sync_discovered_routes(
     probe_report: Mapping[str, Mapping[str, Any]] | None = None,
     allow_live_exec: bool = False,
     trigger_async_probe: bool = False,
+    quota_only: bool = False,
     now_dt: datetime | None = None,
     out_snapshot: dict[str, Any] | None = None,
 ) -> list[RouteSpec]:
@@ -1210,7 +1267,11 @@ def sync_discovered_routes(
             # Schedule non-blocking background refresh if antigravity cache is missing or stale
             agy_live = live_quota.get("antigravity") or {}
             needs_refresh = not agy_live or any(
-                b.get("freshness") != QuotaFreshness.FRESH.value for b in agy_live.values()
+                b.get("freshness") != QuotaFreshness.FRESH.value
+                or (b.get("min_remaining") == 0 and (reset := _parse_iso_utc(b.get("reset_time")))
+                    and reset <= (now_dt or datetime.now(timezone.utc))
+                    and (_parse_iso_utc(b.get("observed_at")) or reset) < reset)
+                for b in agy_live.values()
             )
             if needs_refresh:
                 GLOBAL_QUOTA_PROBE_MANAGER.schedule_probe("antigravity", state_db.state_dir)
@@ -1224,6 +1285,9 @@ def sync_discovered_routes(
         if cd:
             active_pool_cooldowns[pool_id] = cd
 
+    if quota_only:
+        # Reuse the installed inventory. Execution must never rediscover or enable a route.
+        probe_report = {r.harness: {"installed": True} for r in existing_routes}
     snapshots: dict[str, QuotaSnapshot] = {}
     routes = build_routes_from_config(
         config,
@@ -1235,11 +1299,21 @@ def sync_discovered_routes(
         now_dt=now_dt,
         snapshot_collector=snapshots,
     )
+    if quota_only:
+        current = {r.route_id: r for r in existing_routes}
+        routes = [replace(current[r.route_id], quota_tier=r.quota_tier, quota_source=r.quota_source,
+                          quota_freshness=r.quota_freshness, remaining_fraction=r.remaining_fraction,
+                          quota_reset_at=r.quota_reset_at, quota_observed_at=r.quota_observed_at)
+                  for r in routes if r.route_id in current and r.harness in live_quota
+                  and r.cost_mode == CostMode.SUBSCRIPTION_QUOTA
+                  and r.effective_quota_pool_id == current[r.route_id].effective_quota_pool_id]
+        active_pools = {r.effective_quota_pool_id for r in routes}
+        snapshots = {k: v for k, v in snapshots.items() if k in active_pools}
     active_ids = {r.route_id for r in routes}
     stale_updates: list[RouteSpec] = []
     # Mark stale non-mock routes (e.g. removed or disabled accounts) as unusable
     for existing in existing_routes:
-        if existing.harness != "mock" and existing.usable and existing.route_id not in active_ids:
+        if not quota_only and existing.harness != "mock" and existing.usable and existing.route_id not in active_ids:
             stale_updates.append(
                 RouteSpec(
                     node=existing.node,
@@ -1273,6 +1347,7 @@ def sync_discovered_routes(
             snap.quota_source,
             snap.degrade_reason,
             ts,
+            snap.windows_json,
         )
         for pool_id, snap in snapshots.items()
         if snap.freshness != QuotaFreshness.UNKNOWN.value or snap.exhausted
@@ -1303,6 +1378,7 @@ def sync_discovered_routes(
             or bool(prev.get("exhausted")) != bool(row_tuple[5])
             or prev.get("quota_source") != row_tuple[6]
             or prev.get("degrade_reason") != row_tuple[7]
+            or prev.get("windows_json") != row_tuple[9]
         ):
             changed_pool_rows.append(row_tuple)
     changed_cd_rows = [
@@ -1333,6 +1409,7 @@ def sync_discovered_routes(
                 "quota_source": row_tuple[6],
                 "degrade_reason": row_tuple[7],
                 "updated_at": row_tuple[8],
+                "windows_json": row_tuple[9],
             }
         merged_cooldowns = dict(snap_before["cooldowns"])
         for cd_row in pool_cooldown_rows:

@@ -11,7 +11,7 @@ from concurrent.futures import as_completed
 from .runtime import guarded
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -167,6 +167,8 @@ class WorkflowEngine:
         self.adapters: dict[str, HarnessAdapter] = dict(adapters or default_adapter_registry())
         self.runs_dir = ensure_secure_dir(runs_dir or (state_db.state_dir / "runs"))
         self.selector = SmartSelector(config, state_db)
+        self._quota_lock = threading.Lock()
+        self._quota_version = None
         self.secret_resolver = secret_resolver or SecretResolver()
         self.event_callback = event_callback
         self._event_lock = threading.Lock()
@@ -496,6 +498,22 @@ class WorkflowEngine:
     def _save_checkpoint(self, run_dir: Path, checkpoint: Mapping[str, Any]) -> None:
         atomic_write_json(run_dir / "checkpoint.json", checkpoint)
 
+    def _refresh_cached_quota(self, *, waiting: bool = False) -> None:
+        from ..router.discovery import sync_discovered_routes
+
+        with self._quota_lock:
+            try:
+                stat = (self.state_db.state_dir / "live_quota_usage.json").stat()
+                version = (stat.st_ino, stat.st_mtime_ns, stat.st_size)
+            except OSError:
+                version = None
+            if not waiting and version == self._quota_version:
+                return
+            refresh = waiting and any(r.harness == "antigravity" for r in self.state_db.list_routes())
+            if version or refresh:
+                sync_discovered_routes(self.config, self.state_db, quota_only=True, trigger_async_probe=refresh)
+            self._quota_version = version
+
     def _earliest_cooldown_reset(self) -> str:
         with self.state_db.read_conn() as conn:
             row = conn.execute(
@@ -504,7 +522,7 @@ class WorkflowEngine:
             ).fetchone()
         if row and row["earliest"]:
             return str(row["earliest"])
-        return datetime.now(timezone.utc).isoformat(timespec="seconds")
+        return (datetime.now(timezone.utc) + timedelta(seconds=30)).isoformat(timespec="seconds")
 
     def _build_env_for_account(self, account_id: str) -> dict[str, str]:
         acc: AccountConfig | None = self.config.accounts.get(account_id)
@@ -633,9 +651,14 @@ class WorkflowEngine:
                  if stage.write_mode == "sandbox_write" else self.config.routing.review_timeout_seconds)
         if clock is None:
             clock = {}
+        self._refresh_cached_quota()
         decision = self.selector.select_routes(stage, strategy_override=strategy_override)
         ranked = list(decision.ranked)
         repairing = None
+        if (not stage.pinned_route_id and stage.confirmed_route_ids is None
+                and any(e.reason in {"quota_exhausted", "pool_cooldown"} for e in decision.excluded)):
+            # Filtering an exhausted primary must not implicitly authorize a paid replacement.
+            ranked = [item for item in ranked if item.route.cost_mode == CostMode.SUBSCRIPTION_QUOTA]
         if not ranked:
             if decision.requires_confirmation:
                 code = decision.confirmation_reason or "confirmation_required"
@@ -840,6 +863,12 @@ class WorkflowEngine:
                     if reservation is not None:
                         self.state_db.release_budget(reservation.reservation_id)
                     raise
+                if route.cost_mode == CostMode.SUBSCRIPTION_QUOTA:
+                    self._refresh_cached_quota()
+                    eligible, reason = self.selector._is_eligible(route)
+                    if not eligible:
+                        failovers.append({"stage": stage.stage_id, "skipped_route": route.route_id, "reason": reason})
+                        continue
                 try:
                     resp = adapter.invoke(req)
                 except OSError as exc:
@@ -1044,6 +1073,15 @@ class WorkflowEngine:
                         scope_key = (
                             f"account:{route.account_id}" if classified.scope == "account" else f"route:{route.route_id}"
                         )
+                        if (classified.scope == "account" and classified.code == "rate_limit_429"
+                                and route.cost_mode == CostMode.SUBSCRIPTION_QUOTA and route.quota_pool_id):
+                            # A subscription limit applies to its pool, not independent siblings.
+                            scope_key = f"pool:{route.effective_quota_pool_id}"
+                            self.state_db.upsert_quota_pool_state(
+                                quota_pool_id=route.effective_quota_pool_id, hysteresis_state="exhausted",
+                                remaining_fraction=0, observed_at=now_utc_iso(), reset_at=classified.reset_at,
+                                exhausted=True, degrade_reason="quota_exhausted",
+                            )
                         self.state_db.set_cooldown(
                             scope_key,
                             failure_class=classified.code,
@@ -1231,6 +1269,7 @@ class WorkflowEngine:
                     "files_changed": list(partial_meta.get("files_changed") or ())[:20],
                 },
             )
+        self._refresh_cached_quota(waiting=task_row["status"] == "waiting_quota")
         self.state_db.update_task(task_id, status="running")
         return self._execute_from_checkpoint(
             partial_stage=partial,

@@ -259,6 +259,8 @@ class StateDB:
             for col_name, alter_sql in migrations:
                 if col_name not in cols:
                     conn.execute(alter_sql)
+            if "windows_json" not in {r[1] for r in conn.execute("PRAGMA table_info(quota_pool_states)")}:
+                conn.execute("ALTER TABLE quota_pool_states ADD COLUMN windows_json TEXT NOT NULL DEFAULT '[]'")
             ensure_secure_file(self.db_path, mode=0o600)
         except (sqlite3.Error, OSError) as exc:
             raise StateStoreUnavailableError(f"State ledger corrupted or unusable ({self.db_path}): {exc}") from exc
@@ -1176,9 +1178,10 @@ class StateDB:
                     """
                     INSERT INTO quota_pool_states (
                         quota_pool_id, hysteresis_state, remaining_fraction, observed_at,
-                        reset_at, exhausted, quota_source, degrade_reason, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        reset_at, exhausted, quota_source, degrade_reason, updated_at, windows_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(quota_pool_id) DO UPDATE SET
+                        windows_json = excluded.windows_json,
                         hysteresis_state = excluded.hysteresis_state,
                         remaining_fraction = excluded.remaining_fraction,
                         observed_at = excluded.observed_at,
@@ -1188,7 +1191,7 @@ class StateDB:
                         degrade_reason = excluded.degrade_reason,
                         updated_at = excluded.updated_at
                     """,
-                    pool_state_rows,
+                    [row if len(row) == 10 else (*row, "[]") for row in pool_state_rows],
                 )
             if pool_cooldown_rows:
                 conn.executemany(

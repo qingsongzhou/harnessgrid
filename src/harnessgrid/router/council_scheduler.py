@@ -35,7 +35,7 @@ from ..workflow.council_taxonomy import (
     analyze_council_task,
 )
 from ..workflow.playbooks import PlaybookSpec
-from .selector import CandidateExclusion, RankedRoute, SelectionDecision, SmartSelector
+from .selector import CandidateExclusion, RankedRoute, SelectionDecision, SmartSelector, shared_pool_states
 from .state_db import StateDB
 
 COUNCIL_SCHEDULER_VERSION = "council_scheduler.v1"
@@ -273,6 +273,8 @@ def _fresh_quota_tiebreak(route: RouteSpec, eff_tier: QuotaTier) -> float:
         return 0.0
     if route.quota_freshness != QuotaFreshness.FRESH.value:
         return 0.0
+    if route.remaining_fraction is not None and route.remaining_fraction < .2:
+        return -3.0
     bonus = 0.0
     if eff_tier == QuotaTier.ABUNDANT:
         bonus += 2.0
@@ -667,7 +669,7 @@ def schedule_adjudicator_first_council(
         now_dt=ref_dt, only_usable=True
     )
     all_routes: list[RouteSpec] = list(snap["routes"])
-    pool_states = snap["pool_states"]
+    pool_states = shared_pool_states(all_routes, snap["pool_states"])
     cooldowns = snap["cooldowns"]
     daily_spend = snap["daily_spend"]
     scoreboard_stats = snap.get("scoreboard_stats") or {}
