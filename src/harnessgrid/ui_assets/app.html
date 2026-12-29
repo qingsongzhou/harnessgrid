@@ -2031,6 +2031,15 @@
       const elapsedMs = execSummary?.total_ms ?? d.timings?.total_ms;
       const blockerActions = (zh ? d.blocker?.suggested_actions
         : d.blocker?.suggested_actions_en || d.blocker?.suggested_actions) || [];
+      // Historical errors stay in details. Only show notices from the current run,
+      // and prefer the actionable blocker to a chain of failed repair attempts.
+      const history = d.events || [];
+      const resumeIndex = history.map(e => e.event_type).lastIndexOf("worker_resumed");
+      const notices = finished || ((failed || waiting) && blockerActions.length) ? [] :
+        history.slice(resumeIndex + 1).filter(e =>
+          /fail|timeout|invalid|waiting|repair/.test(e.event_type) &&
+          !seats.some(s => s.stage_id === e.stage_id && s.state === "complete")
+        ).slice(-3);
       const liveElapsedSec = getLiveElapsedSeconds();
       const summarizing = seats.some(seat => seat.stage_id === "decision" && seat.state === "running");
       const heading = finished ? "councilComplete" : failed ? "councilFailed" : waiting
@@ -2094,7 +2103,7 @@
                 </div>
                 <div data-part="connection" style="font-size:12px;overflow-wrap:anywhere;color:var(--text-secondary)">${esc(connectionText(d))}</div>
                 <div data-part="notices">
-                ${(d.events||[]).filter(e=>/fail|timeout|invalid|waiting|repair/.test(e.event_type)).slice(-3).map(e=>`<div class="council-notice">${esc(e.user_message)}</div>`).join("")}
+                ${notices.map(e=>`<div class="council-notice">${esc(e.user_message)}</div>`).join("")}
                 ${waiting ? `
                   <div class="council-notice">
                     ${waitingSeats.length ? `<div>${esc(t("waitingSeats", { seats: waitingSeats.join(" · ") }))}</div>` : ""}

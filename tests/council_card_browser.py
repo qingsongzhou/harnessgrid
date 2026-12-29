@@ -207,6 +207,22 @@ def check_card(path: Path) -> None:
           progress.completed_reviews = 2;
           await tick();
           check(card.textContent.includes("2/2") && !card.querySelector(".council-notice"), "resume");
+          const stale = {stage_id:"decision", event_type:"task_failed_closed", user_message:"Old error"};
+          const failed = {...state.data, status:"failed", events:[stale],
+            blocker:{reason_zh:"缺少下一步", suggested_actions:["hgrid resume test"]}};
+          const notices = data => {
+            const tmp = document.createElement("template");
+            tmp.innerHTML = renderCouncilCard(data);
+            return tmp.content.querySelector('[data-part="notices"]').textContent;
+          };
+          check(notices(failed).includes("hgrid resume test") && !notices(failed).includes("Old error"),
+            "actionable blocker should replace old errors");
+          const resumed = {...state.data, events:[stale, {event_type:"worker_resumed"},
+            {stage_id:"decision", event_type:"repair_triggered", user_message:"Current repair"}]};
+          check(!notices(resumed).includes("Old error") && notices(resumed).includes("Current repair"),
+            "resumed card must show only current notices");
+          check(!notices({...resumed, status:"ready_to_apply"}).includes("Current repair"),
+            "finished card must not report ongoing repair");
           status = "ready_to_apply";
           seats[2].state = "complete";
           progress.summary = "Final report";
