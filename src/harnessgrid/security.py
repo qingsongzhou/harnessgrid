@@ -134,13 +134,24 @@ def assert_no_secret_literals(
 
 def sanitize_text(text: str, extra_secrets: Iterable[str] = ()) -> str:
     """Mask known runtime secrets and high-confidence token patterns in log/event output."""
+    return _mask_text(text, _known_secrets(extra_secrets))
+
+
+def _known_secrets(extra_secrets: Iterable[str]) -> tuple[str, ...]:
+    if not extra_secrets:
+        return GLOBAL_SECRET_REGISTRY.snapshot()
+    known = set(GLOBAL_SECRET_REGISTRY.snapshot())
+    known.update(item.strip() for item in extra_secrets if item and len(item.strip()) >= 6)
+    return tuple(sorted(known, key=len, reverse=True))
+
+
+def _mask_text(text: str, secrets: tuple[str, ...]) -> str:
     result = text
-    known = list(GLOBAL_SECRET_REGISTRY.snapshot())
-    for item in extra_secrets:
-        if item and len(item.strip()) >= 6:
-            known.append(item.strip())
-    for secret in sorted(set(known), key=len, reverse=True):
+    for secret in secrets:
         result = result.replace(secret, REDACTED)
+    # No built-in token pattern can match a string shorter than 16 characters.
+    if len(result) < 16:
+        return result
     result = _API_PREFIX_PATTERN.sub(REDACTED, result)
     result = _BEARER_PATTERN.sub(r"\1" + REDACTED, result)
     result = _PRIVATE_KEY_PATTERN.sub(REDACTED, result)
@@ -149,13 +160,14 @@ def sanitize_text(text: str, extra_secrets: Iterable[str] = ()) -> str:
 
 def sanitize_mapping(payload: Mapping[str, Any], extra_secrets: Iterable[str] = ()) -> dict[str, Any]:
     """Recursively sanitize strings inside a JSON-compatible mapping."""
-    secrets = tuple(extra_secrets)
+    # One consistent registry snapshot per payload, not one lock per leaf.
+    secrets = _known_secrets(extra_secrets)
     masked: dict[str, str] = {}
 
     def _walk(node: Any) -> Any:
         if isinstance(node, str):
             if node not in masked:
-                masked[node] = sanitize_text(node, extra_secrets=secrets)
+                masked[node] = _mask_text(node, secrets)
             return masked[node]
         if type(node) in (int, float, bool) or node is None:
             return node

@@ -69,6 +69,7 @@ class TestM1SecurityAndConfig(IsolatedEnvTestCase):
         self.assertEqual(cleaned["header"], f"Bearer {REDACTED}")
         self.assertEqual(cleaned["nested"][0], f"used={REDACTED}")
         self.assertEqual(cleaned["nested"][1], "safe-value")
+        self.assertEqual(sanitize_mapping({"short": "abcdef"}, iter(["abcdef"]))["short"], REDACTED)
 
     def test_path_safety_rejects_traversal_absolute_and_git_dir(self) -> None:
         valid = assert_safe_relative_paths(["src/app.py", "tests/test_app.py"])

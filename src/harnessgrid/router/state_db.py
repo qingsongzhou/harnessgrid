@@ -7,6 +7,7 @@ import os
 import sqlite3
 import threading
 import uuid
+import weakref
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -219,8 +220,13 @@ class StateDB:
         self._scope = threading.local()
         self._decisions_dir: Path | None = None
         self._initialize()
+        self._ledger_identity = self.db_path.stat()
+        self._plan_lock = threading.Lock()
+        self._plan_conn: sqlite3.Connection | None = None
+        self._plan_cleanup: weakref.finalize | None = None
 
     def _connect(self) -> sqlite3.Connection:
+        conn = None
         try:
             conn = sqlite3.connect(
                 str(self.db_path),
@@ -234,6 +240,8 @@ class StateDB:
             conn.execute("PRAGMA foreign_keys = ON;")
             return conn
         except (sqlite3.Error, OSError) as exc:
+            if conn is not None:
+                conn.close()
             raise StateStoreUnavailableError(f"Failed to open state ledger {self.db_path}: {exc}") from exc
 
     def _initialize(self) -> None:
@@ -269,17 +277,52 @@ class StateDB:
 
     @contextmanager
     def planning_session(self) -> Iterator[None]:
-        """Share one handle within this synchronous plan, retaining per-operation transactions."""
+        """Reuse one idle handle across previews without sharing a transaction or snapshot.
+
+        Closing the last SQLite handle checkpoints the WAL. Avoid that synchronous
+        work on every preview. Concurrent callers never wait for the idle slot.
+        """
         if getattr(self._scope, "conn", None) is not None:
             yield
             return
-        conn = self._connect()
-        self._scope.conn = conn
         try:
-            yield
+            if not os.path.samestat(self.db_path.stat(), self._ledger_identity):
+                raise StateStoreUnavailableError("State ledger replaced during planning")
+        except OSError as exc:
+            raise StateStoreUnavailableError("State ledger unavailable during planning") from exc
+        owns_slot = self._plan_lock.acquire(blocking=False)
+        try:
+            if owns_slot and self._plan_conn is None:
+                self._plan_conn = self._connect()
+                self._plan_cleanup = weakref.finalize(self, self._plan_conn.close)
+            conn = self._plan_conn if owns_slot else self._connect()
+            self._scope.conn = conn
+            try:
+                yield
+            except BaseException:
+                if owns_slot:
+                    self._discard_plan_connection()
+                raise
+            finally:
+                del self._scope.conn
+                if not owns_slot:
+                    conn.close()
+                elif self._plan_conn is not None and conn.in_transaction:
+                    self._discard_plan_connection()
         finally:
-            del self._scope.conn
-            conn.close()
+            if owns_slot:
+                self._plan_lock.release()
+
+    def _discard_plan_connection(self) -> None:
+        if self._plan_cleanup is not None:
+            self._plan_cleanup()
+            self._plan_cleanup = None
+            self._plan_conn = None
+
+    def close(self) -> None:
+        """Release the idle planning handle; subsequent calls may open a new one."""
+        with self._plan_lock:
+            self._discard_plan_connection()
 
     @contextmanager
     def write_tx(self) -> Iterator[sqlite3.Connection]:

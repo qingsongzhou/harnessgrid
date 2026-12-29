@@ -24,6 +24,37 @@ from harnessgrid.security import SecretLeakError
 
 
 class TestM1StateDB(IsolatedEnvTestCase):
+    def test_planning_handle_isolation_recovery_and_replacement(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+        with tempfile.TemporaryDirectory() as tmp, ThreadPoolExecutor(max_workers=1) as pool:
+            db = StateDB(tmp)
+
+            def concurrent_write():
+                with db.planning_session(), db.write_tx() as conn:
+                    conn.execute("CREATE TABLE observed (n INTEGER)")
+                    return conn
+
+            with db.planning_session(), db.read_conn() as first:
+                with db.planning_session(), db.read_conn() as nested:
+                    self.assertIs(first, nested)
+                self.assertIsNot(first, pool.submit(concurrent_write).result(timeout=5))
+            with db.planning_session(), db.read_conn() as second:
+                self.assertIs(first, second)
+                self.assertEqual(second.execute("SELECT count(*) FROM observed").fetchone()[0], 0)
+            with self.assertRaises(ValueError), db.planning_session(), db.write_tx() as conn:
+                conn.execute("INSERT INTO observed VALUES (1)")
+                raise ValueError("discard this preview")
+            with db.planning_session(), db.read_conn() as recovered:
+                self.assertIsNot(recovered, first)
+                self.assertEqual(recovered.execute("SELECT count(*) FROM observed").fetchone()[0], 0)
+            db.close()
+            db.db_path.rename(Path(tmp) / "previous.sqlite3")
+            with self.assertRaises(StateStoreUnavailableError), db.planning_session():
+                self.fail("missing ledger reused")
+            db.db_path.touch()
+            with self.assertRaises(StateStoreUnavailableError), db.planning_session():
+                self.fail("replaced ledger reused")
+
     def test_concurrent_budget_reservations_never_overspend(self) -> None:
         """AC-06: 20 concurrent threads racing on daily_budget=1.50, reserve=0.50 admit strictly 3."""
         with tempfile.TemporaryDirectory() as tmp:
