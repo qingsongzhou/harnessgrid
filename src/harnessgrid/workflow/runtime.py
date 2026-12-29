@@ -72,7 +72,7 @@ def guarded(method):
         with lock:
             row = db.get_task(key)
             incomplete = False
-            if row and resume and row["status"] == "ready_to_apply" and row["playbook_id"] == "council_decision":
+            if row and resume and row["status"] in {"completed", "ready_to_apply"} and row["playbook_id"] == "council_decision":
                 try:
                     incomplete = "decision" not in self._load_checkpoint(self.runs_dir / key)["completed_stages"]
                 except (OSError, ValueError):

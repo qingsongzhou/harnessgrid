@@ -378,6 +378,26 @@ class CouncilTaskAnalysis:
         }
 
 
+def brief_comparison(goal: str) -> bool:
+    """Bounded general-knowledge comparisons only, never evidence or selection requests."""
+    if len(goal) > 220 or not re.search(r"(?<![零一二两三四五六七八九十百\d])(?:[一二两三四五1-5]\s*句话?|[1-5]\s+sentences?\b)", goal, re.I):
+        return False
+    text = re.sub(r"禁止修改文件|禁止执行命令|只读", "", goal)
+    return bool(
+        _COMPARISON_OR_TRADEOFF_RE.search(text)
+        and not re.search(
+            r"材料|附件|文件|源码|工作区|项目|仓库|本地|代码|引用|证据|检索|搜索|联网|最新|当前|"
+            r"推荐|选型|方案|决策依据|风险|评估|上线|安全|费用|价格|数据|根据|结合|版本|文档|验证|"
+            r"https?://|repo|workspace|file|source|cite|search|latest|current|recommend|choose|project|based on",
+            text, re.I)
+        and not any(pattern.search(text) for pattern in (
+            _L4_HIGH_RISK_RE, _L3_SUBSTANTIAL_RISK_RE, _DEEP_CAUSAL_OR_DEDUCTIVE_RE,
+            _CONFLICTING_EVIDENCE_OR_COMPETING_HYPOTHESES_RE, _AMBIGUOUS_OR_INCOMPLETE_RE,
+        ))
+        and not _high_impact_operation(text)
+    )
+
+
 def analyze_council_task(
     goal: str,
     *,
@@ -476,6 +496,9 @@ def analyze_council_task(
     ):
         e_score = 2
         e_reasons.append("跨源码/文档/截图规范/运行记录或跨系统多源证据 (E=2)")
+    elif brief_comparison(goal) and not provided_inputs:
+        e_score = 0
+        e_reasons.append("简短常识对比，无外部材料 (E=0)")
     elif _SINGLE_GIVEN_MATERIAL_RE.search(text) and not _MULTI_HOMOGENEOUS_MATERIAL_RE.search(text):
         e_score = 0
         e_reasons.append("单份已给材料范围内核对 (E=0)")

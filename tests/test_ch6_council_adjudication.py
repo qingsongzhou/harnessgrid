@@ -276,7 +276,7 @@ class TestChapter6CouncilAdjudication(IsolatedEnvTestCase):
             engine._save_checkpoint(run, checkpoint)
             resumed = engine.resume_task(result["task_id"])
             self.assertEqual(counts, dict(analyst_a=1, analyst_b=6, decision=3), resumed)
-            self.assertEqual(resumed["status"], "ready_to_apply")
+            self.assertEqual(resumed["status"], "completed")
             self.assertTrue((run / "stage_errors.log").is_file())
 
             def blocked(req, attempt):
@@ -305,7 +305,7 @@ class TestChapter6CouncilAdjudication(IsolatedEnvTestCase):
                 expected = error.startswith("grok_")
                 self.assertEqual([req.route.route_id for req in adapter.calls if req.stage_id == "analyst_b"],
                                  [grok, sol] if expected else [grok], result)
-                self.assertEqual(result["status"], "ready_to_apply" if expected else "failed")
+                self.assertEqual(result["status"], "completed" if expected else "failed")
 
     def test_manual_shared_decision_and_fresh_codex_contexts(self):
         from unittest.mock import patch
@@ -1562,7 +1562,7 @@ class TestChapter6CouncilAdjudication(IsolatedEnvTestCase):
             legacy = events + [{"event_type": "worker_resumed"}, old_failure]
             self.assertEqual(control.build_blocker_summary(tid, "failed", legacy)["invalid_reasons"], [])
             resumed = eng.resume_task(tid)
-            self.assertEqual(resumed["status"], "ready_to_apply", resumed)
+            self.assertEqual(resumed["status"], "completed", resumed)
             self.assertEqual([call.stage_id for call in mock.calls[2:]], ["decision"] * 3)
             self.assertEqual((run / "council" / "decision.md").read_text().strip(), verdict)
             self.assertIsNone(control.build_blocker_summary(tid, resumed["status"], db.list_events(tid)))
@@ -1667,7 +1667,7 @@ OUTCOME: SYNTHESIZE
                 pinned_routes=pins,
                 confirmed_routes=routes,
             )
-            self.assertEqual(result["status"], "ready_to_apply", result)
+            self.assertEqual(result["status"], "completed", result)
             self.assertEqual(len(decision_prompts), 2)
             self.assertIn("残余风险", decision_prompts[1])
             invalid_snap = eng.runs_dir / result["task_id"] / "stages" / "decision.invalid.md"

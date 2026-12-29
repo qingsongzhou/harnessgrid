@@ -142,7 +142,13 @@ def humanize_waiting_quota(*, locale: str | None = None) -> str:
     return "All AI routes are currently in cooldown; task safely paused and will resume when quota resets."
 
 
-def humanize_task_headline(goal_excerpt: str, *, locale: str | None = None) -> str:
+def humanize_task_headline(goal_excerpt: str, *, checks_run: bool = False, locale: str | None = None) -> str:
+    goal_excerpt = " ".join(goal_excerpt.split())
+    if len(goal_excerpt) > 160:
+        goal_excerpt = goal_excerpt[:160].rsplit(" ", 1)[0] + "…"
+    if not checks_run:
+        return (f"已完成「{goal_excerpt}」，未运行自动检查" if _is_zh(locale)
+                else f"Completed '{goal_excerpt}' (no automated checks run)")
     if _is_zh(locale):
         return f"已完成「{goal_excerpt}」并通过全部自动验收门禁"
     return f"Completed '{goal_excerpt}' and passed all automated verification gates"

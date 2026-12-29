@@ -182,7 +182,7 @@ hgrid routes --role verifier
 - **并行决策（`council_decision`）**：支持 2 席或 3 席独立评审，至少 2 份有效报告才进入汇总；自动过滤空白和常见开场白，事实仍需人工核实。
 - **接力实现细分模板**：`code_strict`（要求干净的 Git 仓库与明确检查命令 `--check` / `check_command`）、`app_builder`（可在指定目录初始化 Git）、`research_ops`（复制目录后起草与核查）。
 - **按默认规则直启**：在交互式宿主中，显式 `@HarnessGrid` 任务默认先弹排班卡；明确说“按默认配置执行”时可直接启动订阅工作流并展示进度。
-- **CLI 状态与回滚**：`hgrid status TASK_ID` 查看状态，`hgrid apply TASK_ID` 采纳改动，`hgrid rollback TASK_ID` 一键回滚，`hgrid resume TASK_ID` 恢复等待中的任务。参考[配置样例](examples/harnessgrid.example.toml)，`hgrid doctor --smoke` 会并发发送真实探活提示词。
+- **CLI 状态与回滚**：`hgrid status TASK_ID` 查看状态，`hgrid apply TASK_ID` 采纳改动，`hgrid rollback TASK_ID` 一键回滚，`hgrid resume TASK_ID` 恢复等待中的任务。参考[配置样例](examples/harnessgrid.example.toml)。`hgrid doctor --smoke` 仅离线检查可执行文件和适配器。`hgrid doctor --live-smoke` 会向订阅路线发送真实提示词并消耗额度。两种模式均不调用按量路线。
 
 ### 全局设置
 

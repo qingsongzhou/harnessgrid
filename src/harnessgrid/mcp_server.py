@@ -154,11 +154,12 @@ TOOLS_MANIFEST: list[dict[str, Any]] = [
     {
         "name": "hgrid_status",
         "description": "Read status without rendering a card. Omit task_id to list recent tasks. Use the task ID or original pln_ ID. "
+                       "Use include_report=true to request the full decision text. "
                        "Acknowledge each launch once. For switched seats report the final model, subscription "
                        "and backup priority from council_progress.assignments (0 = primary).",
         "inputSchema": {
             "type": "object",
-            "properties": {"task_id": {"type": "string"}},
+            "properties": {"task_id": {"type": "string"}, "include_report": {"type": "boolean"}},
         },
     },
     {
@@ -1197,7 +1198,7 @@ class HarnessGridMCPServer:
 
         raise ValueError(f"Unknown MCP tool: {name}")
 
-    def _project_llm_text_payload(self, tool_name: str, data: Mapping[str, Any]) -> Mapping[str, Any]:
+    def _project_llm_text_payload(self, tool_name: str, data: Mapping[str, Any], *, include_report: bool = False) -> Mapping[str, Any]:
         if data.get("interaction") == "chat" and "preview_id" in data:
             return {k: data[k] for k in ("ok", "interaction", "plan_id", "preview_id", "plan_revision",
                                         "user_message", "requires_metered_approval", "routes")}
@@ -1213,6 +1214,8 @@ class HarnessGridMCPServer:
                 "task_id": data.get("task_id"),
                 "plan_revision": data.get("plan_revision"),
                 "playbook_id": data.get("playbook_id"),
+                "user_message": "请在卡片中选择模型并确认执行。",
+                "risk_notices": data.get("risk_notices") or [],
                 "roster": [
                     {
                         "stage_id": r.get("stage_id"),
@@ -1267,6 +1270,25 @@ class HarnessGridMCPServer:
             slim.pop("artifacts_manifest", None)
             if latest and data.get("status") in {"failed", "waiting_quota"} and not data.get("blocker"):
                 slim["last_event"] = last_event
+            report = slim.get("council_decision_markdown") or ""
+            if not include_report and len(report) > 2400 and slim.get("council_decision_summary"):
+                # Full report remains in structuredContent and the decision artifact.
+                slim.pop("council_decision_markdown")
+                slim["decision_truncated"] = True
+                slim["full_report"] = "hgrid_status(task_id=..., include_report=true)"
+                if match := re.search(r"(?im)^OUTCOME:\s*([A-Z_]+)", report):
+                    slim["outcome"] = match.group(1)
+                slim["task"] = {k: v for k, v in (slim.get("task") or {}).items()
+                                if k in {"title", "created_at", "updated_at"}}
+                if isinstance(slim.get("deliverables"), Mapping):
+                    delivery = slim["deliverables"]
+                    verification = delivery.get("verification") or {}
+                    slim["deliverables"] = {"actions": delivery.get("actions"),
+                                            "verdict": verification.get("verdict"),
+                                            "checks_run": verification.get("checks_run")}
+                if isinstance(slim.get("council_progress"), Mapping):
+                    slim["council_progress"] = {k: v for k, v in slim["council_progress"].items()
+                                                if k in {"completed_reviews", "total_reviews", "assignments", "switched"}}
             if slim.get("council_decision_markdown"):
                 slim.pop("council_decision_summary", None)
                 if isinstance(slim.get("council_progress"), Mapping):
@@ -1342,7 +1364,9 @@ class HarnessGridMCPServer:
             try:
                 data = enforce_response_size_guard(self._call_tool(tool_name, args, request_params=params, text_only=chat))
                 # Keep wire envelope strictly <= MAX_MCP_PAYLOAD_BYTES (512 KiB)
-                llm_view = self._project_llm_text_payload(tool_name, data)
+                llm_view = self._project_llm_text_payload(
+                    tool_name, data, include_report=tool_name == "hgrid_status" and args.get("include_report") is True
+                )
                 compact_text = json.dumps(llm_view, ensure_ascii=False, separators=(",", ":"))
                 envelope: dict[str, Any] = {
                     "jsonrpc": "2.0",

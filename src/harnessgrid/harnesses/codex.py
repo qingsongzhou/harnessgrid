@@ -27,6 +27,8 @@ class CodexAdapter(HarnessAdapter):
 
     def invoke(self, request: HarnessRequest) -> HarnessResponse:
         sandbox_flag = "workspace-write" if request.write_mode == "sandbox_write" else "read-only"
+        from ..workflow.council_taxonomy import brief_comparison
+
         argv = [
             self.binary,
             "exec",
@@ -34,6 +36,9 @@ class CodexAdapter(HarnessAdapter):
             *(["--ephemeral"] if request.stage_id in {"analyst_a", "analyst_b", "analyst_c", "decision"} else []),
             "-c",
             "mcp_servers={}",
+            "-c",
+            'approval_policy="never"',
+            *(["-c", 'web_search="disabled"'] if brief_comparison(request.council_goal) else []),
             "--skip-git-repo-check",
             "--model",
             request.route.model,

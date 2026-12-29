@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
 from ..security import sha256_bytes
-from .council_taxonomy import LEVEL_ORDER, CouncilTaskAnalysis
+from .council_taxonomy import LEVEL_ORDER, CouncilTaskAnalysis, brief_comparison
 
 ADJUDICATION_PROTOCOL_VERSION = "adjudication_protocol.v2"
 VALID_ADJUDICATION_OUTCOMES = frozenset(
@@ -215,18 +215,22 @@ def build_adjudication_prompt(
         "   - `SYNTHESIZE`: integrate complementary verified findings from a cited subset of seats.\n"
         "   - `REJECT_ALL`: reject all reports and propose an evidence-backed alternative ONLY when you provide concrete counterevidence.\n"
         "   - `DEFER`: suspend judgment and list the minimal missing-evidence checklist when decisive facts cannot be verified.\n"
-        "4. Required sections in your Markdown output:\n"
-        "   - 结论与裁决类型 (Conclusion & Outcome)\n"
-        "   - 关键依据与来源定位 (Key Evidence & Source Mapping)\n"
-        "   - 未采纳理由与共同盲点 (Rejected Alternatives & Shared Blind Spots)\n"
-        "   - 残余风险 (Residual Risks)\n"
-        "   - 改变结论的条件 (What Evidence Would Change This Decision)\n"
-        "   - 下一步与最小补证清单 (Next Steps — note that adjudication itself does NOT authorize execution)."
     )
+    compact = brief_comparison(raw_goal) and (task_analysis is None or task_analysis.final_level == "L1")
+    if not compact:
+        lines.append(
+            "4. Required sections in your Markdown output:\n"
+            "   - 结论与裁决类型 (Conclusion & Outcome)\n"
+            "   - 关键依据与来源定位 (Key Evidence & Source Mapping)\n"
+            "   - 未采纳理由与共同盲点 (Rejected Alternatives & Shared Blind Spots)\n"
+            "   - 残余风险 (Residual Risks)\n"
+            "   - 改变结论的条件 (What Evidence Would Change This Decision)\n"
+            "   - 下一步与最小补证清单 (Next Steps — note that adjudication itself does NOT authorize execution)."
+        )
     lines.append(
         "At the very top of your response, output one standalone `OUTCOME: <code>` line followed by these exact "
         "single-line summary fields with concrete content after each colon (at least four letters or digits each; "
-        "no placeholders). Put detailed analysis under Markdown headings below the summary block without repeating "
+        "no placeholders). Use Markdown headings below the summary block without repeating "
         "these bare `字段：` labels as section headers:\n"
         "关键依据：cite source locations and 报告A / 报告B / 报告C for every adopted seat, "
         "at least two for SYNTHESIZE. Never cite unavailable seats as supporting evidence.\n"
@@ -234,6 +238,13 @@ def build_adjudication_prompt(
         "下一步：propose the next action\nFor REJECT_ALL add 反证：with concrete counterevidence. "
         "For DEFER add 补证清单：with the specific missing material."
     )
+    if compact:
+        lines.append(
+            "Use only the supplied reports and general knowledge. No tools, searches or files. "
+            "Keep each mandatory audit field to one short clause. The only section after the fields "
+            "must be '## 最终交付' followed by exactly the requested sentences (one per line). "
+            "Check the sentence count, remove progress narration and add no appendix."
+        )
     return "\n".join(lines)
 
 

@@ -54,6 +54,7 @@ from ..server.humanizer import (
     humanize_task_ready,
     humanize_waiting_quota,
 )
+from .council_taxonomy import brief_comparison
 from .evidence import write_deliverables_and_proof
 from .playbooks import PlaybookSpec, build_effective_playbook
 from .workspace import FolderSandboxDriver, GitWorktreeDriver, ReadOnlyWorkspaceDriver, WorkspaceViolationError
@@ -864,7 +865,7 @@ class WorkflowEngine:
                     is_pure_synthesis = bool(stage.collect_from_group) and stage.write_mode == "read_only"
                     exec_cwd = (
                         ensure_secure_dir(self.runs_dir / task_id / "_synthesis_cwd")
-                        if is_pure_synthesis
+                        if is_pure_synthesis or (council_goal and brief_comparison(council_goal))
                         else sandbox.sandbox_path
                     )
                     req = HarnessRequest(
@@ -896,7 +897,7 @@ class WorkflowEngine:
                     if council_goal and route.harness == "grok" and stage.write_mode == "read_only":
                         from ..harnesses.generic_cli import council_web_tools
                         _, policy = council_web_tools(council_goal)
-                        notice = {"local": "仅使用本地只读资料", "search": "未预授权原文抓取，使用公开搜索与本地资料，标明证据缺口",
+                        notice = {"none": "仅根据常识回答，不读取项目或搜索", "local": "仅使用本地只读资料", "search": "未预授权原文抓取，使用公开搜索与本地资料，标明证据缺口",
                                   "scoped": "仅开放预授权目标页面的抓取"}[policy]
                         self._emit_event(task_id=task_id, stage_id=stage.stage_id, event_type="tool_preflight",
                                          user_message=f"{stage.stage_id} 工具预检完成，{notice}。",
@@ -1060,6 +1061,10 @@ class WorkflowEngine:
                             "requested_model": resp.requested_model,
                             "observed_model": resp.observed_model,
                             "evidence": resp.evidence_level,
+                            **({"same_family_analysts": [
+                                item["stage"] for item in routes_used
+                                if item.get("stage", "").startswith("analyst_") and item.get("family") == route.family
+                            ]} if stage.stage_id == "decision" else {}),
                             "single_family_fallback": candidate.single_family_fallback or (
                                 stage.role_type == "verifier" and route.family in stage.exclude_families
                             ),
@@ -1620,6 +1625,13 @@ class WorkflowEngine:
                         "Include concrete findings, supporting evidence, trade-offs, risks and a recommendation. "
                         "Keep the report concise and high-signal (target <= 1,800 words unless exhaustive length was requested)."
                     )
+                    if playbook.playbook_id == "council_decision" and brief_comparison(plan_payload["goal"]):
+                        prompt_text = (
+                            council_prompt_goal(plan_payload["goal"])
+                            + f"\nYour seat is {st_req.stage_id}. Give only the requested sentences. "
+                            "Use general knowledge only. No tools, file access, web searches, "
+                            "commands, headings, progress commentary or extra recommendations."
+                        )
                     if group_name == "custom_parallel":
                         prompt_text = f"Goal: {plan_payload['goal']}\nIndependent output: {st_req.title}"
                     ok_r, resp_r, chosen_r, err_r = self._invoke_stage_with_failover(
@@ -2059,6 +2071,8 @@ class WorkflowEngine:
                         strategy_override=strategy_override,
                         routes_used=routes_used,
                         failovers=failovers,
+                        council_goal=(plan_payload["goal"] if stage.collect_from_group
+                                      and brief_comparison(plan_payload["goal"]) else ""),
                         extra_start_detail=verify_budget_meta,
                         adjudication_seats=(
                             tuple(group_outputs.get(stage.collect_from_group) or {})
@@ -2235,11 +2249,9 @@ class WorkflowEngine:
                              user_message="Changes could not be verified. Review the workspace.",
                              tech_detail={"code": "verification_failed"})
             return {"task_id": task_id, "status": "failed", "error_code": "verification_failed"}
-        headline = humanize_task_headline(plan_payload["goal"][:48])
-        # Council consumers use ready_to_apply to signal a decision ready for review.
-        readonly_flow = (
-            plan_payload.get("workflow", {}).get("workflow_mode") in {"relay", "custom"}
-            and sandbox.driver_name == "read_only_ref"
+        readonly_flow = sandbox.driver_name == "read_only_ref"
+        headline = humanize_task_headline(
+            plan_payload["goal"], checks_run=bool(last_artifact.checks_run)
         )
         final_status = "completed" if readonly_flow else "ready_to_apply"
         self._emit_event(task_id=task_id, event_type="delivery_started", user_message="正在生成交付文件。",
@@ -2257,6 +2269,7 @@ class WorkflowEngine:
             routes_used=routes_used,
             failovers=failovers,
             worktree_branch=sandbox.branch_name,
+            preview_kind="read_only" if readonly_flow else "files",
         )
         self.state_db.update_task(
             task_id,
@@ -2284,6 +2297,8 @@ class WorkflowEngine:
         task_row = self.state_db.get_task(task_id)
         if not task_row:
             raise KeyError(f"Task not found: {task_id!r}")
+        if task_row["workspace_driver"] == "read_only_ref":
+            raise WorkspaceViolationError("read_only", "Read-only tasks have no changes to apply or roll back")
         driver = self._driver_for_task(task_row)
         sandbox = self._sandbox_from_task(task_row)
         if task_row["status"] != "ready_to_apply":
@@ -2308,6 +2323,8 @@ class WorkflowEngine:
         task_row = self.state_db.get_task(task_id)
         if not task_row:
             raise KeyError(f"Task not found: {task_id!r}")
+        if task_row["workspace_driver"] == "read_only_ref":
+            raise WorkspaceViolationError("read_only", "Read-only tasks have no changes to apply or roll back")
         driver = self._driver_for_task(task_row)
         sandbox = self._sandbox_from_task(task_row)
         if task_row["status"] != "completed":

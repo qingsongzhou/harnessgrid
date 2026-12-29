@@ -40,7 +40,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_check.add_argument("--json", action="store_true")
 
     p_doc = sub.add_parser("doctor", help="Probe local harnesses, state ledger, and active route pool")
-    p_doc.add_argument("--smoke", action="store_true", help="Run a lightweight real CLI smoke prompt per active harness")
+    smoke_mode = p_doc.add_mutually_exclusive_group()
+    smoke_mode.add_argument("--smoke", action="store_true", help="Offline adapter and executable checks (no prompts or charges)")
+    smoke_mode.add_argument("--live-smoke", action="store_true",
+                       help="Send real prompts to subscription harnesses only, consuming quota")
     p_doc.add_argument("--json", action="store_true")
 
     p_routes = sub.add_parser("routes", help="List and simulate autonomous route ranking for a stage")
@@ -383,16 +386,28 @@ def _dispatch(args, progress=None) -> int:
         return 0
 
     if args.command == "doctor":
-        probed = probe_local_harnesses()
-        synced = sync_discovered_routes(cfg, db, probe_report=probed)
+        probed = probe_local_harnesses(versions=False) if args.smoke else probe_local_harnesses()
+        synced = sync_discovered_routes(cfg, db, probe_report=probed, persist=not args.smoke)
         smoke_results: list[dict[str, object]] = []
-        if args.smoke:
+        if args.smoke or args.live_smoke:
             tmp_engine = WorkflowEngine(cfg, db)
             seen_harnesses: set[str] = set()
             for r in synced:
                 if not r.usable or r.harness in seen_harnesses:
                     continue
+                if args.live_smoke and r.cost_mode != "subscription_quota":
+                    continue
                 adapter = tmp_engine.adapters.get(r.harness)
+                if not args.live_smoke:
+                    seen_harnesses.add(r.harness)
+                    installed = bool(probed.get(r.harness, {}).get("installed"))
+                    ok = installed and adapter is not None
+                    smoke_results.append({
+                        "harness": r.harness, "route_id": r.route_id, "ok": ok,
+                        "exit_code": 0 if ok else 1, "duration_ms": 0,
+                        "stderr_excerpt": "" if ok else "missing executable or adapter",
+                    })
+                    continue
                 if adapter is None:
                     continue
                 seen_harnesses.add(r.harness)
@@ -428,13 +443,14 @@ def _dispatch(args, progress=None) -> int:
             },
             "harnesses": probed,
             "usable_routes": [r.route_id for r in synced if r.usable],
+            "smoke_mode": "live_subscription" if args.live_smoke else "offline" if args.smoke else None,
             "smoke": smoke_results,
         }
         if args.json:
             print(json.dumps(payload, ensure_ascii=False, indent=2))
         else:
             installed = [k for k, v in probed.items() if v.get("installed")]
-            print(f"HarnessGrid Doctor OK | installed_harnesses={installed} | usable_routes={len(payload['usable_routes'])}")
+            print(f"HarnessGrid Doctor {'OK' if payload['ok'] else 'FAIL'} | smoke={payload['smoke_mode']} | installed_harnesses={installed} | usable_routes={len(payload['usable_routes'])}")
             for item in smoke_results:
                 mark = "PASS" if item["ok"] else f"FAIL(exit={item['exit_code']})"
                 print(f"  smoke [{mark}] {item['route_id']} ({item['duration_ms']}ms) {item['stderr_excerpt']}")

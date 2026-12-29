@@ -65,6 +65,42 @@ WHITELIST_PATCH_KEYS = frozenset(
 )
 
 
+def decision_summary(markdown: str, limit: int = 1600) -> str:
+    """Prefer the deliverable over protocol fields. Never return a partial line."""
+    plain = [re.sub(r"^\s*(?:#{1,6}\s+|[-+*]\s+)?", "", line).replace("**", "").replace("`", "").strip()
+             for line in markdown.splitlines()]
+    start = next((i for i, line in enumerate(plain)
+                  if re.match(r"^(?:最终交付|最终答案|Final answer|Final deliverable)(?:$|[：:（( ])", line, re.I)), None)
+    if start is not None:
+        body = plain[start:]
+        body[0] = re.sub(r"^[^：:]*[：:]?\s*", "", body[0], count=1)
+    else:
+        body = plain
+    result: list[str] = []
+    numbered = re.compile(r"^\d+[.、)]\s*")
+    for line in body:
+        if not line:
+            continue
+        if start is not None and result and numbered.match(result[0]) and not numbered.match(line):
+            break
+        if line == "---" or re.match(r"^(?:关键依据|未采纳理由|残余风险|下一步|改变结论的条件|裁决类型|OUTCOME)[：:]", line, re.I):
+            if start is not None and result:
+                break
+            continue
+        space = limit - sum(len(x) + 1 for x in result)
+        if len(line) > space:
+            complete = re.match(r"^.*(?:[。！？]|[.!?](?=\s))", line[:max(0, space - 2)])
+            if complete:
+                result.append(complete.group())
+            if space > 0:
+                result.append("…")
+            break
+        result.append(line)
+    if not result:
+        result = [line for line in plain if line and len(line) <= limit][:1]
+    return "\n".join(result)
+
+
 def enforce_response_size_guard(
     payload: Mapping[str, Any],
     *,
@@ -535,7 +571,8 @@ class ControlService:
                 except (ValueError, TypeError):
                     pass
             account["quota_pools"].append({
-                "pool": pid.rsplit(":", 1)[-1],
+                "pool": pid.rsplit(":", 1)[-1], "quota_pool_id": pid,
+                "quota_tier": route.quota_tier.value,
                 "remaining_fraction": 0 if exhausted else left,
                 "exhausted": exhausted,
                 "freshness": route.quota_freshness,
@@ -891,8 +928,12 @@ class ControlService:
             if decision.is_file():
                 try:
                     with decision.open(encoding="utf-8") as stream:
-                        lines = [line.strip() for line in stream.read(4096).splitlines() if line.strip()]
-                    summary = "\n".join(lines[:14])[:1200]
+                        content = stream.read(65537)
+                    if task["playbook_id"] == "council_decision":
+                        summary = decision_summary(content)
+                    else:
+                        lines = [line.strip() for line in content[:4096].splitlines() if line.strip()]
+                        summary = "\n".join(lines[:14])[:1200]
                 except (OSError, UnicodeError):
                     summary = None
         return {
@@ -1866,7 +1907,7 @@ class ControlService:
                 "summary_zh": (
                     f"智能推荐：并行决策 · {ta.get('primary_label_zh', '多视角评审')} "
                     f"（{ta.get('final_level', 'L1')}；"
-                    f"先预留 D={d_res.get('model') or '待选'}，C={'开启' if c_gate.get('enabled') else '关闭'}）"
+                    f"先预留裁决席 D={d_res.get('model') or '待选'}，第三分析席 C={'开启' if c_gate.get('enabled') else '关闭'}）"
                 ),
             }
             if ta.get("single_route_hint"):

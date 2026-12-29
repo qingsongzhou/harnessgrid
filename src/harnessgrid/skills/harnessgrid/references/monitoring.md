@@ -1,5 +1,7 @@
 # Chat during interactive runs
 
+For a long decision, use the concise deliverable and outcome from status. Request `hgrid_status(task_id=..., include_report=true)` only when the full text is needed. Preserve warnings, deferred decisions and rejected outcomes.
+
 If the user has lost the task ID, call hgrid_status without an ID for recent runs. Verify the target before fetching its details. The user can also run `hgrid status`, then `hgrid status TASK_ID --follow`. Use hgrid_capabilities for current subscription_usage. Report the source and freshness. Keep missing amounts unknown and avoid adding overlapping limits.
 
 Coalesce queued notifications per task against current status before replying. Skip duplicate updates and superseded starts or stages. Preserve previously unreported failovers and their reasons in the latest report, even after completion. Never restart a task from a notification.

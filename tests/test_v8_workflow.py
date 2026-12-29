@@ -48,6 +48,32 @@ class WorkflowCardTest(IsolatedEnvTestCase):
         self.server = HarnessGridMCPServer(cfg, db, engine=engine, config_path=path, ui_enabled=True)
         self.call = self.server._call_tool
 
+    def test_doctor_smoke_offline_and_explicit_live_subscriptions_only(self):
+        import io
+        import json
+        from contextlib import redirect_stdout, redirect_stderr
+        from harnessgrid.cli import main
+
+        routes = sorted(self.server.state_db.list_routes(), key=lambda r: r.cost_mode.value)
+        args = ["--state-dir", str(self.work / "state"), "doctor", "--json"]
+        with patch("harnessgrid.cli.load_config", return_value=self.server.config), \
+             patch("harnessgrid.cli.WorkflowEngine", return_value=self.server.engine), \
+             patch("harnessgrid.cli.probe_local_harnesses", return_value={"mock": {"installed": True}}) as probe, \
+             patch("harnessgrid.cli.sync_discovered_routes", return_value=routes) as sync:
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(main([*args, "--smoke"]), 0)
+            self.assertEqual(json.loads(output.getvalue())["smoke_mode"], "offline")
+            probe.assert_called_once_with(versions=False)
+            self.assertFalse(sync.call_args.kwargs["persist"])
+            self.assertEqual(self.calls, [])
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                main([*args, "--smoke", "--live-smoke"])
+            self.assertEqual(self.calls, [])
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(main([*args, "--live-smoke"]), 0)
+            self.assertEqual(json.loads(output.getvalue())["smoke_mode"], "live_subscription")
+            self.assertEqual([req.route.cost_mode for req in self.calls], [CostMode.SUBSCRIPTION_QUOTA])
+
     def chat(self, view, action, **args):
         return self.call("hgrid_chat_plan", dict(plan_id=view["plan_id"], action=action,
                                                preview_id=view.get("preview_id"), **args))

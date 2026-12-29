@@ -49,7 +49,7 @@ test("light preset selects distinct subscription channels and skips C", () => {
   assert.deepEqual({ ...state.planPins }, { analyst_a: "a", analyst_b: "b", decision: "d" });
 });
 
-for (const mode of ["accepted", "unsupported", "rejected", "error", "launchFailed", "replayed"]) {
+for (const mode of ["accepted", "unsupported", "rejected", "error", "launchFailed", "replayed", "antigravity"]) {
   test("card launch notification: " + mode, async () => {
     const messages = [], polls = [], toasts = [];
     const context = createCardContext({
@@ -77,6 +77,8 @@ for (const mode of ["accepted", "unsupported", "rejected", "error", "launchFaile
       state.planPins.analyst_a = "override";
       ({ bridge, state })
     `, context);
+    if (mode === "antigravity") bridge.hostName = "Antigravity";
+    assert.equal(vm.runInContext('councilLetter("decision")', context), "D");
     bridge.hostCapabilities = { message: mode !== "unsupported" };
     let launches = 0;
     let status = mode === "replayed" ? "completed" : "running";
@@ -99,7 +101,7 @@ for (const mode of ["accepted", "unsupported", "rejected", "error", "launchFaile
       mode === "launchFailed" ? [] : [mode === "replayed" ? "tsk_test:once" : "tsk_test:live"],
       "active launch starts backoff polling; replay performs one-shot refresh",
     );
-    const count = ["unsupported","replayed"].includes(mode) ? 0 : 1;
+    const count = ["unsupported","replayed","antigravity"].includes(mode) ? 0 : 1;
     assert.equal(messages.length, count);
     if (count) assert.match(messages[0][1], mode === "launchFailed" ? /启动失败.*blocked/ : /tsk_test.*started/);
     if (mode === "launchFailed" || mode === "replayed") return;
@@ -110,6 +112,12 @@ for (const mode of ["accepted", "unsupported", "rejected", "error", "launchFaile
     status = mode === "error" ? "waiting_quota" : "completed";
     await context.window._refreshProgress();
     await context.window._refreshProgress();
+    if (mode === "antigravity") {
+      assert.equal(messages.length, 1, "only the terminal message should move the host view");
+      assert.match(messages[0][1], /tsk_test.*completed/);
+      assert.equal(state.notifyChatTaskId, null);
+      return;
+    }
     assert.equal(state.notifyChatTaskId, mode === "accepted" ? null : "tsk_test");
     assert.equal(messages.length, ["rejected", "error"].includes(mode) ? 3 : count * 2);
     if (messages.length) {
@@ -984,6 +992,16 @@ test("council card keeps concise roster and preserves optional C seat recommenda
 
   assert.match(collapsedHtml, /gpt-6\.3-astra/);
   assert.match(collapsedHtml, /确认并开始/);
+
+  const quota = vm.runInContext("_quotaMetaText", context);
+  const route = {account_id:"sub", harness:"example", quota_pool_id:"example:sub:default", quota_freshness:"unknown"};
+  const pool = {quota_pool_id:route.quota_pool_id, freshness:"fresh", source:"live_probe", remaining_fraction:0.82};
+  state.data.subscription_usage = [{account_id:"other", harness:"example", quota_pools:[pool]}];
+  assert.doesNotMatch(quota(route), /82%/);
+  state.data.subscription_usage.push({account_id:"sub", harness:"example", quota_pools:[pool]});
+  assert.match(quota(route), /82%/);
+  assert.doesNotMatch(quota({...route,quota_pool_id:"example:sub:weekly"}), /82%/);
+  assert.equal(route.quota_freshness, "unknown");
 
   // Toggling C on uses the proposed gap-filling route (r_opus) and updates C status banner
   context.window._planSetSkipC(false);

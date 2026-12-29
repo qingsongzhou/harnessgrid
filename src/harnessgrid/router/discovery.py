@@ -767,6 +767,28 @@ def evaluate_quota_snapshot(
     exhausted = False
     degrade_reason: str | None = None
 
+    # An expired observation from a closed billing window cannot block the next
+    # roster forever. Never infer positive headroom or discard a still-live cap.
+    if freshness == QuotaFreshness.UNKNOWN.value and active_cooldown is None:
+        def closed_window(reset: str | None, observed: str | None, buckets: list[dict[str, Any]]) -> bool:
+            end = _parse_iso_utc(reset)
+            seen = _parse_iso_utc(observed)
+            if not end or not seen or not seen < end <= ref:
+                return False
+            if compute_quota_freshness(observed, now_dt=ref)[0] != QuotaFreshness.UNKNOWN.value:
+                return False
+            return all(
+                (limit := _parse_iso_utc(w.get("reset_time"))) and seen < limit <= ref
+                for w in buckets if w.get("remaining_fraction") == 0
+            )
+
+        if prior_exhausted and closed_window(prior_reset, prior.get("observed_at"), previous):
+            prior_exhausted = False
+            degrade_reason = "expired_quota_window"
+            prior_hyst = HysteresisState.NORMAL.value
+        if closed_window(reset_at, obs_iso, windows):
+            windows, reset_at = [], None
+
     latest_reading = None
     if prior_exhausted:
         observed = _parse_iso_utc(obs_iso)
@@ -1391,7 +1413,8 @@ def sync_discovered_routes(
                     quota_reset_at=existing.quota_reset_at,
                 )
             )
-    ts = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    ref = (now_dt or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    ts = ref.isoformat(timespec="seconds")
     pool_state_rows = [
         (
             pool_id,
@@ -1406,7 +1429,7 @@ def sync_discovered_routes(
             snap.windows_json,
         )
         for pool_id, snap in snapshots.items()
-        if snap.freshness != QuotaFreshness.UNKNOWN.value or snap.exhausted
+        if snap.freshness != QuotaFreshness.UNKNOWN.value or snap.exhausted or snap.degrade_reason == "expired_quota_window"
     ]
     pool_cooldown_rows = [
         (
@@ -1414,10 +1437,10 @@ def sync_discovered_routes(
             "quota_exhausted",
             snap.degrade_reason or "quota_exhausted",
             ts,
-            snap.reset_at or ts,
+            snap.reset_at,
         )
         for pool_id, snap in snapshots.items()
-        if snap.exhausted
+        if snap.exhausted and (end := _parse_iso_utc(snap.reset_at)) and end > ref
     ]
     existing_by_id = {r.route_id: r for r in existing_routes}
     changed_routes = [r for r in routes if existing_by_id.get(r.route_id) != r]

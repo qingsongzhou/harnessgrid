@@ -150,7 +150,7 @@ def run_zero_key_demo(*, council: bool = False) -> dict[str, Any]:
             )
             reports = engine.runs_dir / result["task_id"] / "council"
             count = len(list(reports.glob("analyst_*.md")))
-            return {"ok": count == 2 and result["status"] == "ready_to_apply",
+            return {"ok": count == 2 and result["status"] == "completed",
                     "simulated": True, "valid_reviews": count, "total_reviews": 3,
                     "decision": (reports / "decision.md").read_text().strip()}
         original = (repo / "pricing.py").read_bytes()

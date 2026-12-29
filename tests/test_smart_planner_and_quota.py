@@ -276,6 +276,60 @@ class SmartPlannerAndQuotaTests(IsolatedEnvTestCase):
                     live_bucket={"observed_at": now.isoformat(), "windows": [window(v) for v in values]})
                 self.assertEqual(snap.exhausted, expected)
 
+    def test_expired_codex_pool_first_roster_before_async_probe(self):
+        cfg = parse_config_mapping({
+            "version": 1, "routing": {"auto_discover_harnesses": False},
+            "accounts": {"sub": {"kind": "subscription_oauth", "family": "openai",
+                                 "harness": "codex", "models": ["one", "two", "three"]}},
+        })
+        with tempfile.TemporaryDirectory() as tmp:
+            db = StateDB(Path(tmp))
+            cache = db.state_dir / "live_quota_usage.json"
+            now = datetime.now(timezone.utc).replace(microsecond=0)
+            old = now - timedelta(hours=3)
+            reset = now - timedelta(hours=2)
+            def write(observed, fraction, end):
+                cache.write_text(json.dumps({
+                    "observed_at": observed.isoformat(),
+                    "harnesses": {"codex": {"default": {"windows": [
+                        {"window": "5h", "remaining_fraction": fraction, "reset_time": end.isoformat()},
+                        {"window": "weekly", "remaining_fraction": .9},
+                    ]}}},
+                }))
+
+            write(old, 0, reset)
+            routes = sync_discovered_routes(cfg, db, now_dt=old)
+            self.assertEqual(len(routes), 3)
+            pool = routes[0].effective_quota_pool_id
+            self.assertTrue(db.list_quota_pool_states()[pool]["exhausted"])
+            before = {}
+            sync_discovered_routes(cfg, db, now_dt=now, out_snapshot=before, persist=False)
+            self.assertNotIn("pool:" + pool, before["cooldowns"])
+            self.assertFalse(before["pool_states"][pool]["exhausted"])
+            self.assertTrue(db.list_quota_pool_states()[pool]["exhausted"])
+            routes = sync_discovered_routes(cfg, db, now_dt=now)
+            self.assertTrue(all(r.remaining_fraction is None for r in routes))
+            self.assertFalse(db.list_quota_pool_states()[pool]["exhausted"])
+            selector = SmartSelector(cfg, db)
+            self.assertTrue(all(selector._is_eligible(r)[0] for r in routes))
+            write(now, .82, now + timedelta(hours=5))
+            self.assertTrue(all(r.remaining_fraction == .82 for r in sync_discovered_routes(cfg, db, now_dt=now)))
+
+    def test_quota_reset_does_not_clear_unproven_or_other_window_exhaustion(self):
+        now = datetime.now(timezone.utc)
+        old = (now - timedelta(hours=3)).isoformat()
+        reset = (now - timedelta(hours=2)).isoformat()
+        for observed, other in ((None, reset), (old, None), (old, (now + timedelta(days=1)).isoformat())):
+            snapshot = evaluate_quota_snapshot(
+                quota_pool_id="shared", static_tier=QuotaTier.ABUNDANT, static_source="static_rule",
+                cost_mode=CostMode.SUBSCRIPTION_QUOTA, now_dt=now,
+                prior_pool_state={"exhausted": True, "observed_at": observed, "reset_at": reset,
+                                  "windows_json": json.dumps([
+                                      {"window": "weekly", "remaining_fraction": 0, "reset_time": other},
+                                  ])},
+            )
+            self.assertTrue(snapshot.exhausted)
+
     def test_window_exhaustion_and_confirmed_recovery(self):
         cfg = parse_config_mapping({
             "version": 1, "routing": {"auto_discover_harnesses": False},

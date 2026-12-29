@@ -27,6 +27,33 @@ from harnessgrid.workflow.engine import WorkflowEngine
 
 
 class TestM6PluginMCPApp(IsolatedEnvTestCase):
+    def test_explicit_delivery_and_status_detail(self):
+        from harnessgrid.control import decision_summary
+
+        report = (
+            "OUTCOME: SYNTHESIZE\n关键依据：报告A和报告B" + "证据" * 1300
+            + "\n## 结论\n- **最终交付（限定三句话）**：\n"
+            + "  1. `unittest` 内置。\n  2. **pytest** 可以使用函数。\n  3. 两者可共存。\n"
+            + "- **额外建议**：请继续阅读。\n## 关键依据\n更多内容"
+        )
+        summary = decision_summary(report)
+        self.assertEqual(summary, "1. unittest 内置。\n2. pytest 可以使用函数。\n3. 两者可共存。")
+        self.assertEqual(decision_summary("## 最终交付\n第一句。" + "长" * 60, 20), "第一句。\n…")
+        with tempfile.TemporaryDirectory() as tmp:
+            server = HarnessGridMCPServer(GridConfig(), StateDB(Path(tmp)), ui_enabled=True)
+            plan = server._project_llm_text_payload("hgrid_plan", {"risk_notices": ["同家族"]})
+            self.assertIn("请在卡片", plan["user_message"])
+            self.assertEqual(plan["risk_notices"], ["同家族"])
+            payload = {"status": "completed", "council_decision_markdown": report,
+                       "council_decision_summary": summary, "council_progress": {"switched": ["decision"]}}
+            slim = server._project_llm_text_payload("hgrid_status", payload)
+            self.assertEqual(slim["outcome"], "SYNTHESIZE")
+            self.assertEqual(slim["council_progress"]["switched"], ["decision"])
+            self.assertNotIn("council_decision_markdown", slim)
+            full = server._project_llm_text_payload("hgrid_status", payload, include_report=True)
+            self.assertEqual(full["council_decision_markdown"], report)
+            self.assertNotIn("council_decision_summary", full)
+
     def test_token_efficiency_p0_p1_p2_overhaul(self) -> None:
         from dataclasses import replace
         from threading import Event
@@ -119,7 +146,7 @@ class TestM6PluginMCPApp(IsolatedEnvTestCase):
             self.assertFalse(worker.is_alive())
             result = done["structuredContent"]
             self.assertFalse(result["timed_out"])
-            self.assertEqual(result["status"], "ready_to_apply", result)
+            self.assertEqual(result["status"], "completed", result)
             self.assertNotIn("events", json.loads(done["content"][0]["text"]))
             self.assertTrue(requests["decision"].pure_reasoning)
             self.assertEqual(requests["decision"].cwd.name, "_synthesis_cwd")
@@ -323,7 +350,7 @@ class TestM6PluginMCPApp(IsolatedEnvTestCase):
                 },
             )
             res = engine.run_task(goal="Big council", workspace_path=work, playbook_id="council_decision")
-            self.assertEqual(res["status"], "ready_to_apply")
+            self.assertEqual(res["status"], "completed")
 
             ctrl = ControlService(cfg, db, engine=engine, config_path=root / "config.toml")
             c1 = ctrl.read_artifact(task_id=res["task_id"], artifact="decision", offset_bytes=0, max_bytes=2048)
@@ -641,7 +668,7 @@ class TestM6PluginMCPApp(IsolatedEnvTestCase):
             self.join_mock_worker(srv, task_id)
             t = db.get_task(task_id)
             self.assertIsNotNone(t)
-            self.assertEqual(t["status"], "ready_to_apply")
+            self.assertEqual(t["status"], "completed")
             self.assertEqual(seen_models.get("decision"), "gpt-6.2-sol")
 
             progress = srv.handle_message(
@@ -653,7 +680,7 @@ class TestM6PluginMCPApp(IsolatedEnvTestCase):
                     },
                 }
             )["result"]["structuredContent"]
-            self.assertEqual(progress["status"], "ready_to_apply")
+            self.assertEqual(progress["status"], "completed")
             self.assertTrue(progress["events"])
             self.assertGreater(progress["next_seq"], 0)
 
@@ -748,7 +775,7 @@ class TestM6PluginMCPApp(IsolatedEnvTestCase):
                 self.assertTrue(replay["replayed"])
                 self.assertEqual(replay["task_id"], task_id)
                 progress = server.control.poll_events(task_id=task_id)["council_progress"]
-                self.assertEqual(db.get_task(task_id)["status"], "ready_to_apply")
+                self.assertEqual(db.get_task(task_id)["status"], "completed")
                 self.assertEqual(
                     [model for seat, model in calls if seat == "analyst_a"],
                     ["primary", "backup-two", "backup-one"],
@@ -1070,7 +1097,7 @@ class TestM6PluginMCPApp(IsolatedEnvTestCase):
             task_id = ok_exec["task_id"]
             self.join_mock_worker(srv, task_id)
             t = db.get_task(task_id)
-            self.assertEqual(t["status"], "ready_to_apply")
+            self.assertEqual(t["status"], "completed")
             self.assertIn("analyst_a", invoked_stages)
             self.assertIn("analyst_b", invoked_stages)
             self.assertIn("decision", invoked_stages)
@@ -1288,7 +1315,7 @@ class TestM6PluginMCPApp(IsolatedEnvTestCase):
 
             done = srv._call_tool("hgrid_wait", {"task_id": task_id, "timeout_seconds": 10})
             self.join_mock_worker(srv, task_id)
-            self.assertEqual(done["status"], "ready_to_apply")
+            self.assertEqual(done["status"], "completed")
 
             # 1. Monitor / foreign session without matching plan_id cannot read or mutate notification ownership
             unauth = srv._call_tool(
@@ -1297,7 +1324,7 @@ class TestM6PluginMCPApp(IsolatedEnvTestCase):
                     "task_id": task_id,
                     "after_seq": 0,
                     "ack_keys": [f"{task_id}/start"],
-                    "ack_terminal": "ready_to_apply",
+                    "ack_terminal": "completed",
                 },
             )
             self.assertTrue(unauth["ok"])
@@ -1306,7 +1333,7 @@ class TestM6PluginMCPApp(IsolatedEnvTestCase):
 
             wrong_plan = srv._call_tool(
                 "hgrid_ui_poll_events",
-                {"task_id": task_id, "plan_id": "pln_0000000000", "after_seq": 0, "ack_terminal": "ready_to_apply"},
+                {"task_id": task_id, "plan_id": "pln_0000000000", "after_seq": 0, "ack_terminal": "completed"},
             )
             self.assertFalse(wrong_plan["chat_notify"]["authorized"])
 
@@ -1329,13 +1356,13 @@ class TestM6PluginMCPApp(IsolatedEnvTestCase):
                     "plan_id": plan_id,
                     "after_seq": reconciled["next_seq"],
                     "ack_keys": [f"{task_id}/start"],
-                    "ack_terminal": "ready_to_apply",
+                    "ack_terminal": "completed",
                 },
             )
             self.assertTrue(acked["chat_notify"]["authorized"])
             self.assertFalse(acked["chat_notify"]["notify_pending"])
             self.assertIn(f"{task_id}/start", acked["chat_notify"]["acked_keys"])
-            self.assertEqual(acked["chat_notify"]["terminal_acked_status"], "ready_to_apply")
+            self.assertEqual(acked["chat_notify"]["terminal_acked_status"], "completed")
 
             # Re-open from disk with a brand-new StateDB / MCPServer instance (simulating MCP server restart + iframe remount)
             restarted_srv = HarnessGridMCPServer(
@@ -1347,7 +1374,7 @@ class TestM6PluginMCPApp(IsolatedEnvTestCase):
             )
             self.assertTrue(after_restart["chat_notify"]["authorized"])
             self.assertFalse(after_restart["chat_notify"]["notify_pending"])
-            self.assertEqual(after_restart["chat_notify"]["terminal_acked_status"], "ready_to_apply")
+            self.assertEqual(after_restart["chat_notify"]["terminal_acked_status"], "completed")
 
 
 if __name__ == "__main__":

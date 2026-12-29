@@ -134,7 +134,7 @@ class TestCouncilDecision(IsolatedEnvTestCase):
                 self.assertEqual(inspect_worker(db, key)["status"], "running")
             self.assertEqual(inspect_worker(db, key)["status"], "failed")
             self.assertEqual(db.list_events(key)[-1]["tech_detail"]["code"], "worker_lost")
-            self.assertEqual(engine.resume_task(key)["status"], "ready_to_apply")
+            self.assertEqual(engine.resume_task(key)["status"], "completed")
             self.assertEqual(len(calls), 3)
 
     def test_parallel_exception_preserves_other_seats(self):
@@ -155,9 +155,57 @@ class TestCouncilDecision(IsolatedEnvTestCase):
             with self.assertRaises(RuntimeError):
                 engine.run_task(task_id=key, goal="choose", workspace_path=root, playbook_id="council_decision")
             self.assertEqual(db.get_task(key)["status"], "failed")
-            self.assertEqual(engine.resume_task(key)["status"], "ready_to_apply")
+            self.assertEqual(engine.resume_task(key)["status"], "completed")
             self.assertEqual(calls.count("analyst_b"), 1)
             self.assertEqual(calls.count("analyst_c"), 1)
+
+    def test_brief_council_uses_empty_directories_and_preserves_audit(self):
+        from harnessgrid.harnesses.generic_cli import council_web_tools
+        from harnessgrid.workflow.council_taxonomy import analyze_council_task, brief_comparison
+
+        goal = "请用2席并行决策（只读，禁止修改文件、禁止执行命令），用3句话对比 Python unittest 和 pytest 的主要差异。"
+        self.assertEqual(analyze_council_task(goal).final_level, "L1")
+        for detail in ("根据本项目源码", "请提供最新版本的引用", "上线前安全评估", "选型推荐"):
+            self.assertFalse(brief_comparison(goal + detail))
+        self.assertFalse(brief_comparison(goal.replace("3句", "13句")))
+        flags, policy = council_web_tools(goal)
+        self.assertEqual(policy, "none")
+        self.assertEqual(flags[flags.index("--tools") + 1], "")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work = root / "project"
+            work.mkdir()
+            (work / "project.txt").write_text("out of scope")
+            db = StateDB(root / "state")
+            _seed_three_families(db)
+            seen = {}
+
+            def handler(req, attempt):
+                seen[req.stage_id] = req
+                text = f"{req.stage_id}：甲内置。乙可扩展。二者均能测试。"
+                if req.stage_id == "decision":
+                    text = ("OUTCOME: SYNTHESIZE\n关键依据：报告A与报告B均列出依赖差异。\n"
+                            "未采纳理由：未采用额外的选型建议。\n残余风险：不同版本的特性可能变化。\n"
+                            "改变结论的条件：若标准库加入新框架则复查。\n下一步：按测试场景选择。\n"
+                            "## 最终交付\n甲内置。\n乙可扩展。\n二者均能测试。")
+                return HarnessResponse(exit_code=0, stdout=text,
+                                       stderr="", requested_model=req.route.model)
+
+            engine = WorkflowEngine(GridConfig(), db, adapters={"mock": MockHarnessAdapter(handler)})
+            result = engine.run_task(goal=goal, workspace_path=work, playbook_id="council_decision")
+            self.assertEqual(result["status"], "completed", result)
+            for req in seen.values():
+                self.assertNotEqual(work, req.cwd)
+                self.assertFalse((req.cwd / "project.txt").exists())
+                self.assertEqual(req.council_goal, goal)
+                self.assertIn("No tools", req.prompt)
+            self.assertIn("## 最终交付", seen["decision"].prompt)
+            self.assertIn("OUTCOME", seen["decision"].prompt)
+            routes = json.loads(Path(result["deliverables_path"]).read_text())["verification"]["routes_used"]
+            decision = next(r for r in routes if r["stage"] == "decision")
+            self.assertEqual(decision["same_family_analysts"],
+                             [r["stage"] for r in routes if r["stage"].startswith("analyst_")
+                              and r["family"] == decision["family"]])
 
     def test_parallel_blind_analysts_diverse_families_and_fanin_synthesis(self) -> None:
         """A/B/C run in parallel across 3 distinct families without seeing each other; D synthesizes all 3."""
@@ -217,7 +265,7 @@ class TestCouncilDecision(IsolatedEnvTestCase):
                 workspace_path=work,
                 playbook_id="council_decision",
             )
-            self.assertEqual(res["status"], "ready_to_apply")
+            self.assertEqual(res["status"], "completed")
             # True parallelism observed
             self.assertGreaterEqual(active_analysts["peak"], 2)
             # True 3-family diversity across A, B, C
@@ -256,7 +304,7 @@ class TestCouncilDecision(IsolatedEnvTestCase):
             group["analyst_a"]["content"] = group["analyst_a"]["content"][:4000]
             engine._save_checkpoint(run_dir, cp)
             seen_prompts.pop("decision")
-            self.assertEqual(engine.resume_task(res["task_id"])["status"], "ready_to_apply")
+            self.assertEqual(engine.resume_task(res["task_id"])["status"], "completed")
             self.assertIn("CRITICAL_END_analyst_a", seen_prompts["decision"])
             engine._save_checkpoint(run_dir, cp)
             (run_dir / "council" / "analyst_a.md").write_text("incomplete", encoding="utf-8")
@@ -407,7 +455,20 @@ class TestCouncilDecision(IsolatedEnvTestCase):
                 event_callback=streamed.append,
             )
             res = engine.run_task(goal="Design UX", workspace_path=work, playbook_id="council_decision")
-            self.assertEqual(res["status"], "ready_to_apply")
+            self.assertEqual(res["status"], "completed")
+            proof = json.loads(Path(res["deliverables_path"]).read_text())
+            self.assertEqual(proof["preview"]["kind"], "read_only")
+            self.assertFalse(proof["actions"]["can_apply"])
+            self.assertFalse(proof["actions"]["can_rollback"])
+            self.assertEqual(proof["verification"]["checks_run"], [])
+            self.assertNotIn("通过全部自动", proof["headline"])
+            self.assertNotIn("passed all", proof["headline"].lower())
+            from harnessgrid.workflow.workspace import WorkspaceViolationError
+            with self.assertRaises(WorkspaceViolationError):
+                engine.rollback_task(res["task_id"])
+            db.update_task(res["task_id"], status="ready_to_apply")  # legacy proof
+            with self.assertRaises(WorkspaceViolationError):
+                engine.apply_task(res["task_id"])
             # Source workspace untouched (zero-copy read_only_ref)
             self.assertFalse((work / "decision.md").exists())
             # Upfront roster event streamed first
@@ -452,7 +513,7 @@ class TestCouncilDecision(IsolatedEnvTestCase):
 
             engine = WorkflowEngine(cfg, db, adapters={"mock": MockHarnessAdapter(handler)})
             res = engine.run_task(goal="Quorum test", workspace_path=work, playbook_id="council_decision")
-            self.assertEqual(res["status"], "ready_to_apply")
+            self.assertEqual(res["status"], "completed")
             events = db.list_events(res["task_id"])
             ev_types = [e["event_type"] for e in events]
             self.assertIn("stage_failed", ev_types)

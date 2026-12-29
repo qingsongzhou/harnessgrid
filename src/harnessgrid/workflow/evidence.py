@@ -46,8 +46,8 @@ def write_deliverables_and_proof(
                 "failovers": [dict(f) for f in failovers],
             },
             "actions": {
-                "can_apply": status == "ready_to_apply" and verdict == "PASS",
-                "can_rollback": status in {"ready_to_apply", "completed"},
+                "can_apply": preview_kind != "read_only" and status == "ready_to_apply" and verdict == "PASS",
+                "can_rollback": preview_kind != "read_only" and status in {"ready_to_apply", "completed"},
                 "worktree_branch": worktree_branch,
             },
         }
@@ -64,18 +64,18 @@ def write_deliverables_and_proof(
         f"- **Headline**: {sanitize_text(headline)}",
         f"- **Plan SHA-256**: `{plan_sha256}`",
         f"- **Patch SHA-256**: `{patch_sha256}`",
-        f"- **Branch**: `{worktree_branch or 'folder_sandbox'}`",
+        f"- **Branch**: `{worktree_branch or ('read_only_ref' if preview_kind == 'read_only' else 'folder_sandbox')}`",
         "",
         "## Routes Used",
         "",
-        "| Stage | Route | Requested Model | Observed Model | Evidence | Cross-Family Fallback |",
-        "| :--- | :--- | :--- | :--- | :--- | :--- |",
+        "| Stage | Route | Requested Model | Observed Model | Evidence | Cross-Family Fallback | Same-family analysts |",
+        "| :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
     ]
     for r in deliverables["verification"]["routes_used"]:
         lines.append(
             f"| {r.get('stage')} | `{r.get('route')}` | `{r.get('requested_model')}` | "
             f"`{r.get('observed_model') or 'unreported'}` | `{r.get('evidence')}` | "
-            f"`{r.get('single_family_fallback', False)}` |"
+            f"`{r.get('single_family_fallback', False)}` | {', '.join(r.get('same_family_analysts', [])) or '—'} |"
         )
 
     lines.extend(["", "## Failovers", ""])

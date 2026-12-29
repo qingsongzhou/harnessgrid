@@ -1226,8 +1226,7 @@
       try {
         const skip = () => obsoleteNotice(owner, key);
         const late = owner && (hasNotifiedTask(owner) || state.data?.status === "failed");
-        const hint = transientNotice(key) ? localText(" 若延迟送达，先核对最新状态，已结束或已汇报则忽略本条。", " Ignore stale or previously reported updates. Check current status if delayed.") : "";
-        if (skip() || await sendMessage(late ? "此前执行记录（以最新结果为准）：" + text : text + hint, skip)) {
+        if (skip() || await sendMessage(late ? "此前执行记录（以最新结果为准）：" + text : text, skip)) {
           notices.add(key);
           writeNotifyStore("outbox", readNotifyStore("outbox").filter(item => item !== entry));
           writeNotifyStore("events", readNotifyStore("events").concat(key));
@@ -1307,7 +1306,7 @@
       if (res.status === "running" && !res.has_more && events.length) {
         // Codex queues each ui/message as another user turn while the host is busy.
         // Keep routine progress live on the card, preserving alerts and completion.
-        if (/codex|chatgpt/i.test(bridge.hostName || "")) return;
+        if (/codex|chatgpt|antigravity/i.test(bridge.hostName || "")) return;
         const progress = res.council_progress || state.data?.council_progress || {};
         const planned = ((state.data?.roster && state.data.roster.length ? state.data.roster : progress.roster) || []).filter(item => !item.skipped);
         const playbookId = state.data?.playbook_id || res.playbook_id;
@@ -1843,7 +1842,14 @@
     }
     function _quotaMetaText(m) {
       if (!m) return "";
+      const account = state.data?.subscription_usage?.find(a => a.account_id === m.account_id && a.harness === m.harness);
+      const pool = m.quota_pool_id && account?.quota_pools?.find(p => p.quota_pool_id === m.quota_pool_id);
+      if (pool?.exhausted) return localText("该额度池已耗尽", "Pool exhausted");
+      if (pool) m = {...m, quota_tier:pool.quota_tier, quota_source:pool.source,
+                     quota_freshness:pool.freshness, remaining_fraction:pool.remaining_fraction};
       const parts = [];
+      if (!_isMetered(m) && m.quota_freshness === "unknown" && typeof m.remaining_fraction !== "number")
+        return localText("余量待确认 · 按静态规则排班", "Usage unavailable · static ranking");
       if (m.quota_tier === "abundant") parts.push(localText("主力充沛", "Abundant"));
       else if (m.quota_tier === "scarce") parts.push(localText("稀缺配额", "Scarce"));
       else parts.push(localText("常规配额", "Standard"));
@@ -1940,7 +1946,7 @@
           return `<button class="node" aria-expanded="${editing?.index===i}" onclick="_editStep(${i})">
             <b title="${esc(displayTitle)}">${council?councilLetter(s.id):i+1} · ${esc(displayTitle)}</b>
             <span title="${esc(label)}">● ${esc(label)}${_isMetered(m) && !/按量|metered/i.test(label) ? ` <span class="billing-chip">${esc(t("metered"))}</span>` : ""}</span><strong title="${esc(_modelDisplay(m))}">${esc(_modelDisplay(m))}</strong>
-            ${qMeta ? `<span style="font-size:10.5px;color:var(--text-muted);" title="${esc(qMeta)}">${esc(qMeta)}</span>` : ""}
+            ${qMeta ? `<span data-seat-quota="${esc(s.ids[0])}" style="font-size:10.5px;color:var(--text-muted);" title="${esc(qMeta)}">${esc(qMeta)}</span>` : ""}
             <small class="seat-backup">${backup?L("候补","Backup")+" "+(s.ids.length-1)+" · "+esc(_modelDisplay(backup)):L("仅用主模型","Primary only")} ⌄</small></button>`;
         }).join("")}</div>
         ${editing?flowEditor(p):""}
@@ -2116,7 +2122,7 @@
               <div class="hdr">
                 <div class="section-title" data-part="heading">
                   <span class="dot ${dotCls}"></span>
-                  <span>HarnessGrid · ${esc(council?t(heading):finished?localText("全部完成","Complete"):failed?localText("未完成","Failed"):waiting?localText("等待额度","Waiting"):localText("正在执行","Running"))}</span>
+                  <span>HarnessGrid · ${esc(council?t(heading):finished?localText("全部完成","Complete"):failed?localText("未完成","Failed"):waiting?localText("等待额度","Waiting"):localText("正在执行","Running"))} · ${esc(taskId)}</span>
                 </div>
                 ${renderLangButton()}
               </div>
@@ -2162,7 +2168,7 @@
                   ${!finished && !failed ? `<button class="btn-primary" disabled aria-busy="true">${waiting ? localText("等待额度","Waiting for quota") :
                     resumed ? localText("已恢复执行","Resumed") : localText("已确认执行中","Confirmed · Running")} · <span data-elapsed-clock="btn">${liveElapsedSec ?? 0}s</span></button>` : ""}
                   ${launchedPlan && (failed||waiting||finished&&council)?`<button class="btn-secondary" onclick="_replan()">${finished?localText("反馈再议","Revisit"):localText("重新配置","Reconfigure")}</button>`:""}
-                  ${launchedPlan&&finished&&council?`<button class="btn-primary" onclick="_replan(true)">${localText("交给接力实现","Hand off to relay")} →</button>`:""}
+                  ${launchedPlan&&finished&&council?`<button class="btn-secondary" onclick="_replan(true)">${localText("交给接力实现","Hand off to relay")} →</button>`:""}
                   ${!council&&progress.files?.length&&d.status==="ready_to_apply"?`<button class="btn-primary" onclick="_taskAct('apply',state.data.task_id)">${esc(t("applyBtn"))}</button>`:""}
                   ${d.status==="applied"?`<button class="btn-secondary" onclick="_taskAct('rollback',state.data.task_id)">${esc(t("rollbackBtn"))}</button>`:""}
                   ${finished || failed ? "" : state.pollTimer
@@ -2405,6 +2411,9 @@
         if (!result?.ok || !result.subscription_usage?.length) throw Error("no_usage");
         owner.subscription_usage = result.subscription_usage;
         if (!current.isConnected) return;
+        document.querySelectorAll("[data-seat-quota]").forEach(el => {
+          el.title = el.textContent = _quotaMetaText(routeFor(el.dataset.seatQuota));
+        });
         const template = document.createElement("template");
         template.innerHTML = usagePanel(owner.subscription_usage);
         const next = template.content.firstElementChild;
@@ -2808,7 +2817,7 @@
           if (res.chat_notify) applyServerNotifyLedger(res.task_id, res.chat_notify);
           state.notifyChatTaskId = res.task_id;
           rememberPendingNotify(res.task_id);
-          reportOnce(res.task_id + "/start", `HarnessGrid ${res.task_id} 已启动 (started)，正在等待执行进度。请勿重复启动。`);
+          if (!/antigravity/i.test(bridge.hostName || "")) reportOnce(res.task_id + "/start", `HarnessGrid ${res.task_id} 已启动 (started)，正在等待执行进度。请勿重复启动。`);
           startPolling(res.task_id, 0);
           if (state.data.playbook_id === "council_decision") updateCouncilCard(state.data);
           showToast(t("toastStarted", { id: res.task_id }));
@@ -3121,7 +3130,7 @@
 
         if (state.notifyChatTaskId === recoveredTaskId) {
           restoreOutbox(recoveredTaskId);
-          if (["starting", "running"].includes(res.status) && !notices.has(recoveredTaskId + "/start")) {
+          if (!/antigravity/i.test(bridge.hostName || "") && ["starting", "running"].includes(res.status) && !notices.has(recoveredTaskId + "/start")) {
             reportOnce(recoveredTaskId + "/start", `HarnessGrid ${recoveredTaskId} 已启动 (started)，正在等待执行进度。请勿重复启动。`);
           }
           reportEvents(recoveredTaskId, res);

@@ -70,7 +70,10 @@ class ReleaseTests(IsolatedEnvTestCase):
         with patch("harnessgrid.harnesses.codex.run_subprocess_isolated",
                    return_value=(0, "OK", "", 1, False)) as run:
             CodexAdapter().invoke(HarnessRequest("test", "decision", route, prompt, self.work))
-        self.assertNotIn(prompt, run.call_args.args[0])
+        argv = run.call_args.args[0]
+        self.assertIn('approval_policy="never"', argv)
+        self.assertEqual(argv[argv.index("--sandbox") + 1], "read-only")
+        self.assertNotIn(prompt, argv)
         self.assertEqual(run.call_args.kwargs["stdin_text"], prompt)
 
     def test_reopened_task_retains_subscription_and_original_priority(self):
