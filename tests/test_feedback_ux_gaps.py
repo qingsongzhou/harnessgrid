@@ -174,6 +174,30 @@ auto_discover_harnesses = false
                 failed = self.server._project_llm_text_payload(name, {**data, "status": "failed"})
                 self.assertIn("last_event", failed)
 
+    def test_explicit_refresh_bypasses_fresh_readings_but_keeps_probe_guards(self):
+        from harnessgrid.router.discovery import GLOBAL_QUOTA_PROBE_MANAGER, sync_discovered_routes
+
+        installed = {"codex": {"installed": True}, "grok": {"installed": False}}
+        cached = {"codex": {"default": {"freshness": "fresh", "min_remaining": .5}}}
+        control = self.server.control
+        with patch("harnessgrid.control.probe_local_harnesses", return_value=installed), \
+             patch("harnessgrid.router.discovery.read_cached_live_quota_usage", return_value=cached), \
+             patch.object(GLOBAL_QUOTA_PROBE_MANAGER, "schedule_probe") as schedule, \
+             patch.object(GLOBAL_QUOTA_PROBE_MANAGER, "wait_for_pool", return_value=True) as wait, \
+             patch.object(GLOBAL_QUOTA_PROBE_MANAGER, "failure_count", return_value=1):
+            sync_discovered_routes(control.config, self.db, probe_report=installed,
+                                   trigger_async_probe=True, persist=False)
+            control.get_usage()
+            schedule.assert_not_called()
+            report = control.get_usage(refresh=True)
+            schedule.assert_called_once_with("codex", self.state_dir)
+            self.assertEqual(report["refresh_failed"], ["codex"])
+            self.assertEqual(report["pending"], [])
+            wait.return_value = False
+            report = control.get_usage(refresh=True)
+            self.assertEqual(report["pending"], ["codex"])
+            self.assertEqual(report["refresh_failed"], [])
+
     def test_usage_refresh_does_not_recompute_the_plan(self):
         control = self.server.control
         with patch.object(control, "get_usage", return_value={"ok": True}) as refresh, \

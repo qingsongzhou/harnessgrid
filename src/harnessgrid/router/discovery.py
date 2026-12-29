@@ -1337,6 +1337,7 @@ def sync_discovered_routes(
     probe_report: Mapping[str, Mapping[str, Any]] | None = None,
     allow_live_exec: bool = False,
     trigger_async_probe: bool = False,
+    force_quota_probe: bool = False,
     quota_only: bool = False,
     persist: bool = True,
     now_dt: datetime | None = None,
@@ -1352,7 +1353,7 @@ def sync_discovered_routes(
         )
     else:
         live_quota = read_cached_live_quota_usage(state_db.state_dir, now_dt=now_dt)
-        if trigger_async_probe:
+        if trigger_async_probe or force_quota_probe:
             installed = probe_report if probe_report is not None else {
                 r.harness: {"installed": True} for r in state_db.list_routes()
             }
@@ -1363,13 +1364,17 @@ def sync_discovered_routes(
                 if accounts and (len(accounts) != 1 or not accounts[0].enabled or accounts[0].kind == "metered_api"):
                     continue
                 pools = live_quota.get(harness) or {}
-                if not pools or any(
+                # A short run can finish inside the cache TTL. A user-requested
+                # reading must still go through the deduplicated probe manager.
+                if force_quota_probe or not pools or any(
                     b.get("freshness") != QuotaFreshness.FRESH.value
                     or (b.get("min_remaining") == 0 and (reset := _parse_iso_utc(b.get("reset_time")))
                         and reset <= (now_dt or datetime.now(timezone.utc))
                         and (_parse_iso_utc(b.get("observed_at")) or reset) < reset)
                     for b in pools.values()
                 ):
+                    if out_snapshot is not None:
+                        out_snapshot.setdefault("probe_targets", []).append(harness)
                     GLOBAL_QUOTA_PROBE_MANAGER.schedule_probe(harness, state_db.state_dir)
 
     snap_before = state_db.get_routing_snapshot(now_dt=now_dt, only_usable=True)

@@ -36,6 +36,11 @@ def mcp_config_snippet(*, ui_always: bool = False, include_plugin_tools: bool = 
         server_cfg["env"] = {"HGRID_MCP_UI": "always"}
     elif include_plugin_tools:
         server_cfg["env"] = {"HGRID_MCP_UI": "auto"}
+    # The desktop host starts Python directly, bypassing the local release
+    # launcher. Pin just this release, never the caller's full PYTHONPATH.
+    runtime = Path(__file__).resolve().parents[1]
+    if include_plugin_tools and runtime.name == "runtime" and runtime.parent.name.startswith("release-"):
+        server_cfg["env"]["PYTHONPATH"] = str(runtime)
     if ui_always or include_plugin_tools:
         server_cfg["tools"] = {name: {"eager": True} for name in INTERACTIVE_CORE_TOOLS}
     return {"mcpServers": {"harnessgrid": server_cfg}}

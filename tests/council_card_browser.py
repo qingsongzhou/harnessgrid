@@ -139,6 +139,11 @@ def check_card(path: Path) -> None:
             await Promise.all([_refreshUsage(button),_refreshUsage(button)]);
             check(usageCalls === 1 && box.textContent.includes("Updated") && box.firstElementChild.open
               && state.data.plan_id === "keep", "refresh retains selection and skips duplicate calls");
+            bridge.callTool = async () => ({ok:true,refresh_failed:["codex"],
+              subscription_usage:[{channel_label:"Updated",quota_pools:[]}]});
+            await _refreshUsage(box.querySelector("button"));
+            check(box.textContent.includes("部分渠道刷新失败") && !box.textContent.includes("已检查任务完成后"),
+              "partial probe failure is not announced as post-run usage");
             bridge.callTool = async () => {throw Error("offline")};
             await _refreshUsage(box.querySelector("button"));
             check(box.textContent.includes("已保留") && box.textContent.includes("Updated"), "failed refresh");

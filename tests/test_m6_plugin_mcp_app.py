@@ -27,6 +27,17 @@ from harnessgrid.workflow.engine import WorkflowEngine
 
 
 class TestM6PluginMCPApp(IsolatedEnvTestCase):
+    def test_desktop_plugin_pins_only_installed_release_runtime(self):
+        from harnessgrid.connect import mcp_config_snippet
+
+        with tempfile.TemporaryDirectory() as tmp, patch.dict("os.environ", {"PYTHONPATH": "unrelated"}):
+            root = Path(tmp).resolve()
+            for folder in (root / "release-example" / "runtime", root / "src"):
+                with patch("harnessgrid.connect.__file__", str(folder / "harnessgrid" / "connect.py")):
+                    server = mcp_config_snippet(include_plugin_tools=True)["mcpServers"]["harnessgrid"]
+                    self.assertEqual(server["env"]["HGRID_MCP_UI"], "auto")
+                    self.assertEqual(server["env"].get("PYTHONPATH"), str(folder) if folder.name == "runtime" else None)
+
     def test_explicit_delivery_and_status_detail(self):
         from harnessgrid.control import decision_summary
 

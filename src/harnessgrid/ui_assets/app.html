@@ -2520,6 +2520,10 @@
         next.open = panel.open;
         next.querySelector("[role=status]").textContent = result.pending?.length
           ? localText("部分渠道仍在刷新，请稍后重试。","Some updates are pending. Check again shortly.")
+          : result.refresh_failed?.length
+          ? localText("部分渠道刷新失败，已保留上次读数。","Some updates failed. Showing previous readings where available.")
+          : !owner.subscription_usage.some(a => a.quota_pools?.some(p => p.source === "live_probe"))
+          ? localText("暂无实时用量，请核对各渠道的采集时间。","Live usage unavailable. Check each channel's timestamp.")
           : owner.status === "completed" ? localText("已检查任务完成后的余量。","Post-run usage checked.")
           : localText("已检查用量，当前选席未变。","Usage checked. Your selection is unchanged.");
         panel.replaceWith(next);

@@ -194,6 +194,8 @@ def _print_usage(report: dict) -> None:
                 print("    " + " | ".join(fields))
     if report.get("pending"):
         print("Refresh pending for " + ", ".join(report["pending"]))
+    if report.get("refresh_failed"):
+        print("Refresh failed, showing previous readings if available for " + ", ".join(report["refresh_failed"]))
 
 
 def _follow_progress(db: StateDB, task_id: str) -> int:

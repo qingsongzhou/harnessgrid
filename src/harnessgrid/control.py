@@ -620,17 +620,20 @@ class ControlService:
         probed = probe_local_harnesses(versions=False)
         snapshot: dict[str, Any] = {}
         sync_discovered_routes(self.config, self.state_db, probe_report=probed,
-                               trigger_async_probe=refresh, persist=False, out_snapshot=snapshot)
+                               force_quota_probe=refresh, persist=False, out_snapshot=snapshot)
         pending = []
+        refresh_failed = []
         if refresh:
             deadline = time.monotonic() + 16
-            for key in ("codex", "grok", "antigravity"):
+            for key in snapshot.get("probe_targets", []):
                 if not GLOBAL_QUOTA_PROBE_MANAGER.wait_for_pool(key, max(0, deadline - time.monotonic())):
                     pending.append(key)
+                elif GLOBAL_QUOTA_PROBE_MANAGER.failure_count(key):
+                    refresh_failed.append(key)
             sync_discovered_routes(self.config, self.state_db, probe_report=probed,
                                    trigger_async_probe=False, persist=False, out_snapshot=snapshot)
         return {"ok": True, "subscription_usage": self.subscription_usage(snapshot["routes"], snapshot["pool_states"]),
-                "pending": pending}
+                "pending": pending, "refresh_failed": refresh_failed}
 
     def get_console_snapshot(self, *, tab: str | None = None) -> dict[str, Any]:
         self._reload_config_if_present()
