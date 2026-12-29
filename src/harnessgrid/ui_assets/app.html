@@ -1214,10 +1214,15 @@
           notices.add(key);
           writeNotifyStore("outbox", readNotifyStore("outbox").filter(item => item !== entry));
           writeNotifyStore("events", readNotifyStore("events").concat(key));
-          if (owner) persistServerNotify(owner, { ack_keys: [key], remove_outbox_keys: [key] });
+          if (owner) {
+            persistServerNotify(owner, { ack_keys: [key], remove_outbox_keys: [key] });
+            if (!readNotifyStore("outbox").some(item => item.startsWith('["' + owner + '",')))
+              setConnection(owner, "deliveryIssue", false);
+          }
           return;
         }
       } catch (_) {} finally { inFlightNotices.delete(key); }
+      setConnection(owner, "deliveryIssue", true);
       if (owner && retry === 0) persistServerNotify(owner, { add_outbox: [[owner, key, text]] });
       if (bridge.hostCapabilities?.message && retry < RETRY_DELAYS_MS.length) {
         setTimeout(() => {
@@ -1228,6 +1233,30 @@
       showToast(localText("宿主未确认对话通知，请查看任务卡。","Chat delivery unconfirmed. Check the card."));
     }
 
+    function blockerText(b, fallback = "") {
+      const reason = localText(b?.reason_zh, b?.reason_en);
+      const action = localText(b?.suggested_actions, b?.suggested_actions_en)?.[0];
+      const seats = (b?.failed_stages || []).map(s => s.stage_id + " · " + s.code);
+      const detail = seats.length ? seats.join(", ") : [b?.stage_id, b?.code || fallback].filter(Boolean).join(" · ");
+      return [reason, detail, action].filter(Boolean).join(" · ");
+    }
+
+    function connectionText(d) {
+      const hints = [];
+      if (d.pollIssue === "paused") hints.push(localText("已暂停刷新，任务仍可继续。", "Updates paused. The worker can continue."));
+      if (d.pollIssue === "retry") hints.push(localText("暂时无法刷新，当前为上次状态，正在重连。","Showing the last known state. Reconnecting."));
+      if (d.deliveryIssue) hints.push(localText("宿主未确认聊天通知，请以本卡片为准。","Chat delivery unconfirmed. Check this card."));
+      if (hints.length) hints.push("hgrid status " + d.task_id + " --follow");
+      return hints.join(" ");
+    }
+
+    function setConnection(id, key, value) {
+      if (!id || state.data?.task_id !== id || state.data[key] === value) return;
+      state.data[key] = value;
+      const region = document.querySelector?.("[data-council] [data-part=connection]");
+      if (region) region.textContent = connectionText(state.data);
+    }
+
     function reportEvents(id, res) {
       if (state.notifyChatTaskId !== id) return;
       const events = res.events || [];
@@ -1236,13 +1265,26 @@
         const key = id + "/" + e.seq;
         if (e.event_type === "stage_started" && d.priority > 0) {
           const original = state.data?.roster?.find(r => r.stage_id === seat) || {};
-          reportOnce(key, `HarnessGrid ${id} · ${seat} 原定 ${original.model || d.original_model || "未知"}（${original.channel_label || d.original_channel || original.harness || "未知"}），因 ${d.reason} 启用第 ${d.priority} 替补 ${d.model}（${d.channel}）。正在继续，请等待结果。`);
-        } else if (["worker_resumed","stage_invalid_report","repair_triggered","council_quorum_degraded","council_early_synthesis"].includes(e.event_type)) {
+          const prev = original.model || d.original_model || "—";
+          const channel = original.channel_label || d.original_channel || original.harness || "—";
+          const why = d.reason || d.code || localText("主选暂不可用", "primary unavailable");
+          const next = [d.model, d.channel || d.account_id].filter(Boolean).join(" / ") || "—";
+          reportOnce(key, `HarnessGrid ${id} · ${seat || "—"} · ` + localText(
+            `原定 ${prev}（${channel}），因 ${why} 启用第 ${d.priority} 替补 ${next}。任务继续，无需重新启动。`,
+            `${prev} (${channel}) · ${why}. Using backup #${d.priority} ${next}. No restart needed.`));
+        } else if (["stage_failed","stage_timeout","stage_invalid_report"].includes(e.event_type)) {
+          if (res.status !== "running" || events.some(other => other.stage_id === seat && other.seq > e.seq &&
+              ["stage_started","stage_failed","stage_timeout","stage_completed","stage_invalid_report"].includes(other.event_type))) continue;
+          reportOnce(key, `HarnessGrid ${id} · ${seat || "—"} · ${d.code || e.event_type}. ` + localText(
+            "该环节受阻，任务仍在执行。请查看卡片中的原因和后续进展，无需重复启动。",
+            "This stage is blocked. The task is still running. Check the card for details before retrying."));
+        } else if (["worker_resumed","repair_triggered","council_quorum_degraded","council_early_synthesis"].includes(e.event_type)) {
           reportOnce(key, `HarnessGrid ${id} · ${seat || ""} ${e.user_message} ${d.code || d.reason || ""} 请留意后续状态。`);
         }
       }
       if (res.status === "waiting_quota") {
-        reportOnce(id + "/wait/" + (state.data?.last_seq || 0), `HarnessGrid ${id} waiting_quota，当前线路额度不足或不可用。请等待额度恢复后续跑，无需重新启动。`);
+        if (!res.has_more) reportOnce(id + "/wait/" + (state.data?.last_seq || 0),
+          `HarnessGrid ${id} waiting_quota · ` + (blockerText(res.blocker) || localText("任务已暂停，请查看卡片后从断点继续。","Paused. Check the card before resuming.")));
         return;
       }
       if (res.status === "running" && !res.has_more && events.length) {
@@ -1341,10 +1383,12 @@
       notifyInFlightTaskId = taskId;
       try {
         const reason = state.data.failureCode || state.data.events?.at(-1)?.tech_detail?.code;
-        const note = status === "failed" ? " " + (reason || "执行失败") + "，请检查失败环节后从断点恢复。"
-          : " 请查看交付结果，核对缺席席位与验证结论。";
+        const note = status === "failed"
+          ? " " + (blockerText(state.data.blocker, reason) || localText("请核对失败环节和工作区，再决定是否恢复。","Review the failed stage and workspace before resuming."))
+          : localText(" 请查看交付结果，核对缺席席位与验证结论。"," Review the deliverables, absent seats and verification result.");
         const sent = await sendMessage(t("completeChat", { id: taskId, status }) + note);
         if (sent === true) {
+          setConnection(taskId, "deliveryIssue", false);
           terminalRetries.delete(taskId);
           const terminalToken = status === "failed" ? ("failed:" + (state.data?.last_seq || 0)) : status;
           if (failure) writeNotifyStore("failures", readNotifyStore("failures").concat(failure));
@@ -1355,6 +1399,7 @@
       } catch (_) {} finally {
         if (notifyInFlightTaskId === taskId) notifyInFlightTaskId = null;
         if (!hasNotifiedTask(taskId) && !failureSent()) {
+          setConnection(taskId, "deliveryIssue", true);
           showToast(localText("宿主未确认通知，请查看任务卡。","Check the card for results."));
           const retries = terminalRetries.get(taskId) || 0;
           if (bridge.hostCapabilities?.message && retries < RETRY_DELAYS_MS.length) {
@@ -1377,8 +1422,10 @@
           ["waiting_quota","running","starting","failed"].includes(state.data.status)) startPolling(id, state.data.last_seq);
     };
     window._toggleLive = () => {
-      if (state.pollTimer) stopPolling();
-      else startPolling(state.data.task_id, state.data.last_seq);
+      if (state.pollTimer) {
+        stopPolling();
+        setConnection(state.data.task_id, "pollIssue", "paused");
+      } else startPolling(state.data.task_id, state.data.last_seq, false, true);
       updateCouncilCard(state.data);
     };
 
@@ -1389,6 +1436,7 @@
       let pending = false;
       let step = 0;
       let failures = 0;
+      let backlog = false;
 
       const scheduleNext = (overrideDelay) => {
         if (once || generation !== pollGeneration || state.data?.task_id !== taskId) return;
@@ -1419,6 +1467,8 @@
           if (generation !== pollGeneration || state.data?.task_id !== taskId) return;
           if (res && res.ok && (!res.task_id || res.task_id === taskId)) {
             failures = 0;
+            setConnection(taskId, "pollIssue", null);
+            backlog = Boolean(res.has_more && res.next_seq > seq);
             seq = res.next_seq || seq;
             if (res.chat_notify) applyServerNotifyLedger(taskId, res.chat_notify);
             const inline =
@@ -1459,30 +1509,23 @@
             if (!inline) render();
             else if (before !== councilSnapshot(state.data) || shouldStop) updateCouncilCard(state.data);
           } else {
-            failures += 1;
-            if (once) {
-              shouldStop = true;
-              stopPolling();
-              showToast(state.lang === "zh" ? "刷新失败，请重试" : "Refresh failed. Try again.");
-              if (state.data?.playbook_id === "council_decision") updateCouncilCard(state.data);
-            } else if (failures === 3) {
-              showToast(state.lang === "zh" ? "网络或宿主暂时不可用，将自动退避重试" : "Temporary refresh error; retrying automatically");
-            }
+            throw new Error("poll_unavailable");
           }
         } catch (_) {
+          if (generation !== pollGeneration || state.data?.task_id !== taskId) return;
           failures += 1;
+          setConnection(taskId, "pollIssue", once ? "paused" : "retry");
           if (once) {
             shouldStop = true;
             stopPolling();
-            showToast(state.lang === "zh" ? "刷新失败，请重试" : "Refresh failed. Try again.");
-            if (state.data?.playbook_id === "council_decision") updateCouncilCard(state.data);
+            showToast(localText("刷新失败，请重试", "Refresh failed. Try again."));
           } else if (failures === 3) {
-            showToast(state.lang === "zh" ? "网络或宿主暂时不可用，将自动退避重试" : "Temporary refresh error; retrying automatically");
+            showToast(localText("暂时无法刷新，正在自动重连", "Reconnecting automatically."));
           }
         } finally {
           pending = false;
           if (!shouldStop && !once && generation === pollGeneration) {
-            scheduleNext(failures >= 3 ? POLL_ERROR_RETRY_MS : undefined);
+            scheduleNext(failures >= 3 ? POLL_ERROR_RETRY_MS : (!failures && backlog ? 0 : undefined));
           }
         }
       };
@@ -1895,7 +1938,9 @@
     }
 
     function councilSnapshot(d) {
-      return JSON.stringify([d.status, d.timings?.total_ms, d.council_progress, d.execution_summary, d.blocker, d.council_decision_summary,
+      // The elapsed clock ticks in place. Avoid replacing focused controls on idle polls.
+      return JSON.stringify([d.status, d.last_seq, d.council_progress, d.status !== "running" && d.execution_summary,
+        d.blocker, d.council_decision_summary,
         state.detailsOpen && d.events, state.detailsOpen && d.artifacts_manifest]);
     }
 
@@ -1906,7 +1951,7 @@
       const fragment = document.createElement("template");
       fragment.innerHTML = renderCouncilCard(d);
       const next = fragment.content.querySelector("[data-council]");
-      for (const id of ["heading", "progress", "notices", "events", "task", "reports", "controls"]) {
+      for (const id of ["heading", "progress", "connection", "notices", "events", "task", "reports", "controls"]) {
         const current = card.querySelector("[data-part=" + id + "]");
         const fresh = next.querySelector("[data-part=" + id + "]");
         if (!current || !fresh || current.innerHTML === fresh.innerHTML) continue;
@@ -2050,6 +2095,7 @@
                   ${liveElapsedSec != null ? ` · <span data-elapsed-clock="run">${liveElapsedSec}s</span>` : ""}</div>
                 <div class="council-bar"><div class="council-bar-fill ${barCls}" style="width:${pct}%"></div></div>
                 </div>
+                <div data-part="connection" style="font-size:12px;overflow-wrap:anywhere;color:var(--text-secondary)">${esc(connectionText(d))}</div>
                 <div data-part="notices">
                 ${(d.events||[]).filter(e=>/fail|timeout|invalid|waiting|repair/.test(e.event_type)).slice(-3).map(e=>`<div class="council-notice">${esc(e.user_message)}</div>`).join("")}
                 ${waiting ? `
@@ -2062,6 +2108,7 @@
                   <div class="council-notice">${esc(t("invalidReview", { seat: seatLabel(seat.stage_id) }))}</div>
                 `).join("")}
                 ${(failed || waiting) && blockerActions.length ? `<div class="council-notice">
+                  <div>${esc([d.blocker.stage_id, zh ? d.blocker.reason_zh : d.blocker.reason_en, d.blocker.code].filter(Boolean).join(" · "))}</div>
                   <strong>${localText("下一步建议","Suggested next steps")}</strong>
                   <ul>${blockerActions.map(action => `<li>${esc(action)}</li>`).join("")}</ul>
                 </div>` : ""}

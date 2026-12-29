@@ -142,7 +142,7 @@ def check_card(path: Path) -> None:
           bridge.onToolResult({structuredContent:{view:"plan", plan_id:"pln_replay"}});
           check(original.isConnected && state.data.task_id === "test", "host remounted old plan");
           window._toggleLive();
-          check(delays[0] === 1000, "expected 1s initial fast poll");
+          check(delays[0] === 0, "explicit live refresh should poll immediately");
           const card = document.querySelector("[data-council]");
           const first = card.querySelector(".council-pill");
           const events = card.querySelector(".council-events");

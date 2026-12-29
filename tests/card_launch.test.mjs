@@ -206,7 +206,7 @@ function notificationFixture() {
     navigator: {language: "zh"}, setTimeout() {}, clearTimeout() {},
   });
   vm.runInContext(script, context);
-  const api = vm.runInContext("showToast = () => {}; ({bridge,state,reportOnce,reportEvents,notifyTaskCompletion,latestMilestone,restoreOutbox,writeNotifyStore})", context);
+  const api = vm.runInContext("showToast = () => {}; ({bridge,state,reportOnce,reportEvents,notifyTaskCompletion,latestMilestone,restoreOutbox,writeNotifyStore,renderCouncilCard})", context);
   api.state.notifyChatTaskId = "mine";
   api.state.data = {task_id:"mine",status:"running",playbook_id:"council_decision"};
   api.sent = [];
@@ -255,6 +255,77 @@ test("Codex routine progress stays on card, fallback still reaches chat", async 
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(a.sent.length,1);
   assert.match(a.sent[0],/unavailable.*backup/);
+});
+
+test("stage timeout and backup coalesce, late chat gets an actionable failure without raw logs", async () => {
+  const a = notificationFixture();
+  a.state.lang = "zh";
+  a.bridge.hostName = "Codex";
+  const res = {status:"running",events:[
+    {seq:1,event_type:"stage_timeout",stage_id:"a",tech_detail:{code:"stage_timeout"}},
+    {seq:2,event_type:"stage_started",stage_id:"a",tech_detail:{priority:1,model:"backup",channel:"second",reason:"stage_timeout"}},
+    {seq:3,event_type:"stage_failed",stage_id:"b",tech_detail:{code:"permission_cancelled"}},
+  ]};
+  a.reportEvents("mine", res);
+  a.reportEvents("mine", res);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(a.sent.length, 2);
+  assert.match(a.sent[0], /stage_timeout.*backup.*second/);
+  assert.match(a.sent[1], /permission_cancelled.*仍在执行/);
+  assert.doesNotMatch(a.sent.join(""), /undefined/);
+  Object.assign(a.state.data, {status:"failed", last_seq:4, blocker:{
+    stage_id:"b", code:"permission_cancelled", reason_zh:"工具授权请求被取消",
+    suggested_actions:["核对工具请求，仅允许必要操作。"], detail_excerpt:"private log",
+  }});
+  await a.notifyTaskCompletion("mine","failed");
+  await a.notifyTaskCompletion("mine","failed");
+  assert.equal(a.sent.length, 3);
+  assert.match(a.sent[2], /授权请求被取消.*permission_cancelled.*仅允许必要操作/);
+  assert.doesNotMatch(a.sent[2], /private log/);
+});
+
+test("busy slot is distinct from exhausted quota, terminal failure stays visible without ui/message", async () => {
+  const a = notificationFixture();
+  a.state.lang = "zh";
+  a.state.data.status = "waiting_quota";
+  a.reportEvents("mine", {status:"waiting_quota",events:[],
+    blocker:{code:"pool_busy",reason_zh:"并发槽位已满",suggested_actions:["等待其他任务释放槽位。"]}});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(a.sent[0], /并发槽位已满.*等待其他任务/);
+  assert.doesNotMatch(a.sent[0], /额度不足/);
+  a.state.data.status = "ready_to_apply";
+  a.bridge.sendMessage = async () => false;
+  assert.equal(await a.notifyTaskCompletion("mine","ready_to_apply"), false);
+  assert.match(a.renderCouncilCard(a.state.data), /宿主未确认聊天通知.*hgrid status mine --follow/);
+  a.bridge.sendMessage = async () => true;
+  assert.equal(await a.notifyTaskCompletion("mine","ready_to_apply"), true);
+  assert.doesNotMatch(a.renderCouncilCard(a.state.data), /宿主未确认聊天通知/);
+});
+
+test("poll disconnect is visible until recovery and a paged backlog drains immediately", async () => {
+  const timers = [];
+  const context = createCardContext({
+    window: {addEventListener() {}}, document: {documentElement: {dataset: {}}},
+    navigator: {language: "zh"}, setTimeout(fn,ms) {timers.push([fn,ms]); return timers.length;}, clearTimeout() {},
+  });
+  vm.runInContext(script, context);
+  const a = vm.runInContext("updateCouncilCard = render = showToast = () => {}; ({bridge,state,startPolling,renderCouncilCard})",context);
+  a.state.data = {task_id:"mine",status:"running",playbook_id:"council_decision"};
+  a.state.view = "run";
+  a.state.lang = "zh";
+  a.bridge.callTool = async () => { throw new Error("offline"); };
+  timers.length = 0; // Ignore the host initialization timeout.
+  a.startPolling("mine", 0);
+  await timers.shift()[0]();
+  assert.match(a.renderCouncilCard(a.state.data), /上次状态.*正在重连.*hgrid status mine/);
+  a.bridge.callTool = async () => ({ok:true,task_id:"mine",status:"running",next_seq:50,has_more:true,events:[]});
+  await timers.shift()[0]();
+  assert.doesNotMatch(a.renderCouncilCard(a.state.data), /正在重连/);
+  assert.equal(timers[0][1], 0);
+  a.bridge.callTool = async () => ({ok:true,task_id:"mine",status:"completed",next_seq:51,has_more:false,events:[]});
+  await timers.shift()[0]();
+  assert.equal(a.state.data.status, "completed");
+  assert.equal(timers.length, 0);
 });
 
 test("fast completion retires a rejected launch without replay", async () => {
