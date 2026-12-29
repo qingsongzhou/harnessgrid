@@ -1462,6 +1462,115 @@ class TestChapter6CouncilAdjudication(IsolatedEnvTestCase):
         )
         self.assertEqual(wilson_interval(0, 0)["rate"], None)
 
+    def test_adjudication_parser_stability_and_repair_diagnostics(self) -> None:
+        """Regression guard for real-world adjudication outputs (Pending/TODO/None words, section reuse, absent disclosures, targeted repair)."""
+        from harnessgrid.workflow.adjudication import format_adjudication_repair_hint
+
+        # 1. Substantive report containing technical terms like Pending / None / TODO / 暂无 / 占位,
+        #    repeated section headers below summary, inline backtick mention of another OUTCOME, and absent seat disclosure.
+        realistic_report = """# 仓库文档评估裁决报告
+
+OUTCOME: SYNTHESIZE
+关键依据：综合报告A与报告B的互补证据：README.zh-CN.md 与 docs/release.md#L14 显示 0.2.2rc2 hold / 双人盲测 Pending 尚未闭环，pyproject.toml 简介存在分裂。
+未采纳理由：未选择 `OUTCOME: ADOPT_A`（遗漏 connect.py 简介分裂），亦未单独采纳报告B（部分删减建议过激）；analyst_c (skipped) 本次未参与。
+残余风险：README 中暂无 15 秒首屏演示动图，且部分示例函数返回 None 或含 TODO 占位说明，新人可能困惑。
+改变结论的条件：若后续补齐双人盲测验收记录并统一三处对外简介，则可放行发布。
+下一步：先重构 README 首屏与快速上手路径，再补齐 docs/hosts.md 首跑闭环。
+
+## 残余风险：
+- 详细展开残余风险说明，不应因与顶部摘要同名而触发重复字段误杀。
+
+## 下一步：
+- 按优先级 P0 -> P1 推进文档改版。
+"""
+        parsed = parse_adjudication_decision(realistic_report, available_seats=("analyst_a", "analyst_b"))
+        self.assertTrue(parsed["valid_response"], parsed)
+        self.assertEqual(parsed["outcome"], "SYNTHESIZE")
+        self.assertEqual(parsed["invalid_reasons"], [])
+
+        # 2. Multi-line field value (colon followed by bullet lines) is accepted.
+        multiline_report = """OUTCOME: ADOPT_A
+关键依据：
+- 报告A 提供了完整的源码行号定位与复现步骤。
+未采纳理由：报告B 缺少关键验证路径。
+残余风险：仍需在 CI 中补充端到端回归用例。
+改变结论的条件：若报告B 补充对应复现证据则重新评估。
+下一步：按报告A 方案建立独立分支修复。
+"""
+        parsed_ml = parse_adjudication_decision(multiline_report, available_seats=("analyst_a", "analyst_b"))
+        self.assertTrue(parsed_ml["valid_response"], parsed_ml)
+        self.assertEqual(parsed_ml["outcome"], "ADOPT_A")
+
+        # 3. Genuine conflicts, placeholders, and unavailable seat citations remain strictly rejected with explicit reasons.
+        conflicting = realistic_report + "\nOUTCOME: ADOPT_A\n"
+        parsed_conflict = parse_adjudication_decision(conflicting, available_seats=("analyst_a", "analyst_b"))
+        self.assertFalse(parsed_conflict["valid_response"])
+        self.assertIn("conflicting_outcomes", parsed_conflict["invalid_reasons"])
+
+        bad_seat = realistic_report.replace("综合报告A与报告B", "综合报告A与报告C")
+        parsed_bad_seat = parse_adjudication_decision(bad_seat, available_seats=("analyst_a", "analyst_b"))
+        self.assertFalse(parsed_bad_seat["valid_response"])
+        self.assertTrue(
+            any("analyst_c" in r for r in parsed_bad_seat["invalid_reasons"])
+            or "insufficient_synthesized_seats" in parsed_bad_seat["invalid_reasons"]
+        )
+
+        missing_field_report = """OUTCOME: SYNTHESIZE
+关键依据：综合报告A与报告B的源码证据定位到核心问题。
+未采纳理由：单一报告均存在盲区。
+改变结论的条件：若新增回归测试失败则重新评估。
+下一步：先修复校验逻辑再跑全量测试。
+"""
+        parsed_missing = parse_adjudication_decision(missing_field_report, available_seats=("analyst_a", "analyst_b"))
+        self.assertFalse(parsed_missing["valid_response"])
+        self.assertIn("missing_field:残余风险", parsed_missing["invalid_reasons"])
+        hint = format_adjudication_repair_hint(parsed_missing)
+        self.assertIn("残余风险", hint)
+
+        # 4. End-to-end engine repair flow: first decision misses 残余风险, engine saves decision.invalid.md,
+        #    records invalid_reasons, passes targeted repair hint on retry, and succeeds on attempt 2.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ws = root / "ws"
+            ws.mkdir()
+            cfg, db, _, _ = _seed_db_from_frozen_snapshot(root)
+            astra = "local:codex:codex_plus:gpt-6.3-astra"
+            grok = "local:grok:grok_build:grok-4.7"
+            pins = dict(analyst_a=astra, analyst_b=grok, decision=astra)
+            routes = {seat: [rid] for seat, rid in pins.items()}
+            decision_prompts: list[str] = []
+
+            def repair_handler(request, _attempt):
+                if request.stage_id == "decision":
+                    decision_prompts.append(request.prompt)
+                    if len(decision_prompts) == 1:
+                        return HarnessResponse(0, missing_field_report, "", request.route.model)
+                    return HarnessResponse(0, realistic_report, "", request.route.model)
+                return HarnessResponse(
+                    0,
+                    f"Independent evidence from {request.stage_id} citing README.md#L1-L20.",
+                    "",
+                    request.route.model,
+                )
+
+            adapter = MockHarnessAdapter(repair_handler)
+            eng = WorkflowEngine(cfg, db, adapters={"antigravity": adapter, "codex": adapter, "grok": adapter})
+            result = eng.run_task(
+                goal="结合最新产品迭代评估 README 文档对新人的友好度",
+                workspace_path=ws,
+                playbook_id="council_decision",
+                pinned_routes=pins,
+                confirmed_routes=routes,
+            )
+            self.assertEqual(result["status"], "ready_to_apply", result)
+            self.assertEqual(len(decision_prompts), 2)
+            self.assertIn("残余风险", decision_prompts[1])
+            invalid_snap = eng.runs_dir / result["task_id"] / "stages" / "decision.invalid.md"
+            self.assertTrue(invalid_snap.is_file())
+            events = db.list_events(result["task_id"])
+            invalid_ev = next(e for e in events if e["event_type"] == "stage_invalid_report")
+            self.assertIn("missing_field:残余风险", invalid_ev["tech_detail"].get("invalid_reasons", []))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -700,6 +700,7 @@ class WorkflowEngine:
         initial_cost_mode = ranked[0].route.cost_mode
         confirmed_set = set(stage.confirmed_route_ids) if stage.confirmed_route_ids is not None else None
         failover_hops = 0
+        repair_hint = ""
 
         for idx, candidate in enumerate(ranked):
             route = candidate.route
@@ -870,8 +871,10 @@ class WorkflowEngine:
                         task_id=task_id,
                         stage_id=stage.stage_id,
                         route=route,
-                        prompt=prompt + ("\n上次输出无效。仅提交完整报告，严格逐行遵守所有必填字段，不要报告进度。"
-                                         if candidate is repairing else ""),
+                        prompt=prompt + (
+                            f"\n{repair_hint or '上次输出无效。仅提交完整报告，严格逐行遵守所有必填字段，不要报告进度。'}"
+                            if candidate is repairing else ""
+                        ),
                         cwd=exec_cwd,
                         write_mode=stage.write_mode,
                         extra_env=extra_env,
@@ -980,11 +983,15 @@ class WorkflowEngine:
                 if resp.exit_code == 0:
                     if stage.parallel_group or stage.collect_from_group:
                         valid_review, invalid_code = validate_parallel_review(resp.stdout or "")
+                        invalid_reasons: list[str] = []
+                        next_repair_hint = ""
                         if valid_review and adjudication_seats is not None:
-                            from .adjudication import parse_adjudication_decision
+                            from .adjudication import format_adjudication_repair_hint, parse_adjudication_decision
                             decision = parse_adjudication_decision(resp.stdout or "", available_seats=adjudication_seats)
                             if not decision["valid_response"]:
                                 valid_review, invalid_code = False, "invalid_adjudication"
+                                invalid_reasons = list(decision.get("invalid_reasons") or [])
+                                next_repair_hint = format_adjudication_repair_hint(decision)
                         if stage.parallel_group == "custom_parallel":
                             valid_review = bool((resp.stdout or "").strip())
                         if not valid_review:
@@ -992,24 +999,38 @@ class WorkflowEngine:
                             self.state_db.record_route_outcome(
                                 route.route_id, outcome="repair_needed", duration_ms=resp.duration_ms
                             )
+                            invalid_detail: dict[str, Any] = {"route_id": route.route_id, "code": code}
+                            if invalid_reasons:
+                                invalid_detail["invalid_reasons"] = invalid_reasons
                             self._emit_event(
                                 task_id=task_id,
                                 stage_id=stage.stage_id,
                                 event_type="stage_invalid_report",
                                 user_message=humanize_invalid_review(stage.stage_id, code),
-                                tech_detail={"route_id": route.route_id, "code": code},
+                                tech_detail=invalid_detail,
                             )
+                            diag_stderr = resp.stderr or ""
+                            if invalid_reasons:
+                                reasons_line = f"invalid_reasons={','.join(invalid_reasons)}"
+                                diag_stderr = f"{reasons_line}\n{diag_stderr}".strip()
                             self._record_stage_error(self.runs_dir / task_id, stage_id=stage.stage_id,
                                                      route_id=route.route_id, exit_code=resp.exit_code,
-                                                     error_code=code, stderr=resp.stderr, stdout=resp.stdout)
+                                                     error_code=code, stderr=diag_stderr, stdout=resp.stdout)
+                            if (resp.stdout or "").strip():
+                                stages_dir = ensure_secure_dir(self.runs_dir / task_id / "stages")
+                                atomic_write_text(
+                                    stages_dir / f"{stage.stage_id}.invalid.md",
+                                    sanitize_text((resp.stdout or "").strip()) + "\n",
+                                )
                             if stage.write_mode == "read_only" and stage.parallel_group != "custom_parallel":
                                 if (repairing is None and route.cost_mode == CostMode.SUBSCRIPTION_QUOTA
                                         and stage.confirmed_route_ids and code != "pending_roster_review"):
                                     repairing = candidate
+                                    repair_hint = next_repair_hint
                                     ranked.insert(idx + 1, candidate)
                                     self._emit_event(task_id=task_id, stage_id=stage.stage_id,
                                         event_type="repair_triggered", user_message="报告不完整，请原席补交一次。",
-                                        tech_detail={"code": code, "route_id": route.route_id})
+                                        tech_detail=invalid_detail)
                                     continue
                                 if idx + 1 < len(ranked) and stage.confirmed_route_ids:
                                     nxt = ranked[idx + 1].route.route_id
