@@ -27,7 +27,7 @@ from ..contracts import (
 )
 from .state_db import StateDB
 
-SELECTOR_RULE_VERSION = "selector.v2"
+SELECTOR_RULE_VERSION = "selector.v3"
 
 _TIER_ORDER = {
     ModelTier.ECONOMY_FAST: 0,
@@ -102,11 +102,20 @@ def shared_pool_states(routes: Sequence[RouteSpec], states: Mapping[str, Mapping
     """Propagate route observations even for imported snapshots without a pool row."""
     result = dict(states)
     for route in routes:
-        if (route.cost_mode == CostMode.SUBSCRIPTION_QUOTA and route.remaining_fraction == 0
-                and route.quota_freshness in {"fresh", "stale"}):
+        if route.cost_mode == CostMode.SUBSCRIPTION_QUOTA and route.remaining_fraction == 0:
             pid = route.effective_quota_pool_id
             result[pid] = {**result.get(pid, {}), "exhausted": True}
     return result
+
+
+def quota_headroom(route: RouteSpec) -> float:
+    """Prefer more headroom for otherwise comparable routes, conserving the last 20%."""
+    left = route.remaining_fraction
+    if (route.cost_mode != CostMode.SUBSCRIPTION_QUOTA or route.quota_freshness != QuotaFreshness.FRESH.value
+            or left is None or not 0 < left <= 1):
+        return 0.0
+    # The maximum bonus stays below the gap between adjacent preferred model tiers.
+    return round(-6.0 + 15.0 * left if left < .2 else 1.5 * (left - .2) / .8, 5)
 
 
 class SmartSelector:
@@ -132,10 +141,7 @@ class SmartSelector:
         exhausted = False
         tier = route.quota_tier
 
-        if route.remaining_fraction is not None and route.remaining_fraction <= 0.0 and route.quota_freshness in {
-            QuotaFreshness.FRESH.value,
-            QuotaFreshness.STALE.value,
-        }:
+        if route.remaining_fraction is not None and route.remaining_fraction <= 0.0:
             exhausted = True
             tier = QuotaTier.SCARCE
 
@@ -312,18 +318,12 @@ class SmartSelector:
         """
         if route.cost_mode != CostMode.SUBSCRIPTION_QUOTA:
             return 0.0
-        live_bonus = 0.0
-        if (
-            route.quota_freshness == QuotaFreshness.FRESH.value
-            and route.remaining_fraction is not None
-            and route.remaining_fraction >= 0.50
-        ):
-            live_bonus = 1.5
+        live_bonus = quota_headroom(route)
         if stage.role_type == "adjudicator":
             # Adjudicator never inherits implementer abundant bonus; unknown freshness disables abundant bonus (6.3, 6.4)
             if eff_tier == QuotaTier.SCARCE:
                 return 0.0 if scarce_exempted else -8.0
-            if route.quota_freshness == QuotaFreshness.UNKNOWN.value:
+            if route.quota_freshness != QuotaFreshness.FRESH.value:
                 return 0.0
             return live_bonus + (2.0 if eff_tier == QuotaTier.ABUNDANT else 0.0)
         if eff_tier == QuotaTier.ABUNDANT:
@@ -628,8 +628,6 @@ class SmartSelector:
 
             account_spread = -6.0 if (has_alt_account and r.account_id in avoid_accs) else 0.0
             quota_affinity = self._score_quota_affinity(r, eff_tier, stage, scarce_exempted=is_exempt)
-            if r.cost_mode == CostMode.SUBSCRIPTION_QUOTA and r.remaining_fraction is not None and 0 < r.remaining_fraction < .2:
-                quota_affinity -= 3.0
             role_chain_bonus = self._score_role_chain(r, stage)
 
             total = (

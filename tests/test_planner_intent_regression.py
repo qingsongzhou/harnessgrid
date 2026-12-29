@@ -2,7 +2,9 @@
 
 import unittest
 
-from harnessgrid.workflow.planner import plan_workflow
+from harnessgrid.contracts import ModelTier, StageRequirement
+from harnessgrid.mcp_server import workflow_options
+from harnessgrid.workflow.planner import plan_workflow, preferred_tier_for_task, task_complexity
 
 
 SAMPLES = {
@@ -119,7 +121,68 @@ SAMPLES = {
 }
 
 
+# External review cases captured before the planner change. Keep these separate
+# from the original suite so their recall can be checked independently.
+REVIEW_CASES = {
+    "council": [
+        "评估当前hgrid的产品竞争力",
+        "Review the implementation plan for a new backend API",
+        "Could you review the failed build and tell me how to fix it?",
+        "请审阅上次我们评估的方案并说明是否值得实现",
+        "给这段代码写一份重构建议，不要直接动手",
+        "请分析生产数据库迁移风险，暂不执行",
+        "Compare two designs and recommend one",
+        "Explain how to implement retries without editing any files"
+    ],
+    "fast_impl": [
+        "修正 README 中的一个错别字",
+        "Fix a spelling mistake in README.md",
+        "仅修改帮助说明中的版本号",
+        "把取消按钮文案改成停止",
+        "Add one regression test for the timeout case",
+        "补齐路由测试中的一个边界条件"
+    ],
+    "arch_impl": [
+        "修复生产环境重复扣款并迁移历史账本，补齐回滚和审计",
+        "Fix duplicate billing and migrate all account ledgers with rollback",
+        "修复跨租户身份校验漏洞并重构会话协议",
+        "Design and implement a distributed job scheduler with recovery",
+        "重构后端路由与配额账本",
+        "Write a migration, then implement the new billing API and verify it in staging"
+    ],
+    "ui_impl": [
+        "开发全新的卡片交互与视觉设计",
+        "Build a dark theme for the dashboard UI"
+    ],
+    "full_relay": [
+        "开发实时监控前端与后端状态机",
+        "Build the frontend UI and backend database from scratch"
+    ]
+}
+
+
 class IntentRegressionTests(unittest.TestCase):
+    def test_review_cases_through_planner_and_mcp(self):
+        for profile, goals in REVIEW_CASES.items():
+            for goal in goals:
+                with self.subTest(goal=goal):
+                    mode = "council" if profile == "council" else "relay"
+                    result = plan_workflow(goal)
+                    self.assertEqual(result["mode"], mode)
+                    self.assertEqual(result["profile"], profile)
+                    self.assertEqual(workflow_options({"goal": goal})["workflow_mode"], mode)
+
+    def test_complexity_adjusts_only_balanced_execution(self):
+        impl = StageRequirement("impl", "implementer")
+        verify = StageRequirement("verify", "verifier")
+        small = task_complexity("Fix a typo in the README")
+        critical = task_complexity("修复跨租户权限漏洞和错别字")
+        self.assertEqual(preferred_tier_for_task(impl, small, "balanced"), ModelTier.ECONOMY_FAST)
+        self.assertEqual(preferred_tier_for_task(verify, small, "balanced"), ModelTier.BALANCED)
+        self.assertEqual(preferred_tier_for_task(verify, critical, "balanced"), ModelTier.FLAGSHIP)
+        self.assertEqual(preferred_tier_for_task(impl, critical, "quota_saver"), ModelTier.BALANCED)
+        self.assertNotEqual(task_complexity("调整按钮文案以及布局"), "small_edit")
+
     def test_review_subject_is_not_an_instruction(self):
         for profile, goals in SAMPLES.items():
             for goal in goals:

@@ -35,7 +35,7 @@ from .router.discovery import (
     probe_local_harnesses,
     sync_discovered_routes,
 )
-from .router.selector import SELECTOR_RULE_VERSION, SelectionDecision, SmartSelector
+from .router.selector import SELECTOR_RULE_VERSION, SelectionDecision, SmartSelector, shared_pool_states
 from .router.state_db import StateDB
 from .security import atomic_write_json, sanitize_mapping, sanitize_text, sha256_bytes, sha256_json
 from .workflow.engine import WorkflowEngine
@@ -1527,6 +1527,7 @@ class ControlService:
             recommend_relay_stages,
             requires_read_only,
             safe_plan_workflow,
+            task_complexity,
         )
         from .workflow.playbooks import build_effective_playbook
 
@@ -1552,8 +1553,8 @@ class ControlService:
             )
         if not routing_snap:
             routing_snap = self.state_db.get_routing_snapshot(now_dt=ref_dt, only_usable=True)
-        pool_states = routing_snap["pool_states"]
         all_usable_routes = routing_snap["routes"]
+        pool_states = shared_pool_states(all_usable_routes, routing_snap["pool_states"])
         synced = [
             r
             for r in all_usable_routes
@@ -1648,6 +1649,7 @@ class ControlService:
         if full_relay_playbook is not None:
             raw_full = self.engine._build_execution_roster(
                 full_relay_playbook,
+                goal=goal,
                 pinned_routes=dict(pinned_routes or {}),
                 strategy_override=strategy_override,
                 has_frozen_design=False,
@@ -1777,6 +1779,7 @@ class ControlService:
             replay_snapshot = {
                 "evaluated_at": created_at,
                 "goal_sanitized": sanitize_text(goal)[:500],
+                "complexity": task_complexity(goal),
                 "playbook_id": playbook_id,
                 "workflow": effective_workflow,
                 "pinned_routes": dict(pinned_routes or {}),
@@ -1874,6 +1877,7 @@ class ControlService:
                 )[:16],
                 "recommended_mode": (recommendation or {}).get("mode", eff_mode),
                 "recommended_profile": (recommendation or {}).get("profile", eff_mode),
+                "complexity": task_complexity(goal),
                 "confidence_level": (recommendation or {}).get("confidence_level", "high"),
                 "confidence_score": (recommendation or {}).get("confidence_score", 1.0),
                 "fallback_to_manual": bool((recommendation or {}).get("fallback_to_manual", False)),

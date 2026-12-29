@@ -61,6 +61,33 @@ SAMPLE_AGY_USAGE_JSON = json.dumps(
 
 
 class SmartPlannerAndQuotaTests(IsolatedEnvTestCase):
+    def test_headroom_and_exhaustion_across_selection_modes(self):
+        from dataclasses import replace
+        from harnessgrid.router.council_scheduler import _fresh_quota_tiebreak
+
+        with tempfile.TemporaryDirectory() as tmp:
+            selector = SmartSelector(parse_config_mapping({"version": 1}), StateDB(Path(tmp)))
+            stage = StageRequirement("review", "verifier")
+            routes = [
+                RouteSpec("local", "mock", "sub", "family", model, quota_pool_id=model,
+                          quota_freshness="fresh", remaining_fraction=left)
+                for model, left in (("a", .03), ("b", .19), ("c", .55), ("d", .95))
+            ]
+            decision = selector.select_routes(stage, candidates=routes)
+            self.assertEqual([r.route.model for r in decision.ranked], ["d", "c", "b", "a"])
+            scores = [_fresh_quota_tiebreak(r, QuotaTier.STANDARD) for r in routes]
+            self.assertTrue(all(a < b for a, b in zip(scores, scores[1:])))
+            stale = [replace(r, quota_freshness="stale") for r in routes]
+            self.assertEqual({r.breakdown["quota_affinity"] for r in
+                              selector.select_routes(stage, candidates=stale).ranked}, {0.0})
+            sibling = replace(routes[0], quota_pool_id="d", remaining_fraction=0, quota_freshness="unknown")
+            primary = routes[-1].route_id
+            for req in (replace(stage, pinned_route_id=primary),
+                        replace(stage, confirmed_route_ids=(primary, routes[1].route_id))):
+                result = selector.select_routes(req, candidates=[sibling, *routes[1:]])
+                self.assertNotIn(primary, [r.route.route_id for r in result.ranked])
+                self.assertIn("quota_exhausted", [item.reason for item in result.excluded])
+
     def test_shared_pool_filtered_before_scoring_and_low_quota_deprioritized(self):
         from unittest.mock import patch
 

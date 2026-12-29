@@ -35,7 +35,7 @@ from ..workflow.council_taxonomy import (
     analyze_council_task,
 )
 from ..workflow.playbooks import PlaybookSpec
-from .selector import CandidateExclusion, RankedRoute, SelectionDecision, SmartSelector, shared_pool_states
+from .selector import CandidateExclusion, RankedRoute, SelectionDecision, SmartSelector, quota_headroom, shared_pool_states
 from .state_db import StateDB
 
 COUNCIL_SCHEDULER_VERSION = "council_scheduler.v1"
@@ -273,14 +273,8 @@ def _fresh_quota_tiebreak(route: RouteSpec, eff_tier: QuotaTier) -> float:
         return 0.0
     if route.quota_freshness != QuotaFreshness.FRESH.value:
         return 0.0
-    if route.remaining_fraction is not None and route.remaining_fraction < .2:
-        return -3.0
-    bonus = 0.0
-    if eff_tier == QuotaTier.ABUNDANT:
-        bonus += 2.0
-    if route.remaining_fraction is not None and route.remaining_fraction >= 0.50:
-        bonus += 1.0
-    return bonus
+    headroom = quota_headroom(route)
+    return headroom + (2.0 if headroom >= 0 and eff_tier == QuotaTier.ABUNDANT else 0.0)
 
 
 def _score_cold_start_adjudicator(

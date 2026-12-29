@@ -350,6 +350,9 @@ class WorkflowEngine:
         planned_impl_families: list[str] = []
         used_accounts: list[str] = []
 
+        from .planner import preferred_tier_for_task, task_complexity
+        complexity = task_complexity(goal or "")
+        strategy = strategy_override or self.config.routing.strategy
         for st in playbook.stages:
             pin = pinned_routes.get(st.stage_id)
             cfg_chain = self.config.routing.council_chains.get(st.stage_id, ())
@@ -385,6 +388,7 @@ class WorkflowEngine:
             avoid_accs = tuple(used_accounts) if not pin else ()
             req = replace(
                 st,
+                preferred_tier=preferred_tier_for_task(st, complexity, strategy),
                 exclude_families=tuple(ex_fams),
                 avoid_accounts=avoid_accs,
                 pinned_route_id=pin,
@@ -1407,8 +1411,12 @@ class WorkflowEngine:
         )
 
         # Group consecutive stages sharing the same parallel_group into fan-out batches
+        from .planner import preferred_tier_for_task, task_complexity
+        complexity = task_complexity(str(plan_payload.get("goal") or ""))
+        strategy = strategy_override or self.config.routing.strategy
         batches: list[tuple[str | None, list[StageRequirement]]] = []
         for st in playbook.stages:
+            st = replace(st, preferred_tier=preferred_tier_for_task(st, complexity, strategy))
             if st.parallel_group and batches and batches[-1][0] == st.parallel_group:
                 batches[-1][1].append(st)
             else:

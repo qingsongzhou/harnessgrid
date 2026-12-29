@@ -12,7 +12,7 @@ from ..contracts import CostMode, ModelTier, QuotaTier, RouteSpec, StageRequirem
 from ..router.selector import SELECTOR_RULE_VERSION, SelectionDecision, SmartSelector
 from ..router.state_db import StateDB
 from .engine import WorkflowEngine
-from .planner import PLANNER_RULE_VERSION, safe_plan_workflow
+from .planner import PLANNER_RULE_VERSION, preferred_tier_for_task, safe_plan_workflow
 from .playbooks import build_effective_playbook
 
 
@@ -211,7 +211,9 @@ def replay_decision_snapshot(record: Mapping[str, Any]) -> dict[str, Any]:
                     role_type=st.role_type,
                     write_mode=st.write_mode,
                     required_capabilities=st.required_capabilities,
-                    preferred_tier=st.preferred_tier,
+                    preferred_tier=preferred_tier_for_task(
+                        st, snapshot.get("complexity", "standard"), strategy_override or cfg.routing.strategy
+                    ),
                     exclude_families=tuple(ex_fams),
                     pinned_route_id=pin,
                     parallel_group=st.parallel_group,
