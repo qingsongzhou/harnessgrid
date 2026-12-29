@@ -165,13 +165,20 @@ def sanitize_mapping(payload: Mapping[str, Any], extra_secrets: Iterable[str] = 
     masked: dict[str, str] = {}
 
     def _walk(node: Any) -> Any:
-        if isinstance(node, str):
+        kind = type(node)
+        if kind is str:
             if node not in masked:
                 masked[node] = _mask_text(node, secrets)
             return masked[node]
-        if type(node) in (int, float, bool) or node is None:
+        if kind is dict:
+            return {str(k): _walk(v) for k, v in node.items()}
+        if kind is list or kind is tuple:
+            return [_walk(item) for item in node]
+        if node is None or kind is int or kind is float or kind is bool:
             return node
-        if type(node) is dict or isinstance(node, Mapping):
+        if isinstance(node, str):
+            return _mask_text(node, secrets)
+        if isinstance(node, Mapping):
             return {str(k): _walk(v) for k, v in node.items()}
         if isinstance(node, (list, tuple)):
             return [_walk(item) for item in node]

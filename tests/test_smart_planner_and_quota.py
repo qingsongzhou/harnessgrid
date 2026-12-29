@@ -61,6 +61,28 @@ SAMPLE_AGY_USAGE_JSON = json.dumps(
 
 
 class SmartPlannerAndQuotaTests(IsolatedEnvTestCase):
+    def test_short_pool_keys_never_leak_between_subscriptions(self):
+        from harnessgrid.router.discovery import build_routes_from_config
+
+        def routes(accounts, buckets):
+            config = parse_config_mapping({
+                "version": 1, "routing": {"auto_discover_harnesses": False},
+                "accounts": {key: {"kind": "subscription_oauth", "family": "gemini",
+                                   "harness": "antigravity", "models": ["gemini-4-carbon"]}
+                             for key in accounts},
+            })
+            return {r.account_id: r for r in build_routes_from_config(
+                config, probe_report={}, live_quota={"antigravity": buckets},
+            )}
+
+        buckets = {"gemini": {"min_remaining": 0, "freshness": "fresh"}}
+        single = routes(["first"], buckets)["first"]
+        self.assertEqual(single.remaining_fraction, 0)
+        buckets[single.quota_pool_id] = {"min_remaining": .75, "freshness": "fresh"}
+        both = routes(["first", "second"], buckets)
+        self.assertEqual(both["first"].remaining_fraction, .75)
+        self.assertIsNone(both["second"].remaining_fraction)
+
     def test_headroom_and_exhaustion_across_selection_modes(self):
         from dataclasses import replace
         from harnessgrid.router.council_scheduler import _fresh_quota_tiebreak

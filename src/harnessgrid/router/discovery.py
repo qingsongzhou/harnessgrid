@@ -15,10 +15,11 @@ import tomllib
 import urllib.error
 import urllib.request
 from collections import Counter
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable
 
 from ..config import AccountConfig, GridConfig
 from ..contracts import (
@@ -1139,6 +1140,10 @@ def build_routes_from_config(
 
     routes: dict[str, RouteSpec] = {}
     covered_harnesses: set[str] = set()
+    # A short pool key is safe only when one subscription could own it.
+    subscription_counts = Counter(
+        account.harness for account in config.accounts.values() if account.kind != "metered_api"
+    )
 
     def _build_route(
         *,
@@ -1175,8 +1180,7 @@ def build_routes_from_config(
         if isinstance(h_live, Mapping):
             pool_key = pool_id.rsplit(":", 1)[-1]
             b = h_live.get(pool_id)
-            if b is None and sum(a.harness == harness and a.kind != "metered_api"
-                                 for a in config.accounts.values()) <= 1:
+            if b is None and subscription_counts[harness] <= 1:
                 b = h_live.get(pool_key)
             if isinstance(b, Mapping):
                 live_bucket = b
