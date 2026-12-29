@@ -865,10 +865,15 @@ def evaluate_quota_snapshot(
             effective_source = static_source
 
     if active_cooldown is not None:
+        cd_blocked = _parse_iso_utc(str(active_cooldown.get("blocked_at") or ""))
+        obs_dt = _parse_iso_utc(obs_iso)
         if (
             not exhausted
-            and freshness == QuotaFreshness.FRESH.value
             and active_cooldown.get("failure_class") == "quota_exhausted"
+            and (
+                freshness == QuotaFreshness.FRESH.value
+                or (obs_dt is not None and (cd_blocked is None or obs_dt >= cd_blocked))
+            )
         ):
             cooldown_until = None
         elif not degrade_reason:
@@ -1435,13 +1440,18 @@ def sync_discovered_routes(
     changed_cd_rows = [
         cd_row for cd_row in pool_cooldown_rows if cd_row[0] not in snap_before["cooldowns"]
     ]
-    clear_cd_keys = [
-        f"pool:{pool_id}"
-        for pool_id, snap in snapshots.items()
-        if not snap.exhausted
-        and snap.freshness == QuotaFreshness.FRESH.value
-        and (snap_before["cooldowns"].get(f"pool:{pool_id}") or {}).get("failure_class") == "quota_exhausted"
-    ]
+    clear_cd_keys = []
+    for pool_id, snap in snapshots.items():
+        cd_key = f"pool:{pool_id}"
+        cd_entry = snap_before["cooldowns"].get(cd_key)
+        if not cd_entry or cd_entry.get("failure_class") != "quota_exhausted" or snap.exhausted:
+            continue
+        cd_blocked = _parse_iso_utc(str(cd_entry.get("blocked_at") or ""))
+        obs_dt = _parse_iso_utc(snap.observed_at)
+        if snap.freshness == QuotaFreshness.FRESH.value or (
+            obs_dt is not None and (cd_blocked is None or obs_dt >= cd_blocked)
+        ):
+            clear_cd_keys.append(cd_key)
     if persist and (changed_routes or stale_updates or changed_pool_rows or changed_cd_rows or clear_cd_keys):
         state_db.sync_routes_and_pools_batch(
             routes=[*changed_routes, *stale_updates],
