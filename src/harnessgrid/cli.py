@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Sequence
@@ -120,7 +121,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_res = sub.add_parser("resume", help="Resume a paused or waiting_quota task")
     p_res.add_argument("task_id", nargs="?", default=None, help="Task ID (omit to resume all due waiting_quota tasks)")
-    p_res.add_argument("--json", action="store_true")
+    p_res.add_argument("--quiet", action="store_true", help="Suppress progress on stderr")
+    p_res.add_argument("--json", action="store_true", help="Print only the result JSON")
 
     p_worker = sub.add_parser("worker", help="Internal detached background worker for async MCP tasks")
     p_worker.add_argument("spec_path", help="Path to worker_spec.json")
@@ -206,6 +208,9 @@ def _follow_progress(db: StateDB, task_id: str) -> int:
     return seq
 
 
+_HEARTBEAT_SECONDS = 15
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -213,6 +218,49 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not args.command:
         parser.print_help()
         return 0
+
+    if args.command not in {"run", "resume"} or args.quiet or getattr(args, "json", False):
+        return _dispatch(args)
+
+    # Keep resume stdout machine-readable for existing callers.
+    stream = sys.stderr if args.command == "resume" else sys.stdout
+    stopped = threading.Event()
+    lock = threading.Lock()
+    started = last = time.monotonic()
+    task = stage = ""
+
+    def progress(ev):
+        nonlocal task, stage, last
+        with lock:
+            if ev["task_id"] != task:
+                task, stage = ev["task_id"], ""
+                print(f"Follow: hgrid status {task} --follow", file=stream, flush=True)
+            stage = ev.get("stage_id") or stage
+            print(f"[{ev['event_type']}] {ev['user_message']}", file=stream, flush=True)
+            last = time.monotonic()
+
+    def heartbeat():
+        delay = _HEARTBEAT_SECONDS
+        while not stopped.wait(delay):
+            with lock:
+                now = time.monotonic()
+                if now - last >= _HEARTBEAT_SECONDS:
+                    label = " | ".join(x for x in (task, stage) if x) or args.command
+                    print(f"[{int(now - started)}s] {label} | waiting for the next update…", file=stream, flush=True)
+                    delay = _HEARTBEAT_SECONDS
+                else:
+                    delay = _HEARTBEAT_SECONDS - (now - last)
+
+    reporter = threading.Thread(target=heartbeat, name="hgrid-cli-progress", daemon=True)
+    reporter.start()
+    try:
+        return _dispatch(args, progress)
+    finally:
+        stopped.set()
+        reporter.join()
+
+
+def _dispatch(args, progress=None) -> int:
 
     if args.command == "demo":
         res = run_zero_key_demo(council=args.council)
@@ -425,7 +473,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(f"{idx}. {item['route_id']} (score={item['score']}, family={item['family']}, tier={item['tier']})")
         return 0
 
-    engine = WorkflowEngine(cfg, db)
+    engine = WorkflowEngine(cfg, db, event_callback=progress)
 
     if args.command == "chat":
         server = HarnessGridMCPServer(cfg, db, engine=engine, ui_enabled=False,
@@ -516,18 +564,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return 2
             stage_key, route_val = item.split("=", 1)
             pinned[stage_key.strip()] = route_val.strip()
-
-        if not args.json and not args.quiet:
-            announced = False
-
-            def show_progress(ev):
-                nonlocal announced
-                if not announced:
-                    print(f"Follow: hgrid status {ev['task_id']} --follow", flush=True)
-                    announced = True
-                print(f"[{ev['event_type']}] {ev['user_message']}", flush=True)
-
-            engine = WorkflowEngine(cfg, db, event_callback=show_progress)
 
         res = engine.run_task(
             goal=args.goal,
@@ -621,6 +657,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.command == "resume":
+        if progress:
+            print(f"Checking resume state for {args.task_id or 'due tasks'}…", file=sys.stderr, flush=True)
         res = engine.resume_task(args.task_id) if args.task_id else engine.resume_due_tasks()
         print(json.dumps(res, ensure_ascii=False, indent=2))
         results = [res] if args.task_id else res

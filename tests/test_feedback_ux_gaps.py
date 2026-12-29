@@ -5,7 +5,7 @@ from __future__ import annotations
 import io
 import json
 import tempfile
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
 import unittest
 from pathlib import Path
@@ -92,6 +92,37 @@ auto_discover_harnesses = false
         current = json.loads(self.cli("status", key, "--json")[1])
         self.assertIn("execution_summary", current)
         self.assertIn("槽位", current["blocker"]["reason_zh"])
+
+    def test_resume_progress_and_heartbeat_keep_stdout_parseable(self):
+        import threading
+
+        heartbeat = threading.Event()
+
+        class Monitor(io.StringIO):
+            def write(self, text):
+                if "waiting for the next update" in text:
+                    heartbeat.set()
+                return super().write(text)
+
+        def resume(engine, key):
+            if engine.event_callback:
+                engine.event_callback({"task_id": key, "event_type": "worker_resumed",
+                                       "stage_id": "verify", "user_message": "Restored"})
+                self.assertTrue(heartbeat.wait(2))
+            return {"task_id": key, "status": "completed"}
+
+        with patch("harnessgrid.cli._HEARTBEAT_SECONDS", .01), \
+                patch("harnessgrid.cli.WorkflowEngine.resume_task", new=resume):
+            with redirect_stderr(Monitor()) as monitor:
+                rc, output = self.cli("resume", "tsk_progress")
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(output)["status"], "completed")
+            self.assertIn("hgrid status tsk_progress --follow", monitor.getvalue())
+            self.assertIn("verify | waiting", monitor.getvalue())
+            self.assertFalse(any(t.name == "hgrid-cli-progress" for t in threading.enumerate()))
+            with redirect_stderr(io.StringIO()) as silent:
+                self.assertEqual(self.cli("resume", "tsk_progress", "--json"), (rc, output))
+            self.assertEqual(silent.getvalue(), "")
 
     def test_status_waits_for_worker_to_publish_final_reason(self):
         from harnessgrid.workflow.runtime import acquire, marker, inspect_worker
