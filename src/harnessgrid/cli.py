@@ -388,6 +388,9 @@ def _dispatch(args, progress=None) -> int:
         return 0
 
     if args.command == "doctor":
+        from .runtime_check import plugin_runtime_checks
+
+        plugins = plugin_runtime_checks()
         probed = probe_local_harnesses(versions=False) if args.smoke else probe_local_harnesses()
         synced = sync_discovered_routes(cfg, db, probe_report=probed, persist=not args.smoke)
         smoke_results: list[dict[str, object]] = []
@@ -436,6 +439,7 @@ def _dispatch(args, progress=None) -> int:
                 )
         payload = {
             "ok": all(item["ok"] for item in smoke_results) if smoke_results else True,
+            "plugin_runtimes": plugins,
             "version": __version__,
             "state_db": str(db.db_path),
             "routing": {
@@ -452,7 +456,16 @@ def _dispatch(args, progress=None) -> int:
             print(json.dumps(payload, ensure_ascii=False, indent=2))
         else:
             installed = [k for k, v in probed.items() if v.get("installed")]
-            print(f"HarnessGrid Doctor {'OK' if payload['ok'] else 'FAIL'} | smoke={payload['smoke_mode']} | installed_harnesses={installed} | usable_routes={len(payload['usable_routes'])}")
+            warnings = any(check["status"] != "match" for check in plugins.values())
+            summary = "FAIL" if not payload["ok"] else "WARN" if warnings else "OK"
+            print(f"HarnessGrid Doctor {summary} | smoke={payload['smoke_mode']} | installed_harnesses={installed} | usable_routes={len(payload['usable_routes'])}")
+            for name, check in plugins.items():
+                files = check.get("files", [])
+                detail = f" ({len(files)} files, including {files[0]})" if files else ""
+                print(f"  plugin [{check['status']}] {name}{detail}")
+            if warnings:
+                print("  Check the plugin source against this CLI with hgrid doctor --smoke --json.")
+                print("  If needed, refresh the affected plugin and reopen the host. See docs/hosts.md.")
             for item in smoke_results:
                 mark = "PASS" if item["ok"] else f"FAIL(exit={item['exit_code']})"
                 print(f"  smoke [{mark}] {item['route_id']} ({item['duration_ms']}ms) {item['stderr_excerpt']}")

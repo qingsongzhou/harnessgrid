@@ -4,6 +4,12 @@ Already ran `python3 install.py codex` or `python3 install.py antigravity`? Skip
 
 已用一条命令安装插件的用户，可跳过手动配置，直接看下方「首次运行」。请保留安装目录，无需激活虚拟环境。
 
+### Check installed copies · 核对安装副本
+
+Run `hgrid doctor --smoke` after an update. It compares the CLI files with a managed Antigravity plugin that pins its runtime and with the enabled local Codex marketplace and its matching cache version. Add `--json` to inspect `plugin_runtimes`. A warning leaves the smoke test exit code unchanged. Reopen the host after updating a plugin to reload its code.
+
+更新后运行 `hgrid doctor --smoke`，加 `--json` 可查看 `plugin_runtimes` 中的相对文件名。即使版本号相同，文件不同也会显示 `different`。先核对 CLI 与插件的安装来源，再按下方步骤更新相应副本并重新打开宿主。`missing` 表示缺少文件或目录，`unverified` 表示无法从本地配置确定运行路径。检查只读，不启动模型。结果反映磁盘文件，已打开的会话可能还在使用旧进程。退出码仍由原有冒烟测试决定。
+
 ### Manual setup only · 仅限手动安装
 
 Start from a source checkout with the README environment activated. Keep its Python interpreter in place while the plugin is installed. Use a fresh profile to test. Avoid registering the same server twice.
