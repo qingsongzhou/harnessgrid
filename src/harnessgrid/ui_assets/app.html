@@ -363,6 +363,13 @@
     .columns .complete small {color:var(--dot-green)}
     .columns .waiting,.columns .switching {color:var(--dot-amber)}
     .columns .invalid,.columns .failed {color:var(--dot-red)}
+    @media (max-width: 640px) {
+      .columns.council-pills.review-seats {display:grid;grid-template-columns:minmax(0,1fr);gap:5px;padding:0}
+      .review-seats .runrow {display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:3px 8px;padding:7px 10px}
+      .review-seats .runrow small {grid-area:1/2;border:0;padding:0;text-align:right}
+      .review-seats .runrow span {grid-area:2/2;text-align:right}
+      .review-seats .runrow strong {grid-area:2/1;font-weight:500}
+    }
     @media(max-width:540px){#go{flex:auto}.v8 .modes button{padding:5px 2px}.v8 .pad{padding:10px}}
     @media(max-width:380px){.v8 .grid,.v8 .positions{grid-template-columns:minmax(0,1fr)}.v8 header{font-size:12px}}
 .quota{display:flex;align-items:center;justify-content:flex-start;gap:7px;width:124px;font:500 11.5px var(--sans);color:var(--text-secondary);border:0;background:none;padding:0;white-space:nowrap;cursor:pointer;position:relative}
@@ -438,7 +445,7 @@
         preservedReviews: "已保留 {done} 份已完成评审",
         waitingSeats: "等待席位：{seats}",
         councilWorking: "正在评审",
-        councilComplete: "评审结论",
+        councilComplete: "评审已完成",
         councilFailed: "本次评审未能完成",
         invalidReview: "{seat} 未收到有效评审（已从汇总人数中剔除）",
         seatPending: "排队中",
@@ -579,7 +586,7 @@
         preservedReviews: "{done} completed review(s) preserved",
         waitingSeats: "Waiting seats: {seats}",
         councilWorking: "Review in progress",
-        councilComplete: "Review conclusion",
+        councilComplete: "Review complete",
         councilFailed: "The review could not finish",
         invalidReview: "{seat} returned no valid review (excluded from quorum)",
         seatPending: "Queued",
@@ -861,7 +868,8 @@
       if (ms < 1000) return Math.round(ms) + "ms";
       const sec = ms / 1000;
       if (sec < 60) return (sec >= 10 ? Math.round(sec) : sec.toFixed(1)) + "s";
-      const m = Math.floor(sec / 60), s = Math.round(sec % 60);
+      const m = Math.floor(Math.round(sec) / 60), s = Math.round(sec) % 60;
+      if (m >= 60) return Math.floor(m / 60) + "h " + (m % 60) + "m " + s + "s";
       return m + "m " + s + "s";
     }
 
@@ -875,22 +883,27 @@
       }
     }
 
+    function runClockMs(timings) {
+      return timings?.since_resume_ms ?? timings?.total_ms;
+    }
+
     function getLiveElapsedSeconds() {
       if (state.planExecuting && state.planLaunchStartedAt) {
         return Math.max(0, Math.floor((Date.now() - state.planLaunchStartedAt) / 1000));
       }
       const d = state.data;
       if (!d) return null;
+      const clock = runClockMs(d.timings);
       const activeRun = state.view === "run" && ["running", "starting", "waiting_quota"].includes(d.status);
       if (activeRun) {
         if (state.runClockBase && state.runClockBase.taskId === d.task_id) {
           return Math.max(0, Math.floor((state.runClockBase.ms + (Date.now() - state.runClockBase.at)) / 1000));
         }
-        if (Number.isFinite(d.timings?.total_ms)) return Math.max(0, Math.floor(d.timings.total_ms / 1000));
+        if (Number.isFinite(clock)) return Math.max(0, Math.floor(clock / 1000));
         if (state.planLaunchStartedAt) return Math.max(0, Math.floor((Date.now() - state.planLaunchStartedAt) / 1000));
         return 0;
       }
-      return Number.isFinite(d.timings?.total_ms) ? Math.max(0, Math.floor(d.timings.total_ms / 1000)) : null;
+      return Number.isFinite(clock) ? Math.max(0, Math.floor(clock / 1000)) : null;
     }
 
     function stopElapsedTimer() {
@@ -926,6 +939,10 @@
         }
       }
       return str;
+    }
+
+    function councilLetter(id) {
+      return ({analyst_a:"A", analyst_b:"B", analyst_c:"C", decision:"D"})[id] || "·";
     }
 
     function seatLabel(stageId) {
@@ -1332,7 +1349,7 @@
             const lastComp = completedInBatch[completedInBatch.length - 1];
             const names = completedInBatch.map(e => {
               const idx = planned.findIndex(r => r.stage_id === e.stage_id);
-              const prefix = isCouncil && idx >= 0 ? String.fromCharCode(65 + idx) + " · " : "";
+              const prefix = isCouncil && idx >= 0 ? councilLetter(e.stage_id) + " · " : "";
               const m = progress.models?.[e.stage_id] || planned[idx]?.model || "";
               return `${prefix}${stageTitle(e.stage_id, planned[idx]?.title)}${m ? " (" + m + ")" : ""}`;
             }).join("、");
@@ -1485,7 +1502,7 @@
               state.data.artifacts_manifest = res.artifacts_manifest || state.data.artifacts_manifest;
               state.data.council_progress = res.council_progress || state.data.council_progress;
               if (["running", "starting", "waiting_quota"].includes(res.status)) {
-                syncRunClock(taskId, res.timings?.total_ms);
+                syncRunClock(taskId, runClockMs(res.timings));
                 startElapsedTimer();
               } else if (TERMINAL_OR_PAUSED_STATUSES.includes(res.status)) {
                 stopElapsedTimer();
@@ -1921,7 +1938,7 @@
           const displayTitle=stageTitle(s.id,s.title);
           const qMeta = _quotaMetaText(m);
           return `<button class="node" aria-expanded="${editing?.index===i}" onclick="_editStep(${i})">
-            <b title="${esc(displayTitle)}">${council?String.fromCharCode(65+i):i+1} · ${esc(displayTitle)}</b>
+            <b title="${esc(displayTitle)}">${council?councilLetter(s.id):i+1} · ${esc(displayTitle)}</b>
             <span title="${esc(label)}">● ${esc(label)}${_isMetered(m) && !/按量|metered/i.test(label) ? ` <span class="billing-chip">${esc(t("metered"))}</span>` : ""}</span><strong title="${esc(_modelDisplay(m))}">${esc(_modelDisplay(m))}</strong>
             ${qMeta ? `<span style="font-size:10.5px;color:var(--text-muted);" title="${esc(qMeta)}">${esc(qMeta)}</span>` : ""}
             <small class="seat-backup">${backup?L("候补","Backup")+" "+(s.ids.length-1)+" · "+esc(_modelDisplay(backup)):L("仅用主模型","Primary only")} ⌄</small></button>`;
@@ -1993,7 +2010,7 @@
         const channel=subscription(id,a) || r?.channel_label || (r?.account_id?_channelFull(r):"—");
         const backup=a?.priority?localText(" · 替补 "," · Backup ")+Number(a.priority):
           progress.switched?.includes(id)?localText(" · 替补"," · Backup"):"";
-        const label=council?String.fromCharCode(65+i):i+1;
+        const label=council?councilLetter(id):i+1;
         return `<div class="council-pill runrow ${esc(seat.state)}">
           <b title="${esc(stageName(id))}">${label} · ${esc(stageName(id))}</b>
           <span title="${esc(channel)}">● ${esc(channel)}</span>
@@ -2021,14 +2038,18 @@
         const evidence = a.observed ? (zh ? "已观测" : "observed") : (zh ? "请求值" : "requested");
         const durText = formatStageDuration(stage?.duration_ms
           ?? d.timings?.stage_execution_ms?.[seat.stage_id] ?? d.timings?.stages_ms?.[seat.stage_id]);
-        return `<div>${i+1} · ${esc(stageName(seat.stage_id))} · ${esc(order)} · ${esc(a.model)}
-          (${evidence}) · ${esc(subscription(seat.stage_id,a) || "—")}${a.cost_mode === "metered_api" ? " · " + esc(t("metered")) : ""}${durText ? " · " + esc(durText) : ""}</div>`;
+        const attempts = (d.timings?.attempts || []).filter(item => item.stage === seat.stage_id).length;
+        const durationLabel = attempts > 1 ? localText(attempts + " 次累计 ", attempts + " attempts total ") : "";
+        return `<div>${council?councilLetter(seat.stage_id):i+1} · ${esc(stageName(seat.stage_id))} · ${esc(order)} · ${esc(a.model)}
+          (${evidence}) · ${esc(subscription(seat.stage_id,a) || "—")}${a.cost_mode === "metered_api" ? " · " + esc(t("metered")) : ""}${durText ? " · " + esc(durationLabel + durText) : ""}</div>`;
       }).join("");
       const flowLabel = execSummary
         ? [zh ? execSummary.workflow_label_zh : execSummary.workflow_label_en, execSummary.workflow_title].filter(Boolean).join(" · ")
         : (council ? localText("并行决策","Council") : localText("接力实现","Relay"));
       const presetChanges = Array.isArray(execSummary?.changes_from_preset) ? execSummary.changes_from_preset : [];
       const elapsedMs = execSummary?.total_ms ?? d.timings?.total_ms;
+      const resumed = Number.isFinite(d.timings?.since_resume_ms);
+      const totalLabel = resumed ? localText("总历时（含中断）","Total incl. pauses ") : localText("总耗时 ","Total ");
       const blockerActions = (zh ? d.blocker?.suggested_actions
         : d.blocker?.suggested_actions_en || d.blocker?.suggested_actions) || [];
       // Historical errors stay in details. Only show notices from the current run,
@@ -2051,9 +2072,15 @@
       const waitingSeats = seats.filter(item => item.state === "waiting").map(item => seatLabel(item.stage_id));
       const invalidSeats = seats.filter(seat => seat.state === "invalid");
       const summary = String(progress.summary || d.council_decision_summary || "").trim()
-        .replace(/^#{1,6}\s+/gm, "").replace(/\*\*/g, "");
+        .replace(/^#{1,6}\s+/gm, "").replace(/\*\*/g, "").replace(/\x60/g, "");
       const artifacts = d.artifacts_manifest || [];
       const known = new Set(artifacts.map(item => item.artifact));
+      let preview = summary;
+      if (council && zh) {
+        const outcomes = {SYNTHESIZE:"综合采纳", REJECT_ALL:"全部否决", DEFER:"暂缓裁决",
+          ADOPT_A:"采纳 A 席", ADOPT_B:"采纳 B 席", ADOPT_C:"采纳 C 席"};
+        preview = summary.replace(/^OUTCOME: ([A-Z_]+)$/m, (line, code) => outcomes[code] || line);
+      }
       const tabs = council?["decision","analyst_a","analyst_b","analyst_c"].filter(id=>known.has(id)):
         [...known].filter(id=>/^(proof|stage_[a-z0-9_]+)$/.test(id)).concat(finished?["diff_summary"]:[]);
       const taskId = d.task_id;
@@ -2095,10 +2122,10 @@
               </div>
               <div aria-live="polite">
                 <div data-part="progress">
-                <div class="council-pills columns">${seats.map(seatRow).join("")}</div>
+                <div class="council-pills columns${council ? " review-seats" : ""}">${seats.map(seatRow).join("")}</div>
                 <div class="council-count">${zh?"已完成":"Completed"} ${done} / ${seats.length}
                   ${council?" · "+esc(t("councilProgress",{done:completed,total})):""}
-                  ${liveElapsedSec != null ? ` · <span data-elapsed-clock="run">${liveElapsedSec}s</span>` : ""}</div>
+                  ${liveElapsedSec != null ? ` · ${resumed ? localText("恢复后 ","Since resume ") : ""}<span data-elapsed-clock="run">${liveElapsedSec}s</span>` : ""}</div>
                 <div class="council-bar"><div class="council-bar-fill ${barCls}" style="width:${pct}%"></div></div>
                 </div>
                 <div data-part="connection" style="font-size:12px;overflow-wrap:anywhere;color:var(--text-secondary)">${esc(connectionText(d))}</div>
@@ -2118,9 +2145,10 @@
                   <strong>${localText("下一步建议","Suggested next steps")}</strong>
                   <ul>${blockerActions.map(action => `<li>${esc(action)}</li>`).join("")}</ul>
                 </div>` : ""}
-                ${finished ? `<div class="council-summary">${esc(summary || t("summaryPending"))}</div>` : ""}
+                ${finished ? `<div class="council-summary">${esc(preview || t("summaryPending"))}${council && known.has("decision")
+                  ? `<div><button class="btn-tertiary" data-read-decision onclick="window._openDecision()">${localText("查看裁决原文","Read full decision")} →</button></div>` : ""}</div>` : ""}
                 ${finished || failed ? `<div style="overflow-wrap:anywhere;font-size:12px">
-                  <div style="margin-bottom:4px;"><strong>${localText("最终流程","Final workflow")}：</strong>${esc(flowLabel)}${Number.isFinite(elapsedMs) ? " · " + esc(localText("总耗时 ","Total ") + formatStageDuration(elapsedMs)) : ""}</div>
+                  <div style="margin-bottom:4px;"><strong>${localText("最终流程","Final workflow")}：</strong>${esc(flowLabel)}${Number.isFinite(elapsedMs) ? " · " + esc(totalLabel + formatStageDuration(elapsedMs)) : ""}</div>
                   ${presetChanges.length
                     ? `<div style="margin-bottom:4px;"><strong>${localText("相对预设变更","Changes from preset")}：</strong>${presetChanges.map(c => `<div>• ${esc(zh ? (c.summary_zh || c.summary_en || "") : (c.summary_en || c.summary_zh || ""))}</div>`).join("")}</div>`
                     : (execSummary?.preset_available && finished ? `<div style="margin-bottom:4px;color:var(--text-secondary);">${localText("相对预设无变更","No changes from the preset")}</div>` : "")}
@@ -2131,7 +2159,8 @@
               </div>
               <div style="margin-top:8px;">
                 <span data-part="controls">
-                  ${!finished && !failed ? `<button class="btn-primary" disabled aria-busy="true">${localText("已确认执行中","Confirmed · Running")} · <span data-elapsed-clock="btn">${liveElapsedSec ?? 0}s</span></button>` : ""}
+                  ${!finished && !failed ? `<button class="btn-primary" disabled aria-busy="true">${waiting ? localText("等待额度","Waiting for quota") :
+                    resumed ? localText("已恢复执行","Resumed") : localText("已确认执行中","Confirmed · Running")} · <span data-elapsed-clock="btn">${liveElapsedSec ?? 0}s</span></button>` : ""}
                   ${launchedPlan && (failed||waiting||finished&&council)?`<button class="btn-secondary" onclick="_replan()">${finished?localText("反馈再议","Revisit"):localText("重新配置","Reconfigure")}</button>`:""}
                   ${launchedPlan&&finished&&council?`<button class="btn-primary" onclick="_replan(true)">${localText("交给接力实现","Hand off to relay")} →</button>`:""}
                   ${!council&&progress.files?.length&&d.status==="ready_to_apply"?`<button class="btn-primary" onclick="_taskAct('apply',state.data.task_id)">${esc(t("applyBtn"))}</button>`:""}
@@ -2708,6 +2737,17 @@
 
     // --- Plan Card Handlers ---
     window._toggleRunDetails = () => { state.detailsOpen = !state.detailsOpen; render(); };
+    window._openDecision = async () => {
+      const d = state.data;
+      state.detailsOpen = true;
+      if (d.council_decision_markdown && d.decision_truncated === false) {
+        state.artifactCache[d.task_id + ":decision"] = d.council_decision_markdown;
+      }
+      await loadArtifact(d.task_id, "decision");
+      if (state.data?.task_id === d.task_id) {
+        document.querySelector('[data-part="reports"] .utab.active')?.focus();
+      }
+    };
     window._planExecute = async (planId) => {
       if (editing || state.planExecuting || (state.view === "run" && state.data?.task_id)) return;
       if(!flowPlan){
@@ -2757,7 +2797,7 @@
           state.activeArtifact = state.data.playbook_id === "council_decision" ? "decision" : "proof";
           state.data = Object.assign({ playbook_id: state.data.playbook_id }, res, { roster: effectiveRoster });
           state.view = "run";
-          syncRunClock(res.task_id, res.timings?.total_ms);
+          syncRunClock(res.task_id, runClockMs(res.timings));
           startElapsedTimer();
           render();
           if (res.replayed) {
@@ -3148,7 +3188,7 @@
       if (sc.view !== "plan") restoreOutbox(sc.task_id);
       state.view = sc.view || (sc.task_id ? "run" : "console");
       if (state.view === "run" && ["running", "starting", "waiting_quota"].includes(sc.status) && sc.task_id) {
-        syncRunClock(sc.task_id, sc.timings?.total_ms);
+        syncRunClock(sc.task_id, runClockMs(sc.timings));
         startElapsedTimer();
       }
       render();

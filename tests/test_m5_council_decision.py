@@ -74,6 +74,8 @@ class TestCouncilDecision(IsolatedEnvTestCase):
             (16, "verification_started", None), (17, "delivery_started", None)]]
         stats = timings(row, events)
         self.assertEqual(stats["total_ms"], 19000)
+        self.assertEqual(stats["since_resume_ms"], 7000)
+        self.assertIsNone(timings(row, [])["since_resume_ms"])
         self.assertEqual(stats["stages_ms"], dict(a=4000, b=4000, d=2000))
         self.assertEqual(stats["waits"], [{"quota_ms": 5000}])
         self.assertEqual(stats["verification_ms"], 1000)
@@ -87,6 +89,10 @@ class TestCouncilDecision(IsolatedEnvTestCase):
             (1, "verification_started"), (5, "task_failed_closed"), (8, "worker_resumed"),
             (9, "verification_started"), (11, "delivery_started"), (12, "task_completed")]])
         self.assertEqual(resumed["verification_ms"], 6000)
+        self.assertEqual(resumed["total_ms"], 12000)
+        self.assertEqual(resumed["since_resume_ms"], 4000)
+        repeated = timings(row, [dict(at=at(n), event_type="worker_resumed") for n in (5, 18)])
+        self.assertEqual(repeated["since_resume_ms"], 1000)
         quota = timings(row, [dict(at=at(s), event_type=k, stage_id="verify") for s, k in [
             (1, "stage_started"), (2, "attempt_finished"), (3, "waiting_quota"),
             (40, "worker_resumed"), (41, "stage_started"), (42, "attempt_finished")]])

@@ -373,6 +373,26 @@ def latest_adjudication_reasons(events: Sequence[Mapping[str, Any]], stage_id: s
     return []
 
 
+def adjudication_preview(text: str) -> str | None:
+    """Show the action and evidence before long citations, without changing the report."""
+    prose = _decision_prose(text)
+    outcome, _ = _declared_outcome(prose)
+    fields = _extract_structured_fields(prose)
+    if outcome == "INVALID" or not all(fields.get(name) for name in ("下一步", "关键依据")):
+        return None
+    lines = ["OUTCOME: " + outcome]
+    for name, limit in (("下一步", 200), ("关键依据", 240), ("残余风险", 160)):
+        if not fields.get(name):
+            continue
+        value = re.sub(r"\[([^\]\n]+)\]\([^\n)]*\)", r"\1", fields[name])
+        value = " ".join(value.split())
+        if len(value) > limit:
+            stop = max(value.rfind(mark, 0, limit) for mark in "。！？；，、 ")
+            value = value[:stop if stop >= limit // 2 else limit].rstrip() + "…"
+        lines.append(name + "：" + value)
+    return "\n".join(lines)
+
+
 def format_adjudication_repair_hint(decision: Mapping[str, Any]) -> str:
     """Build a concise, actionable repair prompt suffix from structured invalid_reasons."""
     reasons = list(decision.get("invalid_reasons") or [])

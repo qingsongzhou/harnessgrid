@@ -207,6 +207,18 @@ def check_card(path: Path) -> None:
           progress.completed_reviews = 2;
           await tick();
           check(card.textContent.includes("2/2") && !card.querySelector(".council-notice"), "resume");
+          const strip = card.querySelector(".council-pills");
+          const judge = strip.querySelector(".council-pill:last-child");
+          check(judge.querySelector("b").textContent.startsWith("D · "), "skipped C renumbered judge");
+          check(strip.scrollWidth <= strip.clientWidth + 1 &&
+            judge.getBoundingClientRect().right <= innerWidth, "judge requires horizontal scrolling");
+          const clocks = {total_ms:8400000, since_resume_ms:12000};
+          check(runClockMs({total_ms:8400000, since_resume_ms:0}) === 0 &&
+            runClockMs({total_ms:13000}) === 13000, "resume at zero or old server");
+          syncRunClock(state.data.task_id, runClockMs(clocks));
+          const afterPause = renderCouncilCard({...state.data, timings:clocks});
+          check(getLiveElapsedSeconds() === 12 && afterPause.includes("恢复后") &&
+            afterPause.includes("已恢复执行"), "clock included time before recovery");
           const stale = {stage_id:"decision", event_type:"task_failed_closed", user_message:"Old error"};
           const failed = {...state.data, status:"failed", events:[stale],
             blocker:{reason_zh:"缺少下一步", suggested_actions:["hgrid resume test"]}};
@@ -231,6 +243,27 @@ def check_card(path: Path) -> None:
           check(card.textContent.includes("第 2 替补") && card.textContent.includes("Team Plus"), "attribution");
           check(card.textContent.includes("Final report") && !state.pollTimer, "terminal state");
           check(events.isConnected && document.activeElement === toggle, "remounted details");
+          state.data.artifacts_manifest = [{artifact:"decision"}];
+          state.data.council_progress.summary = "OUTCOME: SYNTHESIZE\\n下一步：复核";
+          state.data.council_decision_markdown = "Full report <script>ignored</script>";
+          state.data.decision_truncated = false;
+          state.detailsOpen = false;
+          render();
+          const read = document.querySelector("[data-read-decision]");
+          check(read && document.querySelector(".council-summary").textContent.includes("综合采纳"),
+            "no direct path to verdict");
+          read.click();
+          await Promise.resolve();
+          check(document.querySelector('[data-part="reports"] pre').textContent ===
+            state.data.council_decision_markdown && document.activeElement.matches(".utab.active"),
+            "full report unavailable or focus lost");
+          delete state.artifactCache["test:decision"];
+          state.data.decision_truncated = true;
+          bridge.callTool = async (name, arg) => ({ok:name === "hgrid_ui_read_artifact" &&
+            arg.artifact === "decision", eof:true, chunk_utf8:"Complete artifact"});
+          await window._openDecision();
+          check(document.querySelector('[data-part="reports"] pre').textContent === "Complete artifact",
+            "truncated report used as full decision");
         }""")
         # Brand-new isolated browser context (simulating destroyed & recreated iframe with null history.state)
         fresh_ctx = browser.new_context(viewport={"width": 360, "height": 420})

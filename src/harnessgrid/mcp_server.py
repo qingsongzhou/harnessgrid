@@ -1003,7 +1003,13 @@ class HarnessGridMCPServer:
             all_events = self.state_db.list_events(task_id)
             events = all_events[-20:] if self.ui_enabled else all_events[-100:]
             timing_info = timings(task, all_events)
-            progress = self.control.council_progress(task, all_events)
+            progress = self.control.council_progress(task, all_events) or {}
+            # Only compact a raw protocol excerpt. Keep a curated deliverable intact.
+            if council_decision_md and (progress.get("summary") or "").lstrip("#* `").upper().startswith("OUTCOME"):
+                from .workflow.adjudication import adjudication_preview
+                preview = adjudication_preview(council_decision_md[:16384])
+                if preview:
+                    progress["summary"] = preview
             payload: dict[str, Any] = {
                 "view": "decision" if council_decision_md else "run",
                 "task_id": task_id,
@@ -1018,7 +1024,7 @@ class HarnessGridMCPServer:
                     "updated_at": task["updated_at"],
                 } if self.ui_enabled else task,
                 "deliverables": deliverables,
-                "council_decision_summary": (council_decision_md[:1200] if council_decision_md else None),
+                "council_decision_summary": (progress.get("summary") if council_decision_md else None),
                 "events": events,
                 "timings": timing_info,
                 "last_seq": events[-1]["seq"] if events else 0,

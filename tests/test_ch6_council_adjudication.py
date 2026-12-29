@@ -51,6 +51,7 @@ from harnessgrid.workflow.adjudication import (
     anonymize_analyst_reports,
     build_adjudication_prompt,
     check_adjudication_quorum_and_perspectives,
+    adjudication_preview,
     parse_adjudication_decision,
 )
 from harnessgrid.workflow.blind_eval import (
@@ -127,6 +128,17 @@ INVALID_DECISIONS = (
 
 
 class TestChapter6CouncilAdjudication(IsolatedEnvTestCase):
+    def test_decision_preview_prioritizes_action_over_link_targets(self):
+        raw = ("OUTCOME: SYNTHESIZE\n关键依据：A 与 B 均指出 [安装文档](file:///example/guide.md) 不一致。"
+               + "详细证据。" * 100 + "\n残余风险：首次体验仍待验证。\n下一步：统一入口并复测。\n")
+        preview = adjudication_preview(raw)
+        self.assertEqual(preview.splitlines()[:2], ["OUTCOME: SYNTHESIZE", "下一步：统一入口并复测。"])
+        self.assertIn("安装文档", preview)
+        self.assertNotIn("file://", preview)
+        self.assertIn("…\n残余风险：首次体验仍待验证。", preview)
+        self.assertIsNone(adjudication_preview("历史结论\n下一步：核验"))
+        self.assertIsNone(adjudication_preview(raw + "OUTCOME: DEFER"))
+
     def test_existing_config_defaults_to_adjudicator_first(self):
         routing = parse_config_mapping({}).routing
         self.assertEqual(routing.council_roster_policy, "adjudicator_first")

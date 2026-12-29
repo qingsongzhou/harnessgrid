@@ -131,7 +131,7 @@ def timings(row, events):
     attempts, active, stages = [], {}, {}
     checks = []
     waits, retries = [], {}
-    waiting = verify = delivery = first = verification_end = None
+    waiting = verify = delivery = first = verification_end = resumed_at = None
     durations = []
     for event in events:
         at = stamp(event.get("at"))
@@ -156,6 +156,7 @@ def timings(row, events):
         elif kind == "waiting_quota":
             waiting = waiting or at
         elif kind == "worker_resumed":
+            resumed_at = at
             if waiting:
                 waits.append({"quota_ms": ms(waiting, at)})
             waiting = None
@@ -189,6 +190,7 @@ def timings(row, events):
         else:
             execution[seat] = execution.get(seat, 0) + elapsed
     return dict(total_ms=ms(start, end), preparation_ms=ms(start, first),
+                since_resume_ms=ms(resumed_at, end),
                 stage_execution_ms=execution,
                 heartbeat_age_seconds=row.get("heartbeat_age_seconds"),
                 heartbeat_stale=row.get("heartbeat_age_seconds", 0) > 20,
