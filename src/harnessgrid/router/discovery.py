@@ -864,8 +864,15 @@ def evaluate_quota_snapshot(
             effective_tier = static_tier
             effective_source = static_source
 
-    if active_cooldown is not None and not degrade_reason:
-        degrade_reason = "active_cooldown"
+    if active_cooldown is not None:
+        if (
+            not exhausted
+            and freshness == QuotaFreshness.FRESH.value
+            and active_cooldown.get("failure_class") == "quota_exhausted"
+        ):
+            cooldown_until = None
+        elif not degrade_reason:
+            degrade_reason = "active_cooldown"
 
     return QuotaSnapshot(
         quota_pool_id=quota_pool_id,
@@ -1428,11 +1435,19 @@ def sync_discovered_routes(
     changed_cd_rows = [
         cd_row for cd_row in pool_cooldown_rows if cd_row[0] not in snap_before["cooldowns"]
     ]
-    if persist and (changed_routes or stale_updates or changed_pool_rows or changed_cd_rows):
+    clear_cd_keys = [
+        f"pool:{pool_id}"
+        for pool_id, snap in snapshots.items()
+        if not snap.exhausted
+        and snap.freshness == QuotaFreshness.FRESH.value
+        and (snap_before["cooldowns"].get(f"pool:{pool_id}") or {}).get("failure_class") == "quota_exhausted"
+    ]
+    if persist and (changed_routes or stale_updates or changed_pool_rows or changed_cd_rows or clear_cd_keys):
         state_db.sync_routes_and_pools_batch(
             routes=[*changed_routes, *stale_updates],
             pool_state_rows=changed_pool_rows,
             pool_cooldown_rows=changed_cd_rows,
+            clear_cooldown_keys=clear_cd_keys,
         )
     if out_snapshot is not None:
         merged_routes: dict[str, RouteSpec] = {
@@ -1458,6 +1473,8 @@ def sync_discovered_routes(
                    if snapshots[row_tuple[0]].latest_reading else {}),
             }
         merged_cooldowns = dict(snap_before["cooldowns"])
+        for key in clear_cd_keys:
+            merged_cooldowns.pop(key, None)
         for cd_row in pool_cooldown_rows:
             merged_cooldowns[cd_row[0]] = {
                 "scope_key": cd_row[0],

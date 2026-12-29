@@ -183,6 +183,86 @@ class SmartPlannerAndQuotaTests(IsolatedEnvTestCase):
         self.assertAlmostEqual(snap.remaining_fraction, 0.975, places=3)
         self.assertIsNone(snap.latest_reading)
 
+    def test_plan_task_clears_stale_pool_cooldown_after_fresh_recovery(self):
+        cfg = parse_config_mapping({
+            "version": 1,
+            "routing": {"auto_discover_harnesses": False},
+            "accounts": {
+                "gemini_sub": {
+                    "kind": "subscription_oauth",
+                    "family": "gemini",
+                    "harness": "antigravity",
+                    "models": ["gemini-4-neon", "gemini-4-carbon", "claude-sonnet-5-5"],
+                }
+            },
+        })
+        with tempfile.TemporaryDirectory() as tmp:
+            db = StateDB(Path(tmp))
+            now = datetime.now(timezone.utc).replace(microsecond=0)
+            future_reset = (now + timedelta(hours=24)).isoformat()
+            cache = db.state_dir / "live_quota_usage.json"
+            cache.write_text(json.dumps({
+                "observed_at": (now - timedelta(hours=12)).isoformat(),
+                "harnesses": {
+                    "antigravity": {
+                        "gemini": {
+                            "windows": [
+                                {"window": "weekly", "remaining_fraction": 0.0, "reset_time": future_reset},
+                                {"window": "5h", "remaining_fraction": 1.0, "reset_time": None},
+                            ]
+                        },
+                        "third_party": {
+                            "windows": [
+                                {"window": "weekly", "remaining_fraction": 0.31, "reset_time": future_reset},
+                            ]
+                        },
+                    }
+                },
+            }))
+            # First sync records exhausted state and writes pool:antigravity:gemini_sub:gemini cooldown
+            sync_discovered_routes(
+                cfg,
+                db,
+                probe_report={"antigravity": {"installed": True}},
+                allow_live_exec=False,
+                now_dt=now - timedelta(hours=12),
+            )
+            self.assertIsNotNone(db.get_active_cooldown("pool:antigravity:gemini_sub:gemini", now_dt=now))
+            # Now fresh full-window reading arrives showing Gemini recovered
+            cache.write_text(json.dumps({
+                "observed_at": now.isoformat(),
+                "harnesses": {
+                    "antigravity": {
+                        "gemini": {
+                            "windows": [
+                                {"window": "weekly", "remaining_fraction": 0.98, "reset_time": future_reset},
+                                {"window": "5h", "remaining_fraction": 0.95, "reset_time": (now + timedelta(hours=4)).isoformat()},
+                            ]
+                        },
+                        "third_party": {
+                            "windows": [
+                                {"window": "weekly", "remaining_fraction": 0.31, "reset_time": future_reset},
+                            ]
+                        },
+                    }
+                },
+            }))
+            ctl = ControlService(cfg, db, config_path=Path(tmp) / "config.toml")
+            from unittest.mock import patch
+            with patch("harnessgrid.control.probe_local_harnesses", return_value={"antigravity": {"installed": True}}):
+                plan = ctl.plan_task(
+                    goal="评估产品描述并给出建议",
+                    workspace_path=tmp,
+                    playbook_id="council_decision",
+                    now_dt=now,
+                    persist_decision=False,
+                )
+            self.assertIsNone(db.get_active_cooldown("pool:antigravity:gemini_sub:gemini", now_dt=now))
+            models = [m["model"] for m in plan["available_models"] if m["harness"] == "antigravity"]
+            self.assertIn("gemini-4-neon", models)
+            self.assertIn("gemini-4-carbon", models)
+            self.assertIn("claude-sonnet-5-5", models)
+
     def test_partial_unnamed_windows_cannot_clear_exhaustion(self):
         now = datetime.now(timezone.utc)
         for key in ("—", "daily"):

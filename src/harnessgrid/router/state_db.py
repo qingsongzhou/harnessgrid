@@ -1162,6 +1162,7 @@ class StateDB:
         routes: list[RouteSpec] | tuple[RouteSpec, ...],
         pool_state_rows: list[tuple[Any, ...]] = (),
         pool_cooldown_rows: list[tuple[Any, ...]] = (),
+        clear_cooldown_keys: list[str] | tuple[str, ...] = (),
     ) -> None:
         """Persist discovered routes, pool hysteresis states, and exhausted pool cooldowns in ONE transaction."""
         ts = now_utc_iso()
@@ -1248,6 +1249,11 @@ class StateDB:
                         reset_at = excluded.reset_at
                     """,
                     pool_cooldown_rows,
+                )
+            if clear_cooldown_keys:
+                conn.executemany(
+                    "DELETE FROM cooldowns WHERE scope_key = ?",
+                    [(key,) for key in clear_cooldown_keys],
                 )
 
     def get_quota_pool_state(self, quota_pool_id: str) -> dict[str, Any] | None:
