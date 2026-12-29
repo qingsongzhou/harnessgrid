@@ -357,6 +357,9 @@ class TestChapter6CouncilAdjudication(IsolatedEnvTestCase):
                 playbook_id="council_decision", pinned_routes=pins,
                 confirmed_routes={seat: [rid] for seat, rid in pins.items()})
             self.assertEqual({s: p[0] for s, p in prompts.items()}, pins)
+            used = json.loads(Path(result["deliverables_path"]).read_text())["verification"]["routes_used"]
+            self.assertEqual(next(r for r in used if r["stage"] == "decision")["same_family_analysts"],
+                             ["analyst_a"])
             for seat in ("analyst_a", "analyst_b"):
                 self.assertNotIn("EVIDENCE_analyst_", prompts[seat][1])
                 self.assertIn("EVIDENCE_" + seat, prompts["decision"][1])

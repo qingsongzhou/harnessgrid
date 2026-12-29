@@ -216,6 +216,7 @@ class HarnessRequest:
     extra_env: Mapping[str, str] = field(default_factory=dict)
     pure_reasoning: bool = False
     council_goal: str = ""
+    brief_council: bool | None = None
 
 
 @dataclass(frozen=True)

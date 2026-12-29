@@ -73,6 +73,11 @@ class WorkflowCardTest(IsolatedEnvTestCase):
                 self.assertEqual(main([*args, "--live-smoke"]), 0)
             self.assertEqual(json.loads(output.getvalue())["smoke_mode"], "live_subscription")
             self.assertEqual([req.route.cost_mode for req in self.calls], [CostMode.SUBSCRIPTION_QUOTA])
+            with redirect_stdout(io.StringIO()) as route_out:
+                self.assertEqual(main(["--state-dir", str(self.work / "state"), "routes", "--json"]), 0)
+            routes_payload = json.loads(route_out.getvalue())
+            self.assertTrue(routes_payload["ok"])
+            self.assertIn("excluded", routes_payload)
 
     def chat(self, view, action, **args):
         return self.call("hgrid_chat_plan", dict(plan_id=view["plan_id"], action=action,

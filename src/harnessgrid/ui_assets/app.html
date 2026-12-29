@@ -2410,20 +2410,22 @@
         if (state.data !== owner) return;
         if (!result?.ok || !result.subscription_usage?.length) throw Error("no_usage");
         owner.subscription_usage = result.subscription_usage;
-        if (!current.isConnected) return;
         document.querySelectorAll("[data-seat-quota]").forEach(el => {
           el.title = el.textContent = _quotaMetaText(routeFor(el.dataset.seatQuota));
         });
+        const panel = current.isConnected ? current : document.querySelector?.(".usage-panel");
+        if (!panel) return;
         const template = document.createElement("template");
         template.innerHTML = usagePanel(owner.subscription_usage);
         const next = template.content.firstElementChild;
-        next.open = current.open;
+        next.open = panel.open;
         next.querySelector("[role=status]").textContent = result.pending?.length
           ? localText("部分渠道仍在刷新，请稍后重试。","Some updates are pending. Check again shortly.")
           : localText("已检查用量，当前选席未变。","Usage checked. Your selection is unchanged.");
-        current.replaceWith(next);
+        panel.replaceWith(next);
       } catch {
-        message.textContent = localText("刷新失败，已保留上次读数。","Refresh failed. Showing previous readings.");
+        const status = current.isConnected ? message : document.querySelector?.(".usage-panel [role=status]");
+        if (status) status.textContent = localText("刷新失败，已保留上次读数。","Refresh failed. Showing previous readings.");
       } finally {
         button.disabled = false;
       }

@@ -62,6 +62,15 @@ from .workspace import FolderSandboxDriver, GitWorktreeDriver, ReadOnlyWorkspace
 
 SKIP_ROUTE_SENTINEL = "__skip__"
 OPTIONAL_SKIPPABLE_ANALYSTS = frozenset({"analyst_c"})
+
+
+def requested_council_pins(playbook_id: str, goal: str) -> dict[str, str]:
+    """Apply the same explicit two-seat request in the planner and direct engine runs."""
+    if playbook_id == "council_decision" and re.search(r"(?<![\d十百])[2两二]\s*[路人位席]", goal):
+        return {"analyst_c": SKIP_ROUTE_SENTINEL}
+    return {}
+
+
 MAX_REPAIR_FEEDBACK_CHARS = 12000
 MAX_STAGE_FAILOVERS = 4
 
@@ -664,6 +673,7 @@ class WorkflowEngine:
         extra_start_detail: Mapping[str, Any] | None = None,
         adjudication_seats: tuple[str, ...] | None = None,
         council_goal: str = "",
+        brief_council: bool = False,
     ) -> tuple[bool, Any, RankedRoute | None, str | None]:
         """Attempt stage across ranked eligible routes; pre-validate eligibility, lease pool,
         enforce authorization boundaries, and fail over ONLY within authorized scope."""
@@ -863,13 +873,14 @@ class WorkflowEngine:
                     )
                     extra_env = self._build_env_for_account(route.account_id)
                     is_pure_synthesis = bool(stage.collect_from_group) and stage.write_mode == "read_only"
-                    exec_cwd = (
-                        ensure_secure_dir(self.runs_dir / task_id / "_synthesis_cwd")
-                        if is_pure_synthesis or (council_goal and brief_comparison(council_goal))
-                        else sandbox.sandbox_path
-                    )
+                    exec_cwd = sandbox.sandbox_path
+                    if is_pure_synthesis:
+                        exec_cwd = ensure_secure_dir(self.runs_dir / task_id / "_synthesis_cwd")
+                    elif brief_council:
+                        exec_cwd = ensure_secure_dir(self.runs_dir / task_id / f"_{stage.stage_id}_cwd")
                     req = HarnessRequest(
                         council_goal=council_goal,
+                        brief_council=brief_council,
                         task_id=task_id,
                         stage_id=stage.stage_id,
                         route=route,
@@ -896,7 +907,7 @@ class WorkflowEngine:
                 try:
                     if council_goal and route.harness == "grok" and stage.write_mode == "read_only":
                         from ..harnesses.generic_cli import council_web_tools
-                        _, policy = council_web_tools(council_goal)
+                        _, policy = council_web_tools(council_goal, brief=brief_council)
                         notice = {"none": "仅根据常识回答，不读取项目或搜索", "local": "仅使用本地只读资料", "search": "未预授权原文抓取，使用公开搜索与本地资料，标明证据缺口",
                                   "scoped": "仅开放预授权目标页面的抓取"}[policy]
                         self._emit_event(task_id=task_id, stage_id=stage.stage_id, event_type="tool_preflight",
@@ -1240,6 +1251,8 @@ class WorkflowEngine:
         task_id: str | None = None,
     ) -> dict[str, Any]:
         playbook = build_effective_playbook(playbook_id, **(workflow or {}))
+        if pinned_routes is None and confirmed_routes is None:
+            pinned_routes = requested_council_pins(playbook_id, goal)
         source_path = Path(workspace_path).resolve()
         driver = self._select_driver(playbook, source_path)
         if workflow and playbook.default_workspace_driver == "read_only_ref":
@@ -1465,6 +1478,9 @@ class WorkflowEngine:
             goal=str(plan_payload.get("goal") or ""),
             council_meta_out=council_runtime_meta,
         )
+        analysis = council_runtime_meta.get("task_analysis")
+        brief_council = (playbook.playbook_id == "council_decision" and brief_comparison(plan_payload["goal"])
+                         and (analysis is None or analysis.final_level == "L1"))
         roster_by_stage = {str(r["stage_id"]): r for r in roster}
         self._emit_event(
             task_id=task_id,
@@ -1625,7 +1641,7 @@ class WorkflowEngine:
                         "Include concrete findings, supporting evidence, trade-offs, risks and a recommendation. "
                         "Keep the report concise and high-signal (target <= 1,800 words unless exhaustive length was requested)."
                     )
-                    if playbook.playbook_id == "council_decision" and brief_comparison(plan_payload["goal"]):
+                    if brief_council:
                         prompt_text = (
                             council_prompt_goal(plan_payload["goal"])
                             + f"\nYour seat is {st_req.stage_id}. Give only the requested sentences. "
@@ -1636,6 +1652,7 @@ class WorkflowEngine:
                         prompt_text = f"Goal: {plan_payload['goal']}\nIndependent output: {st_req.title}"
                     ok_r, resp_r, chosen_r, err_r = self._invoke_stage_with_failover(
                         council_goal=plan_payload["goal"] if playbook.playbook_id == "council_decision" else "",
+                        brief_council=brief_council,
                         task_id=task_id,
                         stage=st_req,
                         prompt=prompt_text,
@@ -2071,8 +2088,8 @@ class WorkflowEngine:
                         strategy_override=strategy_override,
                         routes_used=routes_used,
                         failovers=failovers,
-                        council_goal=(plan_payload["goal"] if stage.collect_from_group
-                                      and brief_comparison(plan_payload["goal"]) else ""),
+                        council_goal=(plan_payload["goal"] if stage.collect_from_group and brief_council else ""),
+                        brief_council=bool(stage.collect_from_group and brief_council),
                         extra_start_detail=verify_budget_meta,
                         adjudication_seats=(
                             tuple(group_outputs.get(stage.collect_from_group) or {})

@@ -40,7 +40,7 @@ from .router.discovery import (
 from .router.selector import SELECTOR_RULE_VERSION, SelectionDecision, SmartSelector, shared_pool_states
 from .router.state_db import StateDB
 from .security import atomic_write_json, sanitize_mapping, sanitize_text, sha256_bytes, sha256_json
-from .workflow.engine import WorkflowEngine
+from .workflow.engine import WorkflowEngine, requested_council_pins
 from .workflow.playbooks import list_playbooks
 
 CONTROL_SCHEMA_VERSION = "hgrid.control.v1"
@@ -67,13 +67,30 @@ WHITELIST_PATCH_KEYS = frozenset(
 
 def decision_summary(markdown: str, limit: int = 1600) -> str:
     """Prefer the deliverable over protocol fields. Never return a partial line."""
-    plain = [re.sub(r"^\s*(?:#{1,6}\s+|[-+*]\s+)?", "", line).replace("**", "").replace("`", "").strip()
-             for line in markdown.splitlines()]
+    plain = [
+        re.sub(
+            r"\[([^\]\n]+)\]\([^\n)]*\)",
+            r"\1",
+            re.sub(r"^\s*(?:#{1,6}\s+|[-+*]\s+)?", "", line),
+        ).replace("**", "").replace("`", "").strip()
+        for line in markdown.splitlines()
+    ]
     start = next((i for i, line in enumerate(plain)
                   if re.match(r"^(?:最终交付|最终答案|Final answer|Final deliverable)(?:$|[：:（( ])", line, re.I)), None)
+    preview_lines: list[str] | None = None
+    if start is None:
+        from .workflow.adjudication import adjudication_preview
+        preview = adjudication_preview(markdown[:16384])
+        if preview:
+            clean_preview = preview.replace("**", "").replace("`", "")
+            if len(clean_preview) <= limit:
+                return clean_preview
+            preview_lines = clean_preview.splitlines()
     if start is not None:
         body = plain[start:]
         body[0] = re.sub(r"^[^：:]*[：:]?\s*", "", body[0], count=1)
+    elif preview_lines is not None:
+        body = preview_lines
     else:
         body = plain
     result: list[str] = []
@@ -83,7 +100,9 @@ def decision_summary(markdown: str, limit: int = 1600) -> str:
             continue
         if start is not None and result and numbered.match(result[0]) and not numbered.match(line):
             break
-        if line == "---" or re.match(r"^(?:关键依据|未采纳理由|残余风险|下一步|改变结论的条件|裁决类型|OUTCOME)[：:]", line, re.I):
+        if preview_lines is None and (
+            line == "---" or re.match(r"^(?:关键依据|未采纳理由|残余风险|下一步|改变结论的条件|裁决类型|OUTCOME)[：:]", line, re.I)
+        ):
             if start is not None and result:
                 break
             continue
@@ -97,7 +116,7 @@ def decision_summary(markdown: str, limit: int = 1600) -> str:
             break
         result.append(line)
     if not result:
-        result = [line for line in plain if line and len(line) <= limit][:1]
+        result = [line for line in (preview_lines or plain) if line and len(line) <= limit][:1]
     return "\n".join(result)
 
 
@@ -1812,9 +1831,7 @@ class ControlService:
 
         playbook = build_effective_playbook(playbook_id, **(effective_workflow or {}))
         if pinned_routes is None:
-            pinned_routes = {}
-            if playbook_id == "council_decision" and re.search(r"[2两二]\s*[路人位席]", goal):
-                pinned_routes["analyst_c"] = "__skip__"
+            pinned_routes = requested_council_pins(playbook_id, goal)
             for stage, clause in zip(playbook.stages, re.split("[，,；;、]", goal)):
                 matches = [r for r in synced if r.model.casefold() in clause.casefold()]
                 if len(matches) == 1 and stage.stage_id not in pinned_routes:

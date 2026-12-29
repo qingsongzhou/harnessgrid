@@ -37,6 +37,13 @@ class TestM6PluginMCPApp(IsolatedEnvTestCase):
             + "- **额外建议**：请继续阅读。\n## 关键依据\n更多内容"
         )
         summary = decision_summary(report)
+        generic = "OUTCOME: DEFER\n关键依据：尚缺记录。\n下一步：请核对`原文`。"
+        self.assertTrue(decision_summary(generic).startswith("OUTCOME: DEFER\n下一步：请核对原文。"))
+        self.assertEqual(decision_summary(generic, 28), "OUTCOME: DEFER\n下一步：请核对原文。\n…")
+        self.assertEqual(
+            decision_summary("## 最终交付\n请参考[官方文档](https://example.com/docs)。"),
+            "请参考官方文档。",
+        )
         self.assertEqual(summary, "1. unittest 内置。\n2. pytest 可以使用函数。\n3. 两者可共存。")
         self.assertEqual(decision_summary("## 最终交付\n第一句。" + "长" * 60, 20), "第一句。\n…")
         with tempfile.TemporaryDirectory() as tmp:

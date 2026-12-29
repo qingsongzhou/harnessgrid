@@ -769,7 +769,7 @@ def evaluate_quota_snapshot(
 
     # An expired observation from a closed billing window cannot block the next
     # roster forever. Never infer positive headroom or discard a still-live cap.
-    if freshness == QuotaFreshness.UNKNOWN.value and active_cooldown is None:
+    if active_cooldown is None:
         def closed_window(reset: str | None, observed: str | None, buckets: list[dict[str, Any]]) -> bool:
             end = _parse_iso_utc(reset)
             seen = _parse_iso_utc(observed)
@@ -1334,7 +1334,7 @@ def sync_discovered_routes(
         )
     else:
         live_quota = read_cached_live_quota_usage(state_db.state_dir, now_dt=now_dt)
-        if trigger_async_probe and config.routing.auto_discover_harnesses:
+        if trigger_async_probe:
             installed = probe_report if probe_report is not None else {
                 r.harness: {"installed": True} for r in state_db.list_routes()
             }

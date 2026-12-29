@@ -478,7 +478,8 @@ def _dispatch(args, progress=None) -> int:
             preferred_tier=ModelTier.FLAGSHIP if args.role in ("architect", "adjudicator") else ModelTier.BALANCED,
             exclude_families=tuple(args.exclude_family),
         )
-        ranked = selector.rank_routes(stage, strategy_override=args.strategy)
+        decision = selector.select_routes(stage, strategy_override=args.strategy)
+        ranked = decision.ranked
         out = [
             {
                 "route_id": item.route.route_id,
@@ -491,11 +492,25 @@ def _dispatch(args, progress=None) -> int:
             }
             for item in ranked
         ]
+        excluded = [
+            {
+                "route_id": item.route_id,
+                "reason": item.reason,
+                "quota_pool_id": item.quota_pool_id,
+                "quota_tier": item.quota_tier,
+            }
+            for item in decision.excluded
+        ]
         if args.json:
-            print(json.dumps({"ok": True, "role": args.role, "routes": out}, indent=2))
+            print(json.dumps({"ok": True, "role": args.role, "routes": out, "excluded": excluded}, indent=2))
         else:
             for idx, item in enumerate(out, 1):
                 print(f"{idx}. {item['route_id']} (score={item['score']}, family={item['family']}, tier={item['tier']})")
+            if excluded:
+                print(f"Excluded ({len(excluded)}):")
+                for item in excluded:
+                    tier_note = f", quota_tier={item['quota_tier']}" if item["quota_tier"] else ""
+                    print(f"  - {item['route_id']} (reason={item['reason']}{tier_note})")
         return 0
 
     engine = WorkflowEngine(cfg, db, event_callback=progress)

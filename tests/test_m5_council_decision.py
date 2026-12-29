@@ -171,6 +171,9 @@ class TestCouncilDecision(IsolatedEnvTestCase):
         flags, policy = council_web_tools(goal)
         self.assertEqual(policy, "none")
         self.assertEqual(flags[flags.index("--tools") + 1], "")
+        non_brief_flags, non_brief_policy = council_web_tools(goal, brief=False)
+        self.assertEqual(non_brief_policy, "search")
+        self.assertIn("read_file", non_brief_flags[non_brief_flags.index("--tools") + 1])
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             work = root / "project"
@@ -194,6 +197,8 @@ class TestCouncilDecision(IsolatedEnvTestCase):
             engine = WorkflowEngine(GridConfig(), db, adapters={"mock": MockHarnessAdapter(handler)})
             result = engine.run_task(goal=goal, workspace_path=work, playbook_id="council_decision")
             self.assertEqual(result["status"], "completed", result)
+            self.assertEqual(set(seen), {"analyst_a", "analyst_b", "decision"})
+            self.assertEqual(len({req.cwd for req in seen.values()}), 3)
             for req in seen.values():
                 self.assertNotEqual(work, req.cwd)
                 self.assertFalse((req.cwd / "project.txt").exists())

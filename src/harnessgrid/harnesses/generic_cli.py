@@ -14,10 +14,10 @@ from typing import Any, Sequence
 from .base import HarnessAdapter, HarnessRequest, HarnessResponse, build_clean_subprocess_env, run_subprocess_isolated
 
 
-def council_web_tools(goal: str) -> tuple[list[str], str]:
+def council_web_tools(goal: str, *, brief: bool | None = None) -> tuple[list[str], str]:
     """Intersect operator-approved exact pages with the original goal, never model text."""
     from ..workflow.council_taxonomy import brief_comparison
-    if brief_comparison(goal):
+    if brief_comparison(goal) if brief is None else brief:
         return ["--tools", "", "--disallowed-tools", "read_file,grep,list_dir,web_search,web_fetch"], "none"
     tools = "read_file,grep,list_dir"
     if not goal or re.search(r"离线|禁止联网|仅本地|offline|local.only", goal, re.I):
@@ -126,7 +126,7 @@ class GenericCLIAdapter(HarnessAdapter):
             request.stage_id.startswith("analyst_") or request.stage_id == "decision")
         if council:
             session = str(uuid.uuid4())
-            flags, policy = council_web_tools(request.council_goal)
+            flags, policy = council_web_tools(request.council_goal, brief=request.brief_council)
             guidance = {
                 "none": "仅用常识回答，禁止使用任何工具或读取文件。",
                 "local": "仅用本地证据，注明无法核实的资料。",

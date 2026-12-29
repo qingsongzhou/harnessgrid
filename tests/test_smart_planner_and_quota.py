@@ -302,6 +302,14 @@ class SmartPlannerAndQuotaTests(IsolatedEnvTestCase):
             self.assertEqual(len(routes), 3)
             pool = routes[0].effective_quota_pool_id
             self.assertTrue(db.list_quota_pool_states()[pool]["exhausted"])
+            # Even if a newer STALE (6-minute-old) positive probe exists before async refresh completes,
+            # the closed prior window (>15m old, reset passed) must not keep the pool blocked.
+            stale_snap = {}
+            write(now - timedelta(minutes=6), .84, now + timedelta(hours=5))
+            sync_discovered_routes(cfg, db, now_dt=now, out_snapshot=stale_snap, persist=False)
+            self.assertNotIn("pool:" + pool, stale_snap["cooldowns"])
+            self.assertFalse(stale_snap["pool_states"][pool]["exhausted"])
+            write(old, 0, reset)
             before = {}
             sync_discovered_routes(cfg, db, now_dt=now, out_snapshot=before, persist=False)
             self.assertNotIn("pool:" + pool, before["cooldowns"])

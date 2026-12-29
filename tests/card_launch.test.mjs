@@ -905,7 +905,7 @@ test("plan card displays bound goal, revision, quota explainability, recomputes 
   assert.equal(execCall.args.config_digest, "cfg0000111122223");
 });
 
-test("council card keeps concise roster and preserves optional C seat recommendation", () => {
+test("council card keeps concise roster and preserves optional C seat recommendation", async () => {
   const context = createCardContext({
     window: { addEventListener() {} },
     document: { documentElement: { dataset: {} }, getElementById() { return null; }, querySelectorAll() { return []; } },
@@ -970,7 +970,7 @@ test("council card keeps concise roster and preserves optional C seat recommenda
       unverified_and_unmet: ["裁决与领域分项质量尚无实测盲测样本（当前 0/20，显示为「暂定」）"],
     },
     available_models: [
-      { route_id: "r_carbon", account_id: "g", channel_label: "Antigravity", model: "gemini-4-carbon", family: "gemini", harness: "antigravity", cost_mode: "subscription_quota", tier: "flagship", quota_tier: "abundant", quota_freshness: "unknown", supports_model_selection: true },
+      { route_id: "r_carbon", account_id: "g", quota_pool_id: "antigravity:g:gemini", channel_label: "Antigravity", model: "gemini-4-carbon", family: "gemini", harness: "antigravity", cost_mode: "subscription_quota", tier: "flagship", quota_tier: "abundant", quota_freshness: "unknown", supports_model_selection: true },
       { route_id: "r_grok", account_id: "x", channel_label: "Grok Build", model: "grok-4.7", family: "xai", harness: "grok", cost_mode: "subscription_quota", tier: "balanced", quota_tier: "abundant", quota_freshness: "unknown", supports_model_selection: true },
       { route_id: "r_astra", account_id: "c", channel_label: "Codex Plus", model: "gpt-6.3-astra", family: "openai", harness: "codex", cost_mode: "subscription_quota", tier: "flagship", quota_tier: "standard", quota_freshness: "unknown", supports_model_selection: true },
       { route_id: "r_opus", account_id: "g", channel_label: "Antigravity", model: "claude-opus-5-5", family: "anthropic", harness: "antigravity", cost_mode: "subscription_quota", tier: "flagship", quota_tier: "scarce", quota_freshness: "unknown", supports_model_selection: true },
@@ -1002,6 +1002,33 @@ test("council card keeps concise roster and preserves optional C seat recommenda
   assert.match(quota(route), /82%/);
   assert.doesNotMatch(quota({...route,quota_pool_id:"example:sub:weekly"}), /82%/);
   assert.equal(route.quota_freshness, "unknown");
+
+  // _refreshUsage still updates live [data-seat-quota] badges even if an intermediate render() replaced the original panel
+  const seatBadge = { dataset: { seatQuota: "r_carbon" }, title: "", textContent: "" };
+  const origDocQSA = context.document.querySelectorAll;
+  context.document.querySelectorAll = sel => (sel === "[data-seat-quota]" ? [seatBadge] : (origDocQSA ? origDocQSA.call(context.document, sel) : []));
+  bridge.callTool = async (name, arg) => {
+    assert.equal(name, "hgrid_ui_open_console");
+    assert.equal(arg.refresh_usage_only, true);
+    return {
+      ok: true,
+      subscription_usage: [{
+        account_id: "g",
+        harness: "antigravity",
+        quota_pools: [{
+          quota_pool_id: "antigravity:g:gemini",
+          quota_tier: "abundant",
+          freshness: "fresh",
+          source: "live_probe",
+          remaining_fraction: 0.91,
+        }],
+      }],
+    };
+  };
+  const detachedPanel = { isConnected: false, open: true, querySelector: () => ({ textContent: "" }) };
+  await context.window._refreshUsage({ disabled: false, closest: () => detachedPanel });
+  assert.match(seatBadge.textContent, /91%/);
+  context.document.querySelectorAll = origDocQSA;
 
   // Toggling C on uses the proposed gap-filling route (r_opus) and updates C status banner
   context.window._planSetSkipC(false);
