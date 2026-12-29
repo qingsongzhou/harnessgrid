@@ -140,10 +140,17 @@ def check_card(path: Path) -> None:
             check(usageCalls === 1 && box.textContent.includes("Updated") && box.firstElementChild.open
               && state.data.plan_id === "keep", "refresh retains selection and skips duplicate calls");
             bridge.callTool = async () => ({ok:true,refresh_failed:["codex"],
-              subscription_usage:[{channel_label:"Updated",quota_pools:[]}]});
+              subscription_usage:[{harness:"codex",channel_label:"Updated",quota_pools:[]}]});
             await _refreshUsage(box.querySelector("button"));
-            check(box.textContent.includes("部分渠道刷新失败") && !box.textContent.includes("已检查任务完成后"),
+            check(box.textContent.includes("Updated 刷新失败") && !box.textContent.includes("已检查任务完成后"),
               "partial probe failure is not announced as post-run usage");
+            bridge.callTool = async () => ({ok:true,pending:["other"],refresh_failed:["antigravity"],
+              subscription_usage:[{harness:"antigravity",channel_label:"Updated",quota_pools:[]}]});
+            await _refreshUsage(box.querySelector("button"));
+            const usageStatus = box.querySelector("[role=status]").textContent;
+            check(usageStatus.includes("other 仍在刷新") && usageStatus.includes("Updated 刷新失败")
+              && usageStatus.includes("上次读数") && state.data.plan_id === "keep",
+              "pending updates and failed providers both remain identifiable");
             bridge.callTool = async () => {throw Error("offline")};
             await _refreshUsage(box.querySelector("button"));
             check(box.textContent.includes("已保留") && box.textContent.includes("Updated"), "failed refresh");

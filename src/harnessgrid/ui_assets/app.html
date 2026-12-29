@@ -2518,10 +2518,21 @@
         template.innerHTML = usagePanel(owner.subscription_usage);
         const next = template.content.firstElementChild;
         next.open = panel.open;
-        next.querySelector("[role=status]").textContent = result.pending?.length
-          ? localText("部分渠道仍在刷新，请稍后重试。","Some updates are pending. Check again shortly.")
-          : result.refresh_failed?.length
-          ? localText("部分渠道刷新失败，已保留上次读数。","Some updates failed. Showing previous readings where available.")
+        const names = keys => [...new Set(keys.map(key => {
+          const account = owner.subscription_usage.find(a => a.harness === key);
+          return account?.channel_label ? _channelShort(account) : key;
+        }))].join(localText("、", ", "));
+        const notices = [];
+        if (result.pending?.length) {
+          const channels = names(result.pending);
+          notices.push(localText(`${channels} 仍在刷新，请稍后再查看。`, `${channels} still updating. Check again shortly.`));
+        }
+        if (result.refresh_failed?.length) {
+          const channels = names(result.refresh_failed);
+          notices.push(localText(`${channels} 刷新失败，已保留上次读数，请核对采集时间。`,
+            `Update failed for ${channels}. Check the timestamps of previous readings.`));
+        }
+        next.querySelector("[role=status]").textContent = notices.length ? notices.join(" ")
           : !owner.subscription_usage.some(a => a.quota_pools?.some(p => p.source === "live_probe"))
           ? localText("暂无实时用量，请核对各渠道的采集时间。","Live usage unavailable. Check each channel's timestamp.")
           : owner.status === "completed" ? localText("已检查任务完成后的余量。","Post-run usage checked.")

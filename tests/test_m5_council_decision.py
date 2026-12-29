@@ -159,12 +159,34 @@ class TestCouncilDecision(IsolatedEnvTestCase):
             self.assertEqual(calls.count("analyst_b"), 1)
             self.assertEqual(calls.count("analyst_c"), 1)
 
+    def test_brief_fact_comparisons_keep_product_and_evidence_tasks_distinct(self):
+        from harnessgrid.workflow.council_taxonomy import analyze_council_task
+
+        for goal in ("用3句话对比 Python unittest 和 pytest 的主要差异。",
+                     "用两句话说说集合与列表的对比。", "Compare a list and a tuple in 3 sentences."):
+            with self.subTest(goal=goal):
+                task = analyze_council_task(goal)
+                self.assertEqual((task.primary_category, task.primary_label_zh, task.final_level),
+                                 ("fact_verification", "简短知识对比", "L1"))
+                self.assertEqual(task.category_weights, {"fact_verification": 1.0})
+                self.assertIn("知识对比", task.single_route_hint)
+                self.assertNotIn("成本", "".join(task.analyst_focus_zh + task.adjudicator_checks_zh))
+        for goal in ("用3句话对比两款产品", "用两句话对比 A 和 B 的适用场景", "Compare two products in 3 sentences"):
+            self.assertEqual(analyze_council_task(goal).primary_category, "product_comparison")
+        self.assertNotEqual(analyze_council_task("用3句话对比甲和乙", provided_inputs={"has_text": True})
+                            .primary_label_zh, "简短知识对比")
+        self.assertNotEqual(analyze_council_task("用3句话对比两个项目源码").primary_label_zh, "简短知识对比")
+        self.assertNotEqual(analyze_council_task("用3句话分析可读性").primary_label_zh, "简短知识对比")
+
     def test_brief_council_uses_empty_directories_and_preserves_audit(self):
         from harnessgrid.harnesses.generic_cli import council_web_tools
         from harnessgrid.workflow.council_taxonomy import analyze_council_task, brief_comparison
 
         goal = "请用2席并行决策（只读，禁止修改文件、禁止执行命令），用3句话对比 Python unittest 和 pytest 的主要差异。"
-        self.assertEqual(analyze_council_task(goal).final_level, "L1")
+        analysis = analyze_council_task(goal, explicit_council_requested=True)
+        self.assertEqual(analysis.final_level, "L1")
+        self.assertEqual(analysis.primary_label_zh, "简短知识对比")
+        self.assertIsNone(analysis.single_route_hint)
         for detail in ("根据本项目源码", "请提供最新版本的引用", "上线前安全评估", "选型推荐"):
             self.assertFalse(brief_comparison(goal + detail))
         self.assertFalse(brief_comparison(goal.replace("3句", "13句")))

@@ -11,7 +11,7 @@ Key invariants:
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Mapping, Sequence
 
 COUNCIL_TAXONOMY_VERSION = "council_taxonomy.v2"
@@ -111,6 +111,8 @@ COUNCIL_TASK_CATEGORIES: Mapping[str, TaskCategorySpec] = {
 }
 
 # --- Domain signal rules (independent of prompt length or generic "决策" keyword) ---
+_PAIR_COMPARISON_RE = re.compile(r"(?:与|和|\bvs\.?\b|\bversus\b).{1,36}(?:比较|对比|异同|优劣|适用|差别|定位|选型)", re.I)
+_PRODUCT_CONTEXT_RE = re.compile(r"产品|竞品|商业|品牌|套餐|市场定位|\b(?:products?|competitors?|brands?|pricing)\b", re.I)
 _CATEGORY_SIGNALS: dict[str, tuple[tuple[re.Pattern[str], float, str], ...]] = {
     "fact_verification": (
         (re.compile(r"更新日志|变更日志|发版说明|发行说明|changelog|release\s+notes?", re.I), 2.6, "更新日志/版本记录"),
@@ -120,7 +122,7 @@ _CATEGORY_SIGNALS: dict[str, tuple[tuple[re.Pattern[str], float, str], ...]] = {
     ),
     "product_comparison": (
         (re.compile(r"适用情境|适用场景|定位对比|竞品|选型对比|产品对比|功能边界|用户路径|替代方案|competitor|use[- ]?cases?|positioning|product\s+comparison", re.I), 2.5, "产品场景与边界对比"),
-        (re.compile(r"(?:与|和|\bvs\.?\b|\bversus\b).{1,36}(?:比较|对比|异同|优劣|适用|差别|定位|选型)", re.I), 2.0, "双对象/多对象适用性比较"),
+        (_PAIR_COMPARISON_RE, 2.0, "双对象/多对象适用性比较"),
         (re.compile(r"成本归一|商业模式|套餐对比|工作流对比|成本边界|pricing|workflow\s+comparison|cost\s+boundary", re.I), 1.6, "工作流或成本口径对比"),
     ),
     "source_architecture": (
@@ -420,6 +422,11 @@ def analyze_council_task(
         "两个项目源码", text, flags=re.I,
     )
     inputs = dict(provided_inputs or {})
+    brief = not inputs and brief_comparison(goal)
+    general_comparison = (
+        brief and not _PRODUCT_CONTEXT_RE.search(text)
+        and bool(re.search(r"对比|比较|异同|差异|优劣|\b(?:compare|comparison|trade[- ]?offs?)\b", text, re.I))
+    )
 
     # 1. Score the 7 task categories using structural domain signals
     cat_scores: dict[str, float] = {}
@@ -434,6 +441,9 @@ def analyze_council_task(
         score = 0.0
         hits: list[str] = []
         for regex, weight, label in patterns:
+            # A pair of objects alone gives no product context for a short knowledge question.
+            if general_comparison and regex is _PAIR_COMPARISON_RE:
+                continue
             if regex.search(text):
                 score += weight
                 hits.append(label)
@@ -441,10 +451,15 @@ def analyze_council_task(
             cat_scores[cat_id] = round(score, 3)
             cat_hits[cat_id] = hits
 
+    brief_facts = False
     if not cat_scores:
         if _LITERAL_EXTRACT_OR_CHECK_RE.search(text):
             primary_cat = "fact_verification"
             cat_hits[primary_cat] = ["基础原文核对"]
+        elif general_comparison:
+            brief_facts = True
+            primary_cat = "fact_verification"
+            cat_hits[primary_cat] = ["无外部材料的简短知识对比"]
         else:
             primary_cat = "product_comparison"
             cat_hits[primary_cat] = ["通用多视角评估对比"]
@@ -496,7 +511,7 @@ def analyze_council_task(
     ):
         e_score = 2
         e_reasons.append("跨源码/文档/截图规范/运行记录或跨系统多源证据 (E=2)")
-    elif brief_comparison(goal) and not provided_inputs:
+    elif brief:
         e_score = 0
         e_reasons.append("简短常识对比，无外部材料 (E=0)")
     elif _SINGLE_GIVEN_MATERIAL_RE.search(text) and not _MULTI_HOMOGENEOUS_MATERIAL_RE.search(text):
@@ -623,15 +638,23 @@ def analyze_council_task(
     ):
         missing_evidence.append("需核对两份统计表的样本分母、过滤条件与分位数算法定义；若分母不可核对须明确缺口")
 
+    primary_spec = COUNCIL_TASK_CATEGORIES[primary_cat]
+    if brief_facts:
+        primary_spec = replace(
+            primary_spec, label_zh="简短知识对比",
+            analyst_focus_zh="按相同维度说明关键差异，遵守句数限制",
+            adjudicator_checks_zh="核对差异是否准确、适用条件是否清楚、是否符合指定句数",
+            observable_metrics_zh=("事实准确性", "句数符合度"),
+        )
     single_route_hint: str | None = None
     if final_level == "L1" and not explicit_council_requested:
-        single_route_hint = "当前为 L1 简单原文核对，若无需多模型交叉复核可改用单路核对（不会自动更改已选议会模式）。"
+        single_route_hint = f"当前为 L1 {primary_spec.label_zh}，若无需多模型交叉复核可改用单路核对（不会自动更改已选议会模式）。"
 
     adj_checks: list[str] = []
     ana_focus: list[str] = []
     obs_metrics: list[str] = []
     for cid in active_cats:
-        spec = COUNCIL_TASK_CATEGORIES[cid]
+        spec = primary_spec if cid == primary_cat else COUNCIL_TASK_CATEGORIES[cid]
         if spec.adjudicator_checks_zh not in adj_checks:
             adj_checks.append(spec.adjudicator_checks_zh)
         if spec.analyst_focus_zh not in ana_focus:
@@ -643,7 +666,7 @@ def analyze_council_task(
     return CouncilTaskAnalysis(
         taxonomy_version=COUNCIL_TAXONOMY_VERSION,
         primary_category=primary_cat,
-        primary_label_zh=COUNCIL_TASK_CATEGORIES[primary_cat].label_zh,
+        primary_label_zh=primary_spec.label_zh,
         secondary_categories=secondaries,
         category_weights=weights,
         category_matched_signals={cid: tuple(cat_hits.get(cid, ())) for cid in active_cats},
