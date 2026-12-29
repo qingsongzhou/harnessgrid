@@ -117,6 +117,30 @@ def check_card(path: Path) -> None:
         page.set_viewport_size({"width": 360, "height": 420})
         page.evaluate("""async () => {
           const check = (ok, msg) => { if (!ok) throw Error(msg); };
+          {
+            const original = bridge.callTool;
+            state.lang = "zh";
+            state.data = {plan_id:"keep", subscription_usage:[{channel_label:"First",quota_pools:[]}]};
+            const box = document.createElement("div");
+            box.innerHTML = usagePanel(state.data.subscription_usage);
+            document.body.prepend(box);
+            box.firstElementChild.open = true;
+            let usageCalls = 0;
+            bridge.callTool = async (name, args) => {
+              check(name === "hgrid_ui_open_console" && args.refresh_usage_only,"usage-only call");
+              usageCalls++;
+              return {ok:true, subscription_usage:[{channel_label:"Updated",quota_pools:[]}]};
+            };
+            const button = box.querySelector("button");
+            await Promise.all([_refreshUsage(button),_refreshUsage(button)]);
+            check(usageCalls === 1 && box.textContent.includes("Updated") && box.firstElementChild.open
+              && state.data.plan_id === "keep", "refresh retains selection and skips duplicate calls");
+            bridge.callTool = async () => {throw Error("offline")};
+            await _refreshUsage(box.querySelector("button"));
+            check(box.textContent.includes("已保留") && box.textContent.includes("Updated"), "failed refresh");
+            box.remove();
+            bridge.callTool = original;
+          }
           const seats = ["analyst_a", "analyst_b", "decision"].map(stage_id =>
             ({stage_id, state: "pending"}));
           const progress = {seats, completed_reviews: 0, total_reviews: 2, models: {}};

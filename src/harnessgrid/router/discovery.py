@@ -766,6 +766,7 @@ def evaluate_quota_snapshot(
     exhausted = False
     degrade_reason: str | None = None
 
+    latest_reading = None
     if prior_exhausted:
         observed = _parse_iso_utc(obs_iso)
         last = _parse_iso_utc(prior.get("observed_at"))
@@ -778,7 +779,15 @@ def evaluate_quota_snapshot(
                 or (last and observed <= last)
                 or (prior_reset_dt and observed < prior_reset_dt and rem > 0)
                 or (incomplete and rem > 0)):
+            if observed and (not last or observed > last) and rem is not None and rem > 0:
+                latest_reading = {
+                    "remaining_fraction": rem, "observed_at": obs_iso, "freshness": freshness,
+                    "windows": windows, "reset_time": reset_at,
+                    "hold_reason": "awaiting_reset" if prior_reset_dt and observed < prior_reset_dt
+                    else "unconfirmed_recovery",
+                }
             rem, reset_at, obs_iso, windows = 0.0, prior_reset, prior.get("observed_at"), previous
+            freshness, _ = compute_quota_freshness(obs_iso, now_dt=ref)
         elif rem == 0:
             counts = Counter(w["window"] for w in windows)
             still_zero = {w["window"] for w in windows if w["remaining_fraction"] == 0}
@@ -863,6 +872,7 @@ def evaluate_quota_snapshot(
         hysteresis_state=hyst_state,
         degrade_reason=degrade_reason,
         windows_json=json.dumps(windows, ensure_ascii=False) if windows else "[]",
+        latest_reading=latest_reading,
     )
 
 
@@ -1432,6 +1442,8 @@ def sync_discovered_routes(
                 "degrade_reason": row_tuple[7],
                 "updated_at": row_tuple[8],
                 "windows_json": row_tuple[9],
+                **({"latest_reading": snapshots[row_tuple[0]].latest_reading}
+                   if snapshots[row_tuple[0]].latest_reading else {}),
             }
         merged_cooldowns = dict(snap_before["cooldowns"])
         for cd_row in pool_cooldown_rows:

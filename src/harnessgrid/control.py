@@ -542,6 +542,7 @@ class ControlService:
                 "source": route.quota_source,
                 "observed_at": pool.get("observed_at") or route.quota_observed_at,
                 "reset_time": pool.get("reset_at") or route.quota_reset_at,
+                **({"latest_reading": pool["latest_reading"]} if pool.get("latest_reading") else {}),
                 "windows": windows,
             })
         return list(accounts.values())

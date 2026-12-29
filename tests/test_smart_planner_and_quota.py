@@ -120,6 +120,20 @@ class SmartPlannerAndQuotaTests(IsolatedEnvTestCase):
             self.assertFalse(db.list_quota_pool_states())
             self.assertEqual(selector._is_eligible(primary), (False, "quota_exhausted"))
 
+    def test_historical_hold_does_not_mislabel_the_new_reading(self):
+        now = datetime.now(timezone.utc)
+        snap = evaluate_quota_snapshot(
+            quota_pool_id="shared", static_tier=QuotaTier.STANDARD, static_source="static_rule",
+            cost_mode=CostMode.SUBSCRIPTION_QUOTA, now_dt=now,
+            prior_pool_state={"exhausted": True, "observed_at": (now - timedelta(days=1)).isoformat(),
+                              "reset_at": (now + timedelta(hours=1)).isoformat()},
+            live_bucket={"observed_at": now.isoformat(), "min_remaining": .88})
+        self.assertTrue(snap.exhausted)
+        self.assertEqual(snap.freshness, "unknown")
+        self.assertEqual(snap.latest_reading["remaining_fraction"], .88)
+        self.assertEqual(snap.latest_reading["hold_reason"], "awaiting_reset")
+        self.assertEqual(snap.latest_reading["freshness"], "fresh")
+
     def test_partial_unnamed_windows_cannot_clear_exhaustion(self):
         now = datetime.now(timezone.utc)
         for key in ("—", "daily"):

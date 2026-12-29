@@ -75,6 +75,8 @@ class QuotaSnapshot:
     hysteresis_state: str = HysteresisState.NORMAL.value
     degrade_reason: str | None = None
     windows_json: str = "[]"
+    # Display only. Never persist a conflicting positive reading as routing capacity.
+    latest_reading: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {

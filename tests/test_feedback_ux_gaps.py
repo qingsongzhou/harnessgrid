@@ -141,6 +141,15 @@ auto_discover_harnesses = false
         self.assertEqual(result["status"], "failed")
         self.assertEqual(result["blocker"]["code"], "stage_timeout")
 
+    def test_usage_refresh_does_not_recompute_the_plan(self):
+        control = self.server.control
+        with patch.object(control, "get_usage", return_value={"ok": True}) as refresh, \
+             patch.object(control, "recompute_plan") as recompute:
+            result = self.server._call_tool("hgrid_ui_open_console", {"refresh_usage_only": True})
+            self.assertTrue(result["ok"])
+            refresh.assert_called_once_with(refresh=True)
+            recompute.assert_not_called()
+
     def test_follow_detaches_without_interrupting_the_worker(self):
         self.create_task("tsk_detach", "code_strict", "running")
         with patch("harnessgrid.cli.time.sleep", side_effect=KeyboardInterrupt):

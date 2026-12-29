@@ -170,8 +170,15 @@ def _print_usage(report: dict) -> None:
             print("  Usage unknown")
         for pool in account["quota_pools"]:
             status = "exhausted" if pool["exhausted"] else "left " + percent(pool["remaining_fraction"])
+            latest = pool.get("latest_reading")
+            if latest:
+                status = "excluded | " + latest["hold_reason"] + " | prior reset " + (pool.get("reset_time") or "unknown")
             print(f"  {pool['pool']} | {status} | {pool['freshness']} | {pool['source']} | "
                   f"observed {pool['observed_at'] or 'unknown'}")
+            if latest:
+                pool = latest
+                print(f"    latest reading {percent(latest['remaining_fraction'])} left | "
+                      f"{latest['freshness']} | observed {latest['observed_at']}")
             for w in pool["windows"] or [pool]:
                 left = w.get("remaining_fraction")
                 fields = [w.get("window") or "limit", "used " + percent(1 - left if left is not None else None),
@@ -435,6 +442,8 @@ def _dispatch(args, progress=None) -> int:
 
     if args.command == "usage":
         ctl = ControlService(cfg, db, config_path=Path(args.config) if args.config else None)
+        if args.refresh and not args.json:
+            print("Refreshing local subscription usage…", file=sys.stderr, flush=True)
         report = ctl.get_usage(refresh=args.refresh)
         if args.json:
             print(json.dumps(report, ensure_ascii=False, indent=2))

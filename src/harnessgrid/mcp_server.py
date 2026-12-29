@@ -202,6 +202,7 @@ UI_TOOLS_MANIFEST: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {"tab": {"type": "string", "enum": ["rosters", "pool"]},
+                           "refresh_usage_only": {"type": "boolean"},
                            "refresh_plan_id": {"type": "string"},
                            "recompute_plan_id": {"type": "string"},
                            "workflow_mode": {"type": "string", "enum": ["council", "relay", "custom"]},
@@ -1066,6 +1067,8 @@ class HarnessGridMCPServer:
 
         # --- UI / App-only tools (guarded by ui_enabled or explicit call) ---
         if name == "hgrid_ui_open_console":
+            if arguments.get("refresh_usage_only") is True:
+                return self.control.get_usage(refresh=True)
             if arguments.get("recompute_plan_id"):
                 return self.control.recompute_plan(
                     str(arguments["recompute_plan_id"]),

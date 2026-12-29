@@ -2332,6 +2332,19 @@
     }
     function quotaLines(pool) {
       const L=localText;
+      if (pool.latest_reading) {
+        const latest = pool.latest_reading, reset = Date.parse(pool.reset_time);
+        const reason = latest.hold_reason === "awaiting_reset"
+          ? L("已排除，等待历史额度重置","Excluded until the previous limit resets")
+          : L("已排除，等待所有窗口确认恢复","Excluded until all windows confirm recovery");
+        const stamp = Date.parse(latest.observed_at);
+        return [
+          reason + (Number.isFinite(reset) ? " · " + new Date(reset).toLocaleString() : ""),
+          [L("最新读数，剩余 ","Last reading, left ") + quotaPercent(latest.remaining_fraction),
+           Number.isFinite(stamp) && new Date(stamp).toLocaleString()].filter(Boolean).join(" · "),
+          ...quotaLines(latest)
+        ];
+      }
       return (pool.windows?.length ? pool.windows : [pool]).map(w => {
         const reset=Date.parse(w.reset_time), f=w.remaining_fraction;
         const fields=[w.window, L("已用 ","Used ")+quotaPercent(Number.isFinite(f)?1-f:null),
@@ -2344,22 +2357,51 @@
         return fields.filter(Boolean).join(" · ");
       });
     }
+    window._refreshUsage = async button => {
+      const owner = state.data;
+      if (!owner || button.disabled) return;
+      const current = button.closest(".usage-panel");
+      const message = current.querySelector("[role=status]");
+      button.disabled = true;
+      message.textContent = localText("正在检查各渠道用量…","Checking subscription usage…");
+      try {
+        const result = await bridge.callTool("hgrid_ui_open_console", {refresh_usage_only:true});
+        if (state.data !== owner) return;
+        if (!result?.ok || !result.subscription_usage?.length) throw Error("no_usage");
+        owner.subscription_usage = result.subscription_usage;
+        if (!current.isConnected) return;
+        const template = document.createElement("template");
+        template.innerHTML = usagePanel(owner.subscription_usage);
+        const next = template.content.firstElementChild;
+        next.open = current.open;
+        next.querySelector("[role=status]").textContent = result.pending?.length
+          ? localText("部分渠道仍在刷新，请稍后重试。","Some updates are pending. Check again shortly.")
+          : localText("已检查用量，当前选席未变。","Usage checked. Your selection is unchanged.");
+        current.replaceWith(next);
+      } catch {
+        message.textContent = localText("刷新失败，已保留上次读数。","Refresh failed. Showing previous readings.");
+      } finally {
+        button.disabled = false;
+      }
+    };
     function usagePanel(accounts) {
       if (!Array.isArray(accounts) || !accounts.length) return "";
       const L=localText, empty=accounts.flatMap(a=>a.quota_pools || []).filter(p=>p.exhausted).length;
       const summary=L("订阅用量","Subscription usage")+" · "+accounts.length+L(" 个渠道"," channels")
-        +(empty?" · "+empty+L(" 个池已用尽，已排除"," exhausted pools excluded"):"");
+        +(empty?" · "+empty+L(" 个额度池已排除"," pools excluded"):"");
       return `<details class="usage-panel"><summary>${esc(summary)}</summary>${accounts.map(a=>{
         const rows=(a.quota_pools || []).map(p=>{
           const f=p.remaining_fraction, stamp=Date.parse(p.observed_at);
           const freshness=p.freshness==="fresh"?L("新鲜","fresh"):p.freshness==="stale"?L("偏旧","stale"):L("未知","unknown");
-          const meta=[p.pool,p.exhausted?L("已用尽，已排除","Exhausted, excluded"):L("剩余 ","Left ")+quotaPercent(f),
+          const meta=[p.pool,p.latest_reading?L("历史额度用尽","Previous limit exhausted"):p.exhausted?L("已用尽，已排除","Exhausted, excluded"):L("剩余 ","Left ")+quotaPercent(f),
             freshness,Number.isFinite(stamp)&&new Date(stamp).toLocaleString()].filter(Boolean).join(" · ");
           const bar=Number.isFinite(f)?`<progress aria-label="${esc(L("剩余","Remaining"))}" max="1" value="${f}"></progress>`:"";
           return `<div ${p.exhausted?"data-empty":""}>${bar}${esc(meta)}${quotaLines(p).map(line=>`<div>${esc(line)}</div>`).join("")}</div>`;
         }).join("");
         return `<section><b>${esc(a.channel_label)}${a.enabled===false?L("（已停用）"," (disabled)"):""}</b>${rows||L(" · 用量未知"," · Unknown usage")}</section>`;
-      }).join("")}<small>${L("只展示渠道提供的额度。未知余量不代表零。","Only reported limits are shown. Unknown usage does not imply exhaustion.")}</small></details>`;
+      }).join("")}<small>${L("只展示渠道提供的额度。未知余量不代表零。","Only reported limits are shown. Unknown usage does not imply exhaustion.")}</small>
+        <div><button type="button" class="btn-tertiary" onclick="window._refreshUsage(this)">${L("刷新用量","Refresh usage")}</button>
+        <span role="status"></span></div></details>`;
     }
     function quotaMeter(account) {
       if (account.kind === "metered_api") return "";
@@ -2372,7 +2414,8 @@
         [pools.length > 1 && p.pool, p.freshness, line].filter(Boolean).join(" · ")));
       if (account.harness === "antigravity" && pools.some(p => ["gemini","third_party"].includes(p.pool))) {
         const rows = ["gemini","third_party"].map(key => {
-          const f = pools.find(p => p.pool === key)?.remaining_fraction;
+          const entry = pools.find(p => p.pool === key);
+          const f = entry?.latest_reading?.remaining_fraction ?? entry?.remaining_fraction;
           const tint = !Number.isFinite(f) ? "--text-muted" : f === 0 ? "--dot-red" : f < .2 ? "--dot-amber" : "--dot-green";
           return `<span class="pool-line" style="--qc:var(${tint})">${key==="gemini"?"Gemini":localText("第三方","Other")}<span class="qbar"><i style="width:${(f??0)*100}%"></i></span><b>${esc(percent(f))}</b></span>`;
         });
