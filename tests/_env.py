@@ -7,6 +7,7 @@ import sys
 import unittest
 from pathlib import Path
 from typing import Iterable, Mapping
+from unittest.mock import patch
 
 _REPO_SRC = str(Path(__file__).resolve().parents[1] / "src")
 if sys.path[:1] != [_REPO_SRC]:
@@ -44,6 +45,10 @@ class IsolatedEnvTestCase(unittest.TestCase):
             os.environ.update(saved)
 
         self.addCleanup(_restore)
+        # A fake route or a local binary on PATH must not query a real subscription.
+        # Leave scheduling and injected probe functions available for quota tests.
+        self.enterContext(patch("harnessgrid.router.discovery._subscription_probe", return_value=None))
+        self.enterContext(patch("harnessgrid.router.discovery.AsyncQuotaProbeManager._default_agy_probe", return_value=None))
 
     def join_mock_worker(self, server, task_id):
         # A terminal status may precede the last event and SQLite cleanup.

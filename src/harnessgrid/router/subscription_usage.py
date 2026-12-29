@@ -3,7 +3,9 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
+import sys
 import threading
 import time
 from datetime import datetime, timezone
@@ -68,6 +70,26 @@ def grok_windows(screen):
 
 
 def read_grok(timeout):
+    """A daemon thread may disappear before its finally block can close the dashboard."""
+    if timeout <= 0:
+        return []
+    # A short-lived independent owner watches this process, including abrupt host
+    # exits. Never send the dashboard transcript across the process boundary.
+    cmd = [sys.executable, "-I", "-S", str(Path(__file__).resolve()), str(os.getpid()), str(timeout)]
+    with subprocess.Popen(cmd, cwd=Path.home(), start_new_session=True, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as owner:
+        try:
+            data, _ = owner.communicate(timeout=timeout + 2)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(owner.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            return []
+        return json.loads(data) if owner.returncode == 0 and data else []
+
+
+def _read_grok_dashboard(parent_pid, timeout):
     # Shell-only Grok installations expose plan usage exclusively through /usage.
     import fcntl
     import pty
@@ -75,16 +97,18 @@ def read_grok(timeout):
     import struct
     import termios
 
+    if os.getppid() != parent_pid:
+        return []
     master, slave = pty.openpty()
     try:
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 45, 130, 0, 0))
-        with subprocess.Popen(["grok", "dashboard"], cwd=Path.home(), start_new_session=True,
+        with subprocess.Popen(["grok", "dashboard"], cwd=Path.home(),
                               stdin=slave, stdout=slave, stderr=slave) as proc:
             try:
                 deadline = time.monotonic() + timeout
                 phase = 0
                 buf = b""
-                while time.monotonic() < deadline and proc.poll() is None:
+                while os.getppid() == parent_pid and time.monotonic() < deadline and proc.poll() is None:
                     if not select.select([master], [], [], .15)[0]:
                         continue
                     buf = (buf + os.read(master, 16384))[-131072:]
@@ -106,3 +130,7 @@ def read_grok(timeout):
     finally:
         os.close(master)
         os.close(slave)
+
+
+if __name__ == "__main__":
+    print(json.dumps(_read_grok_dashboard(int(sys.argv[1]), float(sys.argv[2]))))

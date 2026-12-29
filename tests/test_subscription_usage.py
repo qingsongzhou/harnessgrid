@@ -1,4 +1,8 @@
+import os
+import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -72,6 +76,64 @@ class SubscriptionUsageTests(unittest.TestCase):
         screen = "Weekly limit (SuperGrok)││████░░32%││Resets: December 29, 21:37"
         self.assertEqual(grok_windows(screen)[0]["remaining_fraction"], .68)
         self.assertEqual(grok_windows(screen.replace("32%", "100%"))[0]["remaining_fraction"], 0)
+
+    @unittest.skipUnless(os.name == "posix", "Grok uses a POSIX pseudo-terminal")
+    def test_dashboard_lifetime_and_usage_only(self):
+        from harnessgrid.router.subscription_usage import read_grok
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            marker = root / "pid"
+            # Limit PATH to this fixture. Never start the user's real dashboard.
+            exe = root / "grok"
+            exe.write_text('#!/bin/sh\nexec "$TEST_PYTHON" "$0.py" "$@"\n')
+            exe.chmod(0o700)
+            (root / "grok.py").write_text(
+                "import os, sys, time, tty\n"
+                "assert sys.argv[1:] == ['dashboard']\n"
+                "tty.setraw(0)\n"
+                "with open(os.environ['PID_MARKER'], 'w') as f: f.write(str(os.getpid()))\n"
+                "if os.environ.get('STALL'): time.sleep(15)\n"
+                "print('shortcuts prompt', flush=True)\n"
+                "assert os.read(0, 6) == b'/usage'\n"
+                "print('/usage View usage', flush=True)\n"
+                "assert os.read(0, 1) == b'\\r'\n"
+                "print('Weekly limit 32% Resets: December 29, 21:37', flush=True)\n"
+                "time.sleep(15)\n"
+            )
+
+            def exited():
+                try:
+                    os.kill(int(marker.read_text()), 0)
+                except ProcessLookupError:
+                    return True
+                return False
+
+            env = dict(PATH=tmp, TEST_PYTHON=sys.executable, PID_MARKER=str(marker), STALL="",
+                       PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"))
+            with patch.dict(os.environ, env):
+                self.assertEqual(read_grok(4)[0]["remaining_fraction"], .68)
+                self.assertTrue(exited())
+                os.environ["STALL"] = "yes"
+                marker.unlink()
+                self.assertEqual(read_grok(0.6), [])
+                self.assertTrue(exited())
+                marker.unlink()
+                command = "from harnessgrid.router.subscription_usage import read_grok; read_grok(12)"
+                with subprocess.Popen([sys.executable, "-c", command]) as host:
+                    try:
+                        deadline = time.monotonic() + 4
+                        while time.monotonic() < deadline:
+                            if marker.is_file() and marker.read_text().isdigit():
+                                break
+                            time.sleep(.02)
+                        self.assertTrue(marker.is_file() and marker.read_text().isdigit())
+                    finally:
+                        host.kill()
+                deadline = time.monotonic() + 3
+                while not exited() and time.monotonic() < deadline:
+                    time.sleep(.02)
+                self.assertTrue(exited(), "dashboard survived abrupt host exit")
 
     def test_parallel_refresh(self):
         manager = AsyncQuotaProbeManager()
