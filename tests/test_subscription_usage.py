@@ -8,6 +8,20 @@ from harnessgrid.router.subscription_usage import codex_windows, grok_windows
 
 
 class SubscriptionUsageTests(unittest.TestCase):
+    def test_conflicting_quota_uses_most_restrictive_signal(self):
+        from harnessgrid.router.discovery import normalize_quota_windows
+
+        rows = normalize_quota_windows([
+            {"total_tokens": 100, "used_tokens": 100, "remaining_tokens": 100},
+            {"total_tokens": 100, "used_tokens": 101},
+            {"total_tokens": 0, "remaining_fraction": 1},
+            {"total_tokens": 100, "used_tokens": 10, "remaining_tokens": 1},
+            {"total_tokens": 100, "used_tokens": 50, "remaining_fraction": .03},
+        ])
+        self.assertEqual([r["remaining_fraction"] for r in rows], [0, 0, 0, .01, .03])
+        self.assertEqual([r["remaining_tokens"] for r in rows], [0, 0, 0, 1, 50])
+        self.assertEqual(rows[1]["used_tokens"], 101)
+
     def test_cli_usage_is_cache_only_by_default(self):
         import io
         import json

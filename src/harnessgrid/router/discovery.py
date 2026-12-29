@@ -174,8 +174,10 @@ def normalize_quota_windows(items: Any) -> list[dict[str, Any]]:
 
         tokens, used, total = count("remaining_tokens"), count("used_tokens"), count("total_tokens")
         # Only infer counts from exact token limits, never from rounded percentages.
-        if total and tokens is None and used is not None and used <= total:
-            tokens = total - used
+        # A lagging "remaining" field must never reopen a fully used pool.
+        if total is not None and (used is not None or total == 0):
+            available = max(0, total - (used or 0))
+            tokens = available if tokens is None else min(tokens, available)
         if total and used is None and tokens is not None and tokens <= total:
             used = total - tokens
         left = _fraction(item.get("remaining_fraction"))

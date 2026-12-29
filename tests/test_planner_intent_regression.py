@@ -162,6 +162,34 @@ REVIEW_CASES = {
 
 
 class IntentRegressionTests(unittest.TestCase):
+    def test_review_language_scope_and_operational_risk(self):
+        cases = {
+            "council": [
+                "请判断是否有必要改造缓存，先别动现有实现",
+                "How would you fix this bug? Leave the repository untouched.",
+                "Audit our retry handler. Suggest a patch but do not apply it.",
+                "只要设计文档，不允许提交代码，怎样实现多租户隔离？",
+                "Should we fix the typo? Review only.",
+            ],
+            "fast_impl": [
+                "只把登录按钮上的“提交”换成“下一步”",
+                "Correct the typo in CONTRIBUTING.md",
+                "把 README 标题里的拼写改正",
+                "Rename one local variable in parser.py",
+            ],
+            "arch_impl": [
+                "修复线上用户数据重复写入并无损迁移现有数据，确保可回滚",
+                "Fix production payments, backfill the transaction ledger and ensure idempotency",
+                "修复拼写并回填历史数据",
+            ],
+        }
+        for profile, goals in cases.items():
+            for goal in goals:
+                with self.subTest(goal=goal):
+                    plan = plan_workflow(goal)
+                    self.assertEqual(plan["profile"], profile)
+                    self.assertEqual(workflow_options({"goal": goal})["workflow_mode"], plan["mode"])
+
     def test_review_cases_through_planner_and_mcp(self):
         for profile, goals in REVIEW_CASES.items():
             for goal in goals:

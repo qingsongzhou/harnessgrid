@@ -36,8 +36,11 @@ _READ_ONLY_NOUN_RE = re.compile(
 )
 
 _READ_ONLY_CONSTRAINT_RE = re.compile(
+    r"只(?:要|需|给出)(?:一份)?(?:设计文档|方案|思路|建议)|(?:不允许|禁止)(?:修改|编写|改动)(?:代码|文件)|"
     r"(?:不要|先别|暂不)(?:直接)?(?:动手|动代码|改动|执行|修复)|"
-    r"\b(?:without|do\s+not|don['’]?t)\s+(?:edit\w*|implement\w*|chang\w*|writ\w*)\b|"
+    r"(?:先别|不要|暂不|别|勿)动(?:现有|任何)?(?:实现|文件|仓库|代码|源码|项目)|"
+    r"\b(?:without|do\s+not|don['’]?t)\s+(?:edit\w*|implement\w*|chang\w*|writ\w*|apply\w*|touch\w*)\b|"
+    r"\b(?:leave|keep)\s+(?:the\s+)?(?:repo(?:sitory)?|project|files?|code(?:base)?|workspace)\s+(?:untouched|unchanged|as[- ]is)\b|"
     r"(?:不要|禁止|暂不|先不|别)(?:实现|开发|执行|重构|写入)|不动源码|只给方案|再决定是否|仅给出.{0,24}(?:建议|思路|方案)|"
     r"只读|仅读|不要修改(?:任何)?(?:代码|文件|仓库)?|不修改(?:任何)?(?:代码|文件)?|不改(?:任何)?(?:代码|文件)"
     r"|不要改(?:代码|文件)|禁止修改|禁止写入|不要写(?:代码|文件)|勿改代码|只做(?:评估|评审|分析|调研|诊断)"
@@ -69,11 +72,14 @@ _EVAL_THEN_IMPL_RE = re.compile(
 
 # --- 2. Deliverable & execution action signals ---
 _UNCERTAIN_FIX_PHRASE_RE = re.compile(
-    r"是否(?:需要)?(?:修复|修改|改动|重构)|先(?:查|看|排查|诊断)(?:一下)?原因",
+    r"是否(?:需要|有必要|应该|值得)?(?:修复|修改|改动|重构|改造|迁移)|先(?:查|看|排查|诊断)(?:一下)?原因",
     re.IGNORECASE,
 )
 
 _WRITE_ACTION_RE = re.compile(
+    r"(?:把|将).{1,36}(?:改正|修正|纠正)|\brename\s+(?:(?:one|a|the|local|single)\s+)*(?:variables?|fields?|functions?|methods?)\b|"
+    r"(?:把|将).{1,40}?(?:换|改|替换)(?:为|成|到)|"
+    r"\b(?:correct|remove|change|replace|edit)\s+(?:(?:the|a|an)\s+)?(?:typos?|spelling|text|labels?|wording|copy)\b|"
     r"^(?:请)?(?:仅|只|直接)?(?:修改|更新|调整)(?!建议|方案|意见|记录)|"
     r"^(?:请)?(?:改正|修正|修改版本|搭建|补.{0,6}单测|把.{1,24}改[为到成])|"
     r"(?:^|[^不勿禁别未])(?:修复|修\s*bug|改\s*bug|解决.{0,8}(?:bug|报错|异常|崩溃|超时|死锁|问题)|实现|开发|编写|新增|添加|补充|构建|重构|改造|迁移|接入|落地|集成|补齐|修改代码|改代码|写单测|补单测|补测试|修复测试|调优样式|优化布局|改一下|改个|微调|升级.{0,10}(?:协议|接口|组件|引擎|架构|样式|布局))"
@@ -119,12 +125,16 @@ _COMPLEX_TASK_RE = re.compile(
 )
 
 _HIGH_IMPACT_RE = re.compile(
+    r"(?:重复写入|无损迁移|(?:生产|线上).{0,15}(?:交易|支付|资金|用户数据)|(?:迁移|回填)(?:现有|历史|用户|生产)?数据)"
+    r"|\b(?:production (?:payments?|transactions?|data)|(?:backfill|reconcile|migrate)\b.{0,35}\b(?:ledgers?|payments?|transactions?|production|customer data))\b|"
     r"重复扣款|跨租户|越权|数据丢失|(?:迁移|回滚|修复).{0,16}(?:生产数据|账本|交易记录|权限校验)"
     r"|\b(?:double[- ]charg\w*|duplicate (?:billing|charges?)|cross[- ]tenant|data loss"
     r"|migrat\w* .{0,32}(?:ledgers?|production data|transactions?)|privilege escalation)\b",
     re.I,
 )
 _SMALL_EDIT_RE = re.compile(
+    r"\brename\s+(?:(?:one|a|the|single)\s+)?local variable\b|"
+    r"(?:按钮|菜单|提示|标签|弹窗).{0,10}[「『“‘\x22'].{1,24}?[」』”’\x22'](?:改|换|替换)(?:成|为)|"
     r"错别字|拼写|版本号|(?:按钮|菜单|提示|标签|弹窗)文案|\b(?:typos?|spelling|version bump|button label)\b",
     re.I,
 )
@@ -239,8 +249,9 @@ def _detect_mode_and_constraints(
     is_vague = (not text) or bool(_VAGUE_GOAL_RE.match(text))
     # Review requests often describe a proposed implementation or a failed build.
     review_subject = re.search(
-        r"^(?:请)?(?:讨论|对比|比较|读一下|评审|评估|分析|审查|审阅)"
-        r"|^(?:(?:could|can|would)\s+you\s+)?(?:please\s+)?(?:review|diagnose|compare|explain|assess)\b",
+        r"^(?:请)?(?:讨论|对比|比较|读一下|评审|评估|分析|审查|审阅|判断是否)"
+        r"|^how\s+(?:would|could|should|can)\s+(?:you|we|i)\b"
+        r"|^(?:(?:could|can|would)\s+you\s+)?(?:please\s+)?(?:review|diagnose|compare|explain|assess|audit)\b",
         text, re.I,
     )
     additional_action = re.search(
@@ -510,7 +521,7 @@ def recommend_relay_stages(
     has_arch = full_stack or bool(_ARCH_BACKEND_SIGNAL_RE.search(text) or _HIGH_IMPACT_RE.search(text))
     is_complex = complexity == "complex" or (has_ui and has_arch) or preserve_design
     is_fast_fix = (
-        bool(_FAST_FIX_RE.search(text))
+        (complexity == "small_edit" or bool(_FAST_FIX_RE.search(text)))
         and not (has_ui and re.search(r"配色|主题|视觉设计|\b(?:theme|color scheme)\b", text, re.I))
         and not bool(_EXPLICIT_DESIGN_REQUEST_RE.search(text))
         and not is_complex
