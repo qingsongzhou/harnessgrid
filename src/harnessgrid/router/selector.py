@@ -25,6 +25,7 @@ from ..contracts import (
     RouteSpec,
     StageRequirement,
 )
+from .discovery import QUOTA_CRITICAL_FRACTION
 from .state_db import StateDB
 
 SELECTOR_RULE_VERSION = "selector.v3"
@@ -102,9 +103,14 @@ def shared_pool_states(routes: Sequence[RouteSpec], states: Mapping[str, Mapping
     """Propagate route observations even for imported snapshots without a pool row."""
     result = dict(states)
     for route in routes:
-        if route.cost_mode == CostMode.SUBSCRIPTION_QUOTA and route.remaining_fraction == 0:
+        if (route.cost_mode == CostMode.SUBSCRIPTION_QUOTA and route.remaining_fraction is not None
+                and route.remaining_fraction <= QUOTA_CRITICAL_FRACTION):
             pid = route.effective_quota_pool_id
-            result[pid] = {**result.get(pid, {}), "exhausted": True}
+            row = result.get(pid, {})
+            if route.remaining_fraction <= 0:
+                result[pid] = {**row, "exhausted": True}
+            elif row.get("remaining_fraction") is None or route.remaining_fraction < row["remaining_fraction"]:
+                result[pid] = {**row, "remaining_fraction": route.remaining_fraction}
     return result
 
 
@@ -224,6 +230,11 @@ class SmartSelector:
         _, exhausted = self._effective_quota_tier(route, ps_map, now_dt=now_dt)
         if exhausted:
             return False, "quota_exhausted"
+        if route.cost_mode == CostMode.SUBSCRIPTION_QUOTA and any(
+            left is not None and 0 < left <= QUOTA_CRITICAL_FRACTION
+            for left in (route.remaining_fraction, ps_map.get(pool_id, {}).get("remaining_fraction"))
+        ):
+            return False, "quota_critical"
 
         if check_pool_concurrency:
             max_conc = (

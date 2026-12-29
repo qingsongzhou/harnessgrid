@@ -86,6 +86,12 @@ def workflow_template(options, args):
     return "code_strict" if args.get("check_command") else "app_builder"
 
 
+PICKER_MESSAGE = "请在卡片中选择模型并确认执行。"
+PICKER_INSTRUCTION = (
+    "When the plan card is visible, reply ONLY with user_message as one short confirmation sentence. "
+    "Do not repeat the roster, goal, instructions or explanations. Wait for the user's confirmation."
+)
+
 TOOLS_MANIFEST: list[dict[str, Any]] = [
     CHAT_TOOL,
     {
@@ -95,7 +101,7 @@ TOOLS_MANIFEST: list[dict[str, Any]] = [
     },
     {
         "name": "hgrid_plan",
-        "description": "FIRST action for explicit @HarnessGrid tasks including evaluation, comparison, copy/description optimization, proposals and diagnostics. Use council_decision for evaluations, comparisons, reviews, diagnostics, optimization proposals and recommendations. Show picker before work. If cards are unavailable or invisible, set hgrid_chat_plan mode=chat then show this plan_id. Keep constraints in goal. Never substitute chat answers or host subagents. Wait for confirmation unless user explicitly requests execution with defaults.",
+        "description": "FIRST action for explicit @HarnessGrid tasks including evaluation, comparison, copy/description optimization, proposals and diagnostics. Use council_decision for evaluations, comparisons, reviews, diagnostics, optimization proposals and recommendations. Show picker before work. " + PICKER_INSTRUCTION + " If cards are unavailable or invisible, set hgrid_chat_plan mode=chat then show this plan_id. Keep constraints in goal. Never substitute chat answers or host subagents. Wait for confirmation unless user explicitly requests execution with defaults.",
         "inputSchema": {
             "type": "object",
             "required": ["goal", "workspace_path"],
@@ -606,6 +612,8 @@ class HarnessGridMCPServer:
                 if not chat.get("ok"):
                     return chat
                 return {**plan, **chat}
+            if plan.get("ok"):
+                return {**plan, "user_message": PICKER_MESSAGE, "host_instruction": PICKER_INSTRUCTION}
             return plan
 
         if name == "hgrid_ui_execute_plan":
@@ -1209,17 +1217,9 @@ class HarnessGridMCPServer:
                 "task_id": data.get("task_id"),
                 "plan_revision": data.get("plan_revision"),
                 "playbook_id": data.get("playbook_id"),
-                "user_message": "请在卡片中选择模型并确认执行。",
+                "user_message": PICKER_MESSAGE,
+                "host_instruction": PICKER_INSTRUCTION,
                 "risk_notices": data.get("risk_notices") or [],
-                "roster": [
-                    {
-                        "stage_id": r.get("stage_id"),
-                        "model": r.get("model"),
-                        "harness": r.get("harness"),
-                        "skipped": bool(r.get("skipped")),
-                    }
-                    for r in (data.get("roster") or [])
-                ],
             }
         if tool_name in {"hgrid_status", "hgrid_wait"}:
             # Text-only hosts also pay for every repeated event. Leave the full log
@@ -1235,14 +1235,18 @@ class HarnessGridMCPServer:
                 cp = data.get("council_progress") or {}
                 assignments = cp.get("assignments")
                 active_models: list[str] = []
-                rows = assignments.values() if isinstance(assignments, Mapping) else assignments or ()
+                running = {s["stage_id"] for s in cp.get("seats", ()) if s.get("state") == "running"}
+                rows = (a for sid, a in assignments.items() if "seats" not in cp or sid in running) if isinstance(
+                    assignments, Mapping
+                ) else assignments or ()
                 for a in rows:
                     if isinstance(a, Mapping) and not a.get("skipped"):
                         m = a.get("final_model") or a.get("model") or a.get("primary_model")
                         if m:
                             active_models.append(str(m))
                 if not active_models and isinstance(cp.get("models"), Mapping):
-                    active_models = [str(m) for m in cp["models"].values() if m]
+                    active_models = [str(m) for sid, m in cp["models"].items()
+                                     if m and ("seats" not in cp or sid in running)]
                 progress = {key: cp[key] for key in ("completed_reviews", "total_reviews", "switched")
                             if key in cp}
                 if cp.get("switched") and isinstance(assignments, Mapping):
@@ -1261,6 +1265,12 @@ class HarnessGridMCPServer:
                     **{k: timings[k] for k in ("total_ms", "heartbeat_stale") if k in timings},
                 }
             slim = dict(data)
+            if data.get("status") == "waiting_quota":
+                slim["auto_resume"] = False
+                slim["host_instruction"] = (
+                    "Worker paused. Never promise an automatic retry. Report the blocker, known reset time "
+                    "or unknown, and the manual hgrid resume command."
+                )
             slim.pop("events", None)
             slim.pop("artifacts_manifest", None)
             if latest and data.get("status") in {"failed", "waiting_quota"} and not data.get("blocker"):
@@ -1288,7 +1298,7 @@ class HarnessGridMCPServer:
                 slim.pop("council_decision_summary", None)
                 if isinstance(slim.get("council_progress"), Mapping):
                     slim["council_progress"] = {k: v for k, v in slim["council_progress"].items()
-                                                if k != "summary"}
+                                                if k not in {"summary", "subscription_usage"}}
             return slim
         return data
 

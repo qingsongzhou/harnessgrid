@@ -30,7 +30,9 @@ def check_confirm_bridge(path: Path) -> None:
             if method == "tools/call":
                 reply = rpc(params["name"], params["arguments"])
                 if params["name"] == "hgrid_ui_execute_plan":
-                    launches.append(reply)
+                    # A subsequent status call can reap the completed worker before the click returns.
+                    tid = reply["result"]["structuredContent"]["task_id"]
+                    launches.append((reply, fixture.server._launches[tid]))
                 return {**reply, "id": request["id"]}
             if method == "ui/message":
                 messages.append(params)
@@ -53,9 +55,11 @@ def check_confirm_bridge(path: Path) -> None:
             frame.locator("#go").click(timeout=10000)
             page.wait_for_function("() => !document.querySelector('iframe').contentDocument.querySelector('#go')", timeout=10000)
             assert len(launches) == 1, launches
-            result = launches[0]["result"]["structuredContent"]
+            reply, worker = launches[0]
+            result = reply["result"]["structuredContent"]
             assert result.get("task_id"), result
-            fixture.join_mock_worker(fixture.server, result["task_id"])
+            worker.join(timeout=10)
+            assert not worker.is_alive()
             assert fixture.calls
             browser.close()
     finally:
@@ -254,7 +258,7 @@ def check_card(path: Path) -> None:
             "no direct path to verdict");
           read.click();
           await Promise.resolve();
-          check(document.querySelector('[data-part="reports"] pre').textContent ===
+          check(document.querySelector('[data-part="reports"] .report-markdown').textContent ===
             state.data.council_decision_markdown && document.activeElement.matches(".utab.active"),
             "full report unavailable or focus lost");
           delete state.artifactCache["test:decision"];
@@ -262,8 +266,46 @@ def check_card(path: Path) -> None:
           bridge.callTool = async (name, arg) => ({ok:name === "hgrid_ui_read_artifact" &&
             arg.artifact === "decision", eof:true, chunk_utf8:"Complete artifact"});
           await window._openDecision();
-          check(document.querySelector('[data-part="reports"] pre').textContent === "Complete artifact",
+          check(document.querySelector('[data-part="reports"] .report-markdown').textContent === "Complete artifact",
             "truncated report used as full decision");
+          state.data.council_progress.summary = "1. **结论**\\n2. `code`\\n3. <script>unsafe</script>";
+          state.data.council_progress.same_family_analysts = ["analyst_b"];
+          state.data.council_progress.subscription_usage = [{account_id:"sub", quota_pools:[
+            {pool:"pool", freshness:"fresh", remaining_fraction:.73}]}];
+          render();
+          check(document.querySelector(".council-summary ol strong")?.textContent==="结论" &&
+            document.querySelector(".council-summary code")?.textContent==="code" &&
+            !document.querySelector(".council-summary script"), "unsafe or missing Markdown");
+          check(document.querySelector("[data-family-review]")?.textContent.includes("B") &&
+            document.querySelector(".usage-panel[open]")?.textContent.includes("73%"),
+            "no observed family or subscription balance");
+
+          {
+            const models = ["a","fresh-b","d"].map(route_id => ({
+              route_id, account_id:route_id, harness:"mock", model:"model-"+route_id, cost_mode:"subscription_quota"
+            }));
+            const plan = {plan_id:"fresh",playbook_id:"council_decision",available_models:models,
+              roster:["analyst_a","analyst_b","decision"].map((stage_id,i)=>({stage_id,route_id:models[i].route_id}))};
+            launchedPlan = {id:"old",flow:{mode:"council",parallel:true,items:plan.roster.map(row=>({
+              id:row.stage_id, title:row.stage_id, ids:["unavailable"]}))}};
+            state.data.status="failed";
+            render();
+            bridge.callTool=async()=>plan;
+            const root=document.getElementById("root"), height=root.getBoundingClientRect().height;
+            const scroll=window.scrollY;
+            await window._replan();
+            check(Math.abs(root.getBoundingClientRect().height-height)<1 && scroll===window.scrollY,
+              "reconfiguration resized the host or scrolled away");
+            const offset=root.scrollTop;
+            document.querySelectorAll("#flow .node")[1].click();
+            const selected=document.querySelector('select[onchange^="_pickRoute"]');
+            check(selected && selected.value==="fresh-b" && selected.selectedOptions[0].text.includes("model-fresh-b"),
+              "B did not show the refreshed primary model");
+            document.querySelector('button[onclick="_commitStep(false)"]').click();
+            await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+            check(Math.abs(root.getBoundingClientRect().height-height)<1 && scroll===window.scrollY &&
+              offset===root.scrollTop && flowPlan.items[1].ids[0]==="fresh-b", "save lost model or scrolled");
+          }
         }""")
         # Brand-new isolated browser context (simulating destroyed & recreated iframe with null history.state)
         fresh_ctx = browser.new_context(viewport={"width": 360, "height": 420})

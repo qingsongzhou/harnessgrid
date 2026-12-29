@@ -393,6 +393,27 @@ def _score_analyst_pair_economy(
         return -6.0
 
 
+def _independent_backups(primary: RouteSpec, candidates: Sequence[RankedRoute]) -> list[RankedRoute]:
+    """Keep quality order within each group of equally independent backups."""
+    pools = {primary.effective_quota_pool_id}
+    families = {primary.family}
+    remaining = list(candidates)
+    ordered = []
+    while remaining:
+        best = max(remaining, key=lambda item: (
+            item.route.cost_mode == CostMode.SUBSCRIPTION_QUOTA,
+            item.route.effective_quota_pool_id not in pools,
+            item.route.effective_quota_pool_id != primary.effective_quota_pool_id,
+            item.route.family not in families,
+            item.route.family != primary.family,
+        ))
+        remaining.remove(best)
+        ordered.append(best)
+        pools.add(best.route.effective_quota_pool_id)
+        families.add(best.route.family)
+    return ordered
+
+
 def build_legacy_council_roster(
     config: GridConfig,
     state_db: StateDB,
@@ -527,7 +548,7 @@ def build_legacy_council_roster(
                     "scarce_exemption": ranked[0].scarce_exemption,
                     "fallback_route_ids": [
                         item.route.route_id
-                        for item in ranked[1:]
+                        for item in _independent_backups(top, ranked[1:])
                         if (not subscriptions_only or item.route.cost_mode == CostMode.SUBSCRIPTION_QUOTA)
                     ],
                 }
@@ -1471,13 +1492,15 @@ def schedule_adjudicator_first_council(
         raw_d_backups = [item for item in d_ranked_items if item[0].route.route_id != d_route.route_id]
         enforce_d_tier_floor = (not all_d_calibrated) and LEVEL_ORDER[task_analysis.final_level] >= 2
 
-        def _d_backup_priority(item: tuple[RankedRoute, QuotaTier, dict[str, Any]]) -> tuple[int, int, int, float, str]:
+        def _d_backup_priority(item: tuple[RankedRoute, QuotaTier, dict[str, Any]]) -> tuple:
             br = item[0].route
-            meets_tier = 1 if (not enforce_d_tier_floor or _TIER_RANK[br.tier] >= _TIER_RANK[d_route.tier]) else 0
-            indep_pool = 1 if br.effective_quota_pool_id != d_route.effective_quota_pool_id else 0
-            no_active_collision = 1 if br.model not in active_analyst_models else 0
-            return (meets_tier, no_active_collision if meets_tier else 0, indep_pool, item[0].score, br.route_id)
+            meets_tier = not enforce_d_tier_floor or _TIER_RANK[br.tier] >= _TIER_RANK[d_route.tier]
+            return (meets_tier, meets_tier and br.model not in active_analyst_models)
 
+        # Preserve the tier floor and active-seat constraints ahead of diversity.
+        independent = _independent_backups(d_route, [item[0] for item in raw_d_backups])
+        by_route = {item[0].route.route_id: item for item in raw_d_backups}
+        raw_d_backups = [by_route[item.route.route_id] for item in independent]
         raw_d_backups.sort(key=_d_backup_priority, reverse=True)
         for b_ranked, b_tier, _ in raw_d_backups[:4]:
             br = b_ranked.route
@@ -1607,7 +1630,7 @@ def schedule_adjudicator_first_council(
                 )
             )
         others.sort(key=lambda item: (item.score, item.route.route_id), reverse=True)
-        ranked_list.extend(others)
+        ranked_list.extend(_independent_backups(chosen_route, others))
         return SelectionDecision(
             ranked=ranked_list,
             excluded=ana_excluded_all,
@@ -1773,19 +1796,10 @@ def schedule_adjudicator_first_council(
                 if sid == "decision"
                 else [
                     item.route.route_id
-                    for item in dec_obj.ranked[1:4]
+                    for item in dec_obj.ranked[1:]
                     if (not subscriptions_only or item.route.cost_mode == CostMode.SUBSCRIPTION_QUOTA)
                 ][:2]
             )
-            if sid != "decision" and chosen_r.harness == "grok" and fb_ids:
-                occupied = {r.route_id for r in selected_by_stage.values() if r}
-                other = next((item.route for item in dec_obj.ranked[1:]
-                              if item.route.harness != chosen_r.harness
-                              and item.route.cost_mode == CostMode.SUBSCRIPTION_QUOTA
-                              and item.route.route_id not in occupied
-                              and item.route.route_id not in d_fallback_ids), None)
-                if other and other.route_id not in fb_ids:
-                    fb_ids = [fb_ids[0], other.route_id]
             roster_out.append(
                 {
                     "stage_id": sid,

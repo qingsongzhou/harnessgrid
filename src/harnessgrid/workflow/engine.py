@@ -18,6 +18,7 @@ from typing import Any, Callable, Mapping, Sequence
 from ..config import AccountConfig, GridConfig, SecretResolver
 from ..contracts import (
     BudgetReservation,
+    ClassifiedFailure,
     CostMode,
     FailureBucket,
     HarnessAdapter,
@@ -25,6 +26,7 @@ from ..contracts import (
     HarnessResponse,
     PoolLease,
     QuotaTier,
+    RouteSpec,
     SandboxInfo,
     StageRequirement,
     WorkspaceDriver,
@@ -542,15 +544,70 @@ class WorkflowEngine:
                 sync_discovered_routes(self.config, self.state_db, quota_only=True, trigger_async_probe=refresh)
             self._quota_version = version
 
-    def _earliest_cooldown_reset(self) -> str:
-        with self.state_db.read_conn() as conn:
-            row = conn.execute(
-                "SELECT reset_at AS earliest FROM cooldowns WHERE julianday(reset_at) > julianday('now') "
-                "ORDER BY julianday(reset_at) LIMIT 1"
-            ).fetchone()
-        if row and row["earliest"]:
-            return str(row["earliest"])
-        return (datetime.now(timezone.utc) + timedelta(seconds=30)).isoformat(timespec="seconds")
+    def _record_cooldown(self, route: RouteSpec, failure: ClassifiedFailure) -> None:
+        from ..router.discovery import _parse_iso_utc
+
+        scope = f"account:{route.account_id}" if failure.scope == "account" else f"route:{route.route_id}"
+        if failure.scope == "pool" and route.quota_pool_id:
+            scope = f"pool:{route.effective_quota_pool_id}"
+        reset = failure.reset_at
+        if failure.code == "quota_exhausted" and route.cost_mode == CostMode.SUBSCRIPTION_QUOTA:
+            pid = route.effective_quota_pool_id
+            state = self.state_db.get_quota_pool_state(pid) or {}
+            now = datetime.now(timezone.utc)
+            reset = next((end.isoformat() for value in (reset, state.get("reset_at"), route.quota_reset_at)
+                          if (end := _parse_iso_utc(value)) and end > now), None)
+            self.state_db.upsert_quota_pool_state(
+                quota_pool_id=pid, hysteresis_state="exhausted", remaining_fraction=0,
+                observed_at=now_utc_iso(), reset_at=reset, exhausted=True, degrade_reason=failure.code,
+            )
+            if reset is None:
+                # Unknown refill time. A later live reading can reopen the pool.
+                return
+            scope = f"pool:{pid}"
+        self.state_db.set_cooldown(scope, failure_class=failure.code, reason=failure.reason, reset_at=reset)
+
+    def _earliest_cooldown_reset(self, route_ids: Sequence[str]) -> tuple[str | None, str]:
+        """First usable alternative, after all applicable limits on that route end."""
+        from ..router.discovery import QUOTA_CRITICAL_FRACTION, _parse_iso_utc
+
+        now = datetime.now(timezone.utc)
+        snapshot = self.state_db.get_routing_snapshot(now_dt=now)
+        choices: list[tuple[datetime, str]] = []
+        unknown = "all_routes_exhausted"
+        for route in snapshot["routes"]:
+            if route.route_id not in route_ids:
+                continue
+            pid = route.effective_quota_pool_id
+            pool = snapshot["pool_states"].get(pid, {})
+            limits = []
+            for key in (f"pool:{pid}", f"account:{route.account_id}", f"route:{route.route_id}"):
+                cd = snapshot["cooldowns"].get(key)
+                if cd and (end := _parse_iso_utc(cd["reset_at"])):
+                    limits.append((end, cd["failure_class"]))
+            left = pool.get("remaining_fraction")
+            if left is None:
+                left = route.remaining_fraction
+            if pool.get("exhausted") or (left is not None and left <= QUOTA_CRITICAL_FRACTION):
+                code = "quota_exhausted" if pool.get("exhausted") or not left else "quota_critical"
+                end = _parse_iso_utc(pool.get("reset_at") or route.quota_reset_at)
+                if not end or end <= now:
+                    unknown = code
+                    continue
+                limits.append((end, code))
+            if limits:
+                choices.append(max(limits))
+        if not choices:
+            return None, unknown
+        end, code = min(choices)
+        return end.astimezone(timezone.utc).isoformat(), code
+
+    def _stage_wait(self, stage: StageRequirement, failovers: Sequence[Mapping[str, Any]]) -> tuple[str | None, str]:
+        skipped = [entry["skipped_route"] for entry in failovers
+                   if entry.get("stage") == stage.stage_id and entry.get("skipped_route")]
+        return self._earliest_cooldown_reset(stage.confirmed_route_ids or (
+            [stage.pinned_route_id] if stage.pinned_route_id else skipped
+        ))
 
     def _build_env_for_account(self, account_id: str) -> dict[str, str]:
         acc: AccountConfig | None = self.config.accounts.get(account_id)
@@ -686,7 +743,7 @@ class WorkflowEngine:
         ranked = list(decision.ranked)
         repairing = None
         if (not stage.pinned_route_id and stage.confirmed_route_ids is None
-                and any(e.reason in {"quota_exhausted", "pool_cooldown"} for e in decision.excluded)):
+                and any(e.reason in {"quota_exhausted", "quota_critical", "pool_cooldown"} for e in decision.excluded)):
             # Filtering an exhausted primary must not implicitly authorize a paid replacement.
             ranked = [item for item in ranked if item.route.cost_mode == CostMode.SUBSCRIPTION_QUOTA]
         if not ranked:
@@ -1169,31 +1226,9 @@ class WorkflowEngine:
                     return False, resp, candidate, classified.code
                 if can_failover:
                     if classified.bucket == FailureBucket.FAILOVER_ROUTE:
-                        scope_key = (
-                            f"account:{route.account_id}" if classified.scope == "account" else f"route:{route.route_id}"
-                        )
-                        if (classified.scope == "account" and classified.code == "rate_limit_429"
-                                and route.cost_mode == CostMode.SUBSCRIPTION_QUOTA and route.quota_pool_id):
-                            # A subscription limit applies to its pool, not independent siblings.
-                            scope_key = f"pool:{route.effective_quota_pool_id}"
-                            self.state_db.upsert_quota_pool_state(
-                                quota_pool_id=route.effective_quota_pool_id, hysteresis_state="exhausted",
-                                remaining_fraction=0, observed_at=now_utc_iso(), reset_at=classified.reset_at,
-                                exhausted=True, degrade_reason="quota_exhausted",
-                            )
-                        self.state_db.set_cooldown(
-                            scope_key,
-                            failure_class=classified.code,
-                            reason=classified.reason,
-                            reset_at=classified.reset_at,
-                        )
-                        if classified.code in {"rate_limit_429", "quota_exhausted"} and route.quota_pool_id:
-                            self.state_db.set_cooldown(
-                                f"pool:{route.effective_quota_pool_id}",
-                                failure_class=classified.code,
-                                reason=classified.reason,
-                                reset_at=classified.reset_at,
-                            )
+                        self._record_cooldown(route, classified)
+                        next_id = next((item.route.route_id for item in remaining
+                                        if self.selector._is_eligible(item.route)[0]), None)
                         self.state_db.record_route_outcome(route.route_id, outcome="rate_limit", duration_ms=resp.duration_ms)
                     else:
                         self.state_db.record_route_outcome(route.route_id, outcome="repair_needed", duration_ms=resp.duration_ms)
@@ -1695,6 +1730,7 @@ class WorkflowEngine:
                 council_dir = ensure_secure_dir(run_dir / "council")
                 grp_bucket = group_outputs.setdefault(group_name, {})
                 busy_stages: set[str] = set()
+                waits: dict[str, tuple[str | None, str]] = {}
                 failed_analysts: list[dict[str, Any]] = []
 
                 # First pass: persist ALL succeeded analyst reports so partial results are never lost
@@ -1704,6 +1740,12 @@ class WorkflowEngine:
                     if not ok_r:
                         if any(f.get("reason") == "pool_concurrency_full" for f in l_failovers):
                             busy_stages.add(st_req.stage_id)
+                            waits[st_req.stage_id] = (
+                                (datetime.now(timezone.utc) + timedelta(seconds=15)).isoformat(timespec="seconds"),
+                                "pool_concurrency_full",
+                            )
+                        elif err_r == "all_routes_exhausted":
+                            waits[st_req.stage_id] = self._stage_wait(st_req, l_failovers)
                         stderr_excerpt = sanitize_text((resp_r.stderr or resp_r.stdout or "").strip())[:300] if resp_r else ""
                         failed_analysts.append(
                             {
@@ -1778,16 +1820,16 @@ class WorkflowEngine:
                     if ("all_routes_exhausted" in errors
                             and not errors.intersection({"permission_denied", "permission_cancelled", "turn_cancelled"})
                             and self.config.routing.on_all_routes_exhausted == "wait_reset"):
-                        wakeup = ((datetime.now(timezone.utc) + timedelta(seconds=15)).isoformat(timespec="seconds")
-                                  if busy_stages else self._earliest_cooldown_reset())
+                        wakeup = min((end for end, _ in waits.values() if end), default=None)
                         self.state_db.update_task(task_id, status="waiting_quota", next_wakeup_at=wakeup)
                         for analyst in failed_analysts:
                             if analyst["error_code"] == "all_routes_exhausted":
                                 self._emit_event(
                                     task_id=task_id, stage_id=analyst["stage_id"], event_type="waiting_quota",
-                                    user_message=("并发槽位已满，已保留进度，15 秒后可重新检查。"
-                                                  if analyst["stage_id"] in busy_stages else humanize_waiting_quota()),
-                                    tech_detail={"next_wakeup_at": wakeup,
+                                    user_message=(f"并发槽位已满，15 秒后请手动运行 hgrid resume {task_id}。"
+                                                  if analyst["stage_id"] in busy_stages else humanize_waiting_quota(task_id)),
+                                    tech_detail={"next_wakeup_at": waits[analyst["stage_id"]][0],
+                                                 "code": waits[analyst["stage_id"]][1], "auto_resume": False,
                                                  "pool_busy": analyst["stage_id"] in busy_stages},
                                 )
                         return {"task_id": task_id, "status": "waiting_quota", "next_wakeup_at": wakeup, "roster": roster}
@@ -1924,14 +1966,15 @@ class WorkflowEngine:
                                 },
                             )
                             if self.config.routing.on_all_routes_exhausted == "wait_reset" and non_self_ids:
-                                wakeup = self._earliest_cooldown_reset()
+                                wakeup, _ = self._earliest_cooldown_reset(non_self_ids)
                                 self.state_db.update_task(task_id, status="waiting_quota", next_wakeup_at=wakeup)
                                 self._emit_event(
                                     task_id=task_id,
                                     stage_id=base_stage.stage_id,
                                     event_type="waiting_quota",
-                                    user_message="独立裁决席当前无可用的非自审替补线路，已完整保留分析报告并等待配额恢复。",
-                                    tech_detail={"code": "d_waiting_independent_quota", "next_wakeup_at": wakeup},
+                                    user_message="独立裁决席暂无可用替补，已保留分析报告。" + humanize_waiting_quota(task_id),
+                                    tech_detail={"code": "d_waiting_independent_quota", "next_wakeup_at": wakeup,
+                                                 "auto_resume": False},
                                 )
                                 return {"task_id": task_id, "status": "waiting_quota", "next_wakeup_at": wakeup}
                             self.state_db.update_task(task_id, status="failed")
@@ -2106,7 +2149,7 @@ class WorkflowEngine:
                     return {"task_id": task_id, "status": "failed", "error_code": err_code}
                 if not ok and err_code == "all_routes_exhausted":
                     if self.config.routing.on_all_routes_exhausted == "wait_reset":
-                        wakeup = self._earliest_cooldown_reset()
+                        wakeup, wait_code = self._stage_wait(stage, failovers)
                         self.state_db.update_task(task_id, status="waiting_quota", next_wakeup_at=wakeup)
                         self._save_checkpoint(
                             run_dir,
@@ -2125,8 +2168,8 @@ class WorkflowEngine:
                             task_id=task_id,
                             stage_id=stage.stage_id,
                             event_type="waiting_quota",
-                            user_message=humanize_waiting_quota(),
-                            tech_detail={"next_wakeup_at": wakeup},
+                            user_message=humanize_waiting_quota(task_id),
+                            tech_detail={"next_wakeup_at": wakeup, "code": wait_code, "auto_resume": False},
                         )
                         return {"task_id": task_id, "status": "waiting_quota", "next_wakeup_at": wakeup}
                     self._emit_event(task_id=task_id, stage_id=stage.stage_id, event_type="task_failed_closed",

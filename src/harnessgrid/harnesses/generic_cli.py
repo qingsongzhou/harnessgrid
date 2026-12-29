@@ -18,7 +18,9 @@ def council_web_tools(goal: str, *, brief: bool | None = None) -> tuple[list[str
     """Intersect operator-approved exact pages with the original goal, never model text."""
     from ..workflow.council_taxonomy import brief_comparison
     if brief_comparison(goal) if brief is None else brief:
-        return ["--tools", "", "--disallowed-tools", "read_file,grep,list_dir,web_search,web_fetch"], "none"
+        # Grok Build validates its editing dependencies at session creation.
+        # Keep the Read definition present, but deny its use at execution time.
+        return ["--tools", "read_file", "--deny", "Read(*)", "--disable-web-search"], "none"
     tools = "read_file,grep,list_dir"
     if not goal or re.search(r"离线|禁止联网|仅本地|offline|local.only", goal, re.I):
         return ["--tools", tools], "local"

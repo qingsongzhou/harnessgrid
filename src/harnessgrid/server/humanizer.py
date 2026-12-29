@@ -136,10 +136,10 @@ def humanize_frozen_design_skipped(*, locale: str | None = None) -> str:
     return "Reusing frozen design from host session; skipping redundant planning stage."
 
 
-def humanize_waiting_quota(*, locale: str | None = None) -> str:
+def humanize_waiting_quota(task_id: str = "<task_id>", *, locale: str | None = None) -> str:
     if _is_zh(locale):
-        return "所有 AI 通道暂时都在冷却期，任务已安全挂起，将在额度恢复后自动继续。"
-    return "All AI routes are currently in cooldown; task safely paused and will resume when quota resets."
+        return f"任务已暂停，不会自动重试。额度恢复后请运行 hgrid resume {task_id}。"
+    return f"Paused without automatic retries. Once quota is available, run hgrid resume {task_id}."
 
 
 def humanize_task_headline(goal_excerpt: str, *, checks_run: bool = False, locale: str | None = None) -> str:
@@ -302,12 +302,12 @@ def humanize_failover(
     if _is_zh(locale):
         if next_route_id:
             return (
-                f"当前 AI 通道 {failed_route_id} 暂时不可用（{failure.code}），已自动无缝切换至备用通道 {next_route_id} 继续处理。"
+                f"当前 AI 通道 {failed_route_id} 暂时不可用（{failure.code}），将尝试替补 {next_route_id}。"
             )
         return f"所有可用 AI 通道当前均处于冷却或限流状态（{failure.code}），正在按策略等待恢复。"
     if next_route_id:
         return (
-            f"Route {failed_route_id} temporarily unavailable ({failure.code}); seamlessly failed over to {next_route_id}."
+            f"Route {failed_route_id} temporarily unavailable ({failure.code}). Will try {next_route_id}."
         )
     return f"All available AI routes are currently in cooldown or rate-limited ({failure.code}); waiting per policy."
 

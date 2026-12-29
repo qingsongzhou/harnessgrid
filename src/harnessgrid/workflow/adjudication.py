@@ -384,7 +384,7 @@ def latest_adjudication_reasons(events: Sequence[Mapping[str, Any]], stage_id: s
     return []
 
 
-def adjudication_preview(text: str) -> str | None:
+def adjudication_preview(text: str, *, compact: bool = True) -> str | None:
     """Show the action and evidence before long citations, without changing the report."""
     prose = _decision_prose(text)
     outcome, _ = _declared_outcome(prose)
@@ -397,7 +397,7 @@ def adjudication_preview(text: str) -> str | None:
             continue
         value = re.sub(r"\[([^\]\n]+)\]\([^\n)]*\)", r"\1", fields[name])
         value = " ".join(value.split())
-        if len(value) > limit:
+        if compact and len(value) > limit:
             stop = max(value.rfind(mark, 0, limit) for mark in "。！？；，、 ")
             value = value[:stop if stop >= limit // 2 else limit].rstrip() + "…"
         lines.append(name + "：" + value)

@@ -228,6 +228,14 @@
       background: rgba(217, 119, 6, 0.08); border: 1px solid rgba(217, 119, 6, 0.25);
       color: var(--text-primary);
     }
+    .report-markdown { white-space: normal; line-height: 1.65; overflow-wrap: anywhere; }
+    .report-markdown :is(h3,h4,h5,ol,ul,pre,blockquote) { margin: .45em 0; }
+    .report-markdown :is(ol,ul) { padding-inline-start: 1.7em; }
+    .report-markdown code { background: var(--bg-subtle); padding: 1px 3px; border-radius: 3px; }
+    .report-markdown pre { white-space: pre-wrap; }
+    .report-markdown blockquote { border-left: 2px solid var(--border-hairline); padding-inline-start: .7em; }
+    .report-markdown table { border-collapse: collapse; font-size: inherit; }
+    .report-markdown :is(td,th) { padding: .25em .5em; border: 1px solid var(--border-hairline); }
     .council-summary {
       margin: 10px 0 8px; padding: 11px 13px; border-radius: 10px;
       background: var(--bg-subtle); border: 1px solid var(--border-hairline);
@@ -440,8 +448,8 @@
         backupRemove: "移除候补",
         councilProgress: "已收到 {done}/{total} 份有效评审",
         councilSynthesis: "正在汇总评审",
-        councilWaiting: "有模型暂时不可用，任务正在等待",
-        councilWaitingUntil: "可在 {time} 后重试",
+        councilWaiting: "任务已暂停，需手动恢复",
+        councilWaitingUntil: "可在 {time} 后手动恢复",
         preservedReviews: "已保留 {done} 份已完成评审",
         waitingSeats: "等待席位：{seats}",
         councilWorking: "正在评审",
@@ -457,6 +465,7 @@
         seatSynthComplete: "已汇总结论",
         seatInvalid: "未收到有效评审",
         seatFailed: "未完成",
+        seatCancelled: "已取消",
         detailsLabel: "评审与技术详情",
         summaryPending: "正在加载结论…",
         channelLabel: "渠道",
@@ -581,8 +590,8 @@
         backupRemove: "Remove backup",
         councilProgress: "{done}/{total} valid reviews received",
         councilSynthesis: "Summarizing reviews",
-        councilWaiting: "A model is unavailable. The task is waiting.",
-        councilWaitingUntil: "Retry after {time}",
+        councilWaiting: "Paused. Manual resume required.",
+        councilWaitingUntil: "Resume manually after {time}",
         preservedReviews: "{done} completed review(s) preserved",
         waitingSeats: "Waiting seats: {seats}",
         councilWorking: "Review in progress",
@@ -598,6 +607,7 @@
         seatSynthComplete: "Conclusion ready",
         seatInvalid: "No valid review",
         seatFailed: "Not completed",
+        seatCancelled: "Cancelled",
         detailsLabel: "Reviews and technical details",
         summaryPending: "Loading conclusion…",
         channelLabel: "Channel",
@@ -796,7 +806,7 @@
           if (!root) return;
           const rect = root.getBoundingClientRect();
           const width = Math.ceil(Math.max(rect.width, root.scrollWidth || 0));
-          const height = Math.ceil(Math.max(rect.height, root.scrollHeight || 0));
+          const height = Math.ceil(root.style?.height ? rect.height : Math.max(rect.height, root.scrollHeight || 0));
           if (width <= 0 || height <= 0) return;
           if (width === this._lastSize.width && height === this._lastSize.height) return;
           this._lastSize = { width, height };
@@ -1189,7 +1199,7 @@
       const data = state.data || {};
       if (hasNotifiedTask(owner) || (data.task_id && data.task_id !== owner)) return true;
       if (key.includes("/wait/")) return data.status !== "waiting_quota";
-      if (data.status && !["starting", "running"].includes(data.status)) return true;
+      if (hasBlockedSeat(data) || data.status && !["starting", "running"].includes(data.status)) return true;
       if (key.includes("/milestone/") || key.includes("/progress/")) return latestMilestone.get(owner) !== key;
       return latestMilestone.has(owner);
     }
@@ -1254,7 +1264,9 @@
       const action = localText(b?.suggested_actions, b?.suggested_actions_en)?.[0];
       const seats = (b?.failed_stages || []).map(s => s.stage_id + " · " + s.code);
       const detail = seats.length ? seats.join(", ") : [b?.stage_id, b?.code || fallback].filter(Boolean).join(" · ");
-      return [reason, detail, action].filter(Boolean).join(" · ");
+      const reset = b?.next_wakeup_at && new Date(b.next_wakeup_at);
+      const when = reset && Number.isFinite(reset.getTime()) ? t("councilWaitingUntil", {time:reset.toLocaleString()}) : "";
+      return [reason, detail, when, action].filter(Boolean).join(" · ");
     }
 
     function connectionText(d) {
@@ -1273,6 +1285,9 @@
       if (region) region.textContent = connectionText(state.data);
     }
 
+    function hasBlockedSeat(data) {
+      return data.council_progress?.seats?.some(s=>["failed","invalid","cancelled","waiting"].includes(s.state));
+    }
     function reportEvents(id, res) {
       if (state.notifyChatTaskId !== id) return;
       const events = res.events || [];
@@ -1288,12 +1303,6 @@
           reportOnce(key, `HarnessGrid ${id} · ${seat || "—"} · ` + localText(
             `原定 ${prev}（${channel}），因 ${why} 启用第 ${d.priority} 替补 ${next}。任务继续，无需重新启动。`,
             `${prev} (${channel}) · ${why}. Using backup #${d.priority} ${next}. No restart needed.`));
-        } else if (["stage_failed","stage_timeout","stage_invalid_report"].includes(e.event_type)) {
-          if (res.status !== "running" || events.some(other => other.stage_id === seat && other.seq > e.seq &&
-              ["stage_started","stage_failed","stage_timeout","stage_completed","stage_invalid_report"].includes(other.event_type))) continue;
-          reportOnce(key, `HarnessGrid ${id} · ${seat || "—"} · ${d.code || e.event_type}. ` + localText(
-            "该环节受阻，任务仍在执行。请查看卡片中的原因和后续进展，无需重复启动。",
-            "This stage is blocked. The task is still running. Check the card for details before retrying."));
         } else if (["worker_resumed","repair_triggered","council_quorum_degraded","council_early_synthesis"].includes(e.event_type)) {
           reportOnce(key, `HarnessGrid ${id} · ${seat || ""} ${e.user_message} ${d.code || d.reason || ""} 请留意后续状态。`);
         }
@@ -1306,7 +1315,8 @@
       if (res.status === "running" && !res.has_more && events.length) {
         // Codex queues each ui/message as another user turn while the host is busy.
         // Keep routine progress live on the card, preserving alerts and completion.
-        if (/codex|chatgpt|antigravity/i.test(bridge.hostName || "")) return;
+        if (/codex|chatgpt|antigravity/i.test(bridge.hostName || "") || hasBlockedSeat(res) ||
+            events.some(e=>["stage_failed","stage_timeout","stage_invalid_report"].includes(e.event_type))) return;
         const progress = res.council_progress || state.data?.council_progress || {};
         const planned = ((state.data?.roster && state.data.roster.length ? state.data.roster : progress.roster) || []).filter(item => !item.skipped);
         const playbookId = state.data?.playbook_id || res.playbook_id;
@@ -1343,7 +1353,7 @@
         } else {
           const completedInBatch = events.filter(e => e.event_type === "stage_completed" && e.stage_id);
           const doneSeats = seats.filter(s => s.state === "complete");
-          const stillRunning = seats.some(s => ["running", "pending", "switching"].includes(s.state));
+          const stillRunning = seats.some(s => ["running", "switching"].includes(s.state));
           if (completedInBatch.length > 0 && stillRunning) {
             const lastComp = completedInBatch[completedInBatch.length - 1];
             const names = completedInBatch.map(e => {
@@ -1401,7 +1411,9 @@
         const reason = state.data.failureCode || state.data.events?.at(-1)?.tech_detail?.code;
         const note = status === "failed"
           ? " " + (blockerText(state.data.blocker, reason) || localText("请核对失败环节和工作区，再决定是否恢复。","Review the failed stage and workspace before resuming."))
-          : localText(" 请查看交付结果，核对缺席席位与验证结论。"," Review the deliverables, absent seats and verification result.");
+          : status === "completed" && state.data.playbook_id === "council_decision"
+            ? localText(" 只读决策已完成，请查看卡片中的结论。"," Read-only decision complete. See the conclusion in the card.")
+            : localText(" 请查看交付结果，核对缺席席位与验证结论。"," Review the deliverables, absent seats and verification result.");
         const sent = await sendMessage(t("completeChat", { id: taskId, status }) + note);
         if (sent === true) {
           setConnection(taskId, "deliveryIssue", false);
@@ -1524,6 +1536,14 @@
             }
             if (!inline) render();
             else if (before !== councilSnapshot(state.data) || shouldStop) updateCouncilCard(state.data);
+            if (shouldStop && res.status === "completed" && state.data.playbook_id === "council_decision"
+                && typeof document !== "undefined" && !state.data.usageChecked) {
+              const button = document.querySelector?.(".usage-panel button");
+              if (button) {
+                state.data.usageChecked = true;
+                window._refreshUsage(button);
+              }
+            }
           } else {
             throw new Error("poll_unavailable");
           }
@@ -1794,13 +1814,25 @@
       })};
       showToast(localText("请核对渠道与候补，不可用路线已调整","Review channels and backups"));
     });
+    // Some hosts scroll the chat to the bottom on every iframe size update.
+    // Keep the frame stable while editing and scroll only inside the card.
+    let planViewport = null;
+    function anchorPlan() {
+      const root = document.getElementById("root");
+      if (!standalone && !planViewport && root?.getBoundingClientRect) {
+        const height = Math.ceil(root.getBoundingClientRect().height);
+        if (height > 0) planViewport = {height, top:root.scrollTop};
+      }
+    }
     window._editStep = i=>{
+      anchorPlan();
+      if(planViewport) planViewport.top=document.getElementById("root").scrollTop;
       const items=flowPlan.items;
       let n=1;
       while(items.some(s=>s.id==="new_"+n)) n++;
       editing=editing?.index===i ? null : {index:i,dest:i,step:cloneFlow(items[i] || makeStep("new_"+n,"",i))};
       render();
-      document.getElementById("stepName")?.focus();
+      document.getElementById("stepName")?.focus({preventScroll:true});
     };
     window._closeStep = ()=>{editing=null;render();};
     window._commitStep = remove=>{
@@ -1813,7 +1845,7 @@
         flowPlan.items.splice(index,1);
         if(!remove) flowPlan.items.splice(dest,0,step);
       });
-      document.querySelectorAll("#flow .node")[Math.min(dest,flowPlan.items.length-1)]?.focus();
+      document.querySelectorAll("#flow .node")[Math.min(dest,flowPlan.items.length-1)]?.focus({preventScroll:true});
     };
     window._pickRoute = (i,id)=>{
       const ids=editing.step.ids, other=ids.indexOf(id);
@@ -1877,6 +1909,7 @@
         <select onchange="_pickChannel(${i},this.value)">${current?"":option("","—",true)}
         ${channels.map(m=>option(_channelKey(m),_planChannelOptionText(m),_channelKey(m)===key)).join("")}</select></label>
         <label>${localText("模型","Model")}<select ${locked?"disabled":""} onchange="_pickRoute(${i},this.value)">
+        ${current?"":option("",localText("请选择可用模型","Choose an available model"),true)}
         ${channelRoutes.map(m=>option(m.route_id,_modelOptionLabel(m),m.route_id===id)).join("")}</select></label></div>${locked?`<small style="display:block;margin:-2px 0 6px;color:var(--text-muted);">${esc(_modelSelectionLimitNote())}</small>`:""}`;
     }
     function flowEditor(p) {
@@ -1997,6 +2030,54 @@
       }
     }
 
+    // Render the report locally. Only these tags are generated, never raw HTML or remote media.
+    function reportMarkdown(text) {
+      const inline = line => esc(line).replace(
+        /\x60([^\x60]+)\x60|\*\*([^*]+)\*\*|__([^_]+)__|\*([^*]+)\*|\[([^\[\]]+)\]\((https?:\/\/[^\s)]+)\)/g,
+        (_, code, bold, strong, em, label, url) => {
+          if (code) return "<code>"+code+"</code>";
+          if (bold || strong) return "<strong>"+(bold || strong)+"</strong>";
+          if (em) return "<em>"+em+"</em>";
+          return '<a href="'+url+'" target="_blank" rel="noopener noreferrer">'+label+'</a>';
+        });
+      const lines = String(text).split(/\r?\n/), parts = [];
+      const cells = row => row.replace(/^\||\|$/g,"").split("|").map(cell=>inline(cell.trim()));
+      const tableRow = (row, tag) => "<tr>"+cells(row).map(v=>"<"+tag+">"+v+"</"+tag+">").join("")+"</tr>";
+      for (let i=0; i<lines.length; i++) {
+        const line = lines[i].trim();
+        if (!line) continue;
+        if (/^\x60{3}/.test(line)) {
+          const code=[];
+          while (++i<lines.length && !/^\s*\x60{3}/.test(lines[i])) code.push(lines[i]);
+          parts.push("<pre><code>"+esc(code.join("\n"))+"</code></pre>");
+        } else if (/^#{1,6}\s+/.test(line)) {
+          const tag="h"+Math.min(5,2+line.search(/\s/));
+          parts.push("<"+tag+">"+inline(line.replace(/^#+\s+/,""))+"</"+tag+">");
+        } else if (/^(-{3,}|\*{3,})$/.test(line)) {
+          parts.push("<hr>");
+        } else if (/^>\s?/.test(line)) {
+          parts.push("<blockquote>"+inline(line.slice(1))+"</blockquote>");
+        } else if (line.includes("|") && /^\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?$/.test(lines[i+1]?.trim() || "")) {
+          parts.push("<table><thead>"+tableRow(line,"th")+"</thead><tbody>");
+          i++;
+          while (i+1<lines.length && lines[i+1].includes("|")) parts.push(tableRow(lines[++i].trim(),"td"));
+          parts.push("</tbody></table>");
+        } else if (/^(?:\d+[.、)]|[-+*])\s+/.test(line)) {
+          const ordered = /^\d/.test(line), tag=ordered?"ol":"ul";
+          const marker = ordered ? /^\d+[.、)]\s+/ : /^[-+*]\s+/;
+          parts.push("<"+tag+">");
+          parts.push("<li>"+inline(line.replace(marker,""))+"</li>");
+          while (i+1<lines.length && marker.test(lines[i+1].trim())) {
+            parts.push("<li>"+inline(lines[++i].trim().replace(marker,""))+"</li>");
+          }
+          parts.push("</"+tag+">");
+        } else {
+          parts.push("<div>"+inline(line)+"</div>");
+        }
+      }
+      return '<div class="report-markdown">'+parts.join("")+'</div>';
+    }
+
     function renderCouncilCard(d) {
       const progress = d.council_progress || {};
       const council=d.playbook_id==="council_decision";
@@ -2077,8 +2158,7 @@
       const retryTime = progress.next_wakeup_at && new Date(progress.next_wakeup_at);
       const waitingSeats = seats.filter(item => item.state === "waiting").map(item => seatLabel(item.stage_id));
       const invalidSeats = seats.filter(seat => seat.state === "invalid");
-      const summary = String(progress.summary || d.council_decision_summary || "").trim()
-        .replace(/^#{1,6}\s+/gm, "").replace(/\*\*/g, "").replace(/\x60/g, "");
+      const summary = String(progress.summary || d.council_decision_summary || "").trim();
       const artifacts = d.artifacts_manifest || [];
       const known = new Set(artifacts.map(item => item.artifact));
       let preview = summary;
@@ -2105,6 +2185,7 @@
           complete: "seatComplete",
           invalid: "seatInvalid",
           failed: "seatFailed",
+          cancelled: "seatCancelled",
         }[st] || "seatPending");
       };
       const seatDotCls = (st) => ({
@@ -2140,7 +2221,7 @@
                 ${waiting ? `
                   <div class="council-notice">
                     ${waitingSeats.length ? `<div>${esc(t("waitingSeats", { seats: waitingSeats.join(" · ") }))}</div>` : ""}
-                    ${retryTime && !Number.isNaN(retryTime.getTime()) ? `<div>${esc(t("councilWaitingUntil", { time: retryTime.toLocaleTimeString() }))}</div>` : ""}
+                    ${retryTime && !Number.isNaN(retryTime.getTime()) ? `<div>${esc(t("councilWaitingUntil", { time: retryTime.toLocaleString() }))}</div>` : ""}
                     ${completed > 0 ? `<div style="color:var(--text-secondary);margin-top:2px;">${esc(t("preservedReviews", { done: completed }))}</div>` : ""}
                   </div>` : ""}
                 ${invalidSeats.map(seat => `
@@ -2151,7 +2232,7 @@
                   <strong>${localText("下一步建议","Suggested next steps")}</strong>
                   <ul>${blockerActions.map(action => `<li>${esc(action)}</li>`).join("")}</ul>
                 </div>` : ""}
-                ${finished ? `<div class="council-summary">${esc(preview || t("summaryPending"))}${council && known.has("decision")
+                ${finished ? `<div class="council-summary">${council ? reportMarkdown(preview || t("summaryPending")) : esc(preview || t("summaryPending"))}${council && known.has("decision")
                   ? `<div><button class="btn-tertiary" data-read-decision onclick="window._openDecision()">${localText("查看裁决原文","Read full decision")} →</button></div>` : ""}</div>` : ""}
                 ${finished || failed ? `<div style="overflow-wrap:anywhere;font-size:12px">
                   <div style="margin-bottom:4px;"><strong>${localText("最终流程","Final workflow")}：</strong>${esc(flowLabel)}${Number.isFinite(elapsedMs) ? " · " + esc(totalLabel + formatStageDuration(elapsedMs)) : ""}</div>
@@ -2159,7 +2240,12 @@
                     ? `<div style="margin-bottom:4px;"><strong>${localText("相对预设变更","Changes from preset")}：</strong>${presetChanges.map(c => `<div>• ${esc(zh ? (c.summary_zh || c.summary_en || "") : (c.summary_en || c.summary_zh || ""))}</div>`).join("")}</div>`
                     : (execSummary?.preset_available && finished ? `<div style="margin-bottom:4px;color:var(--text-secondary);">${localText("相对预设无变更","No changes from the preset")}</div>` : "")}
                   ${attribution}
+                  ${council && Array.isArray(progress.same_family_analysts) ?
+                    `<div data-family-review>${progress.same_family_analysts.length ?
+                      localText("裁决席与以下分析席同家族","Decision shares a family with")+" · "+esc(progress.same_family_analysts.map(councilLetter).join(", ")) :
+                      localText("裁决席与各分析席均跨家族","Decision is independent of all analyst families")}</div>` : ""}
                   <small>${localText("用模依据适配器观测或调度记录，候补按确认顺序编号。","Based on adapter observations or requests.")}</small></div>` : ""}
+                ${finished && council ? usagePanel(d.subscription_usage || progress.subscription_usage, true) : ""}
                 ${progress.files?.length?`<pre class="code">${esc(progress.files.join("\n"))}</pre>`:""}
                 </div>
               </div>
@@ -2190,7 +2276,7 @@
                     <div class="utabs">${tabs.map(id => `
                       <button class="utab ${activeArt === id ? "active" : ""}" onclick="window._loadArt('${esc(taskId)}','${id}')">${esc(seatLabel(id))}</button>
                     `).join("")}</div>
-                    <pre class="code">${esc(body || t("clickTabLoad"))}</pre>` : ""}
+                    ${council ? reportMarkdown(body || t("clickTabLoad")) : `<pre class="code">${esc(body || t("clickTabLoad"))}</pre>`}` : ""}
                   </div>
                 </div>` : ""}
             </div>
@@ -2208,9 +2294,22 @@
       const plan=await bridge.callTool("hgrid_ui_open_console",{refresh_plan_id:old.id,handoff});
       if(!plan.plan_id) return showToast(plan.error || "Plan unavailable");
       stopPolling();
+      anchorPlan();
+      if(planViewport) planViewport.top=0;
+      state.data=plan;
+      // Refresh routes by seat. A previous primary may no longer exist.
       flowPlan=handoff?null:cloneFlow(old.flow);
+      if(flowPlan?.mode==="council" && plan.roster?.length) {
+        const refreshed=preset("council",flowPlan.parallel,plan);
+        flowPlan.items=flowPlan.items.map(step=>{
+          const replacement=refreshed.items.find(row=>row.id===step.id);
+          if(replacement && routeFor(replacement.ids[0])) return replacement;
+          return {...step,ids:[routeFor(step.ids[0]) ? step.ids[0] : "",
+            ...step.ids.slice(1).filter(id=>routeFor(id))]};
+        });
+      }
       editing=null;historyStack=[];launchedPlan=null;
-      state.data=plan;state.view="plan";state.lastPlanId=plan.plan_id;
+      state.view="plan";state.lastPlanId=plan.plan_id;
       render();
       if(handoff) showToast(localText("已带入上一轮建议，确认后才开始制作","Decision attached. Confirm to start."));
     };
@@ -2421,6 +2520,7 @@
         next.open = panel.open;
         next.querySelector("[role=status]").textContent = result.pending?.length
           ? localText("部分渠道仍在刷新，请稍后重试。","Some updates are pending. Check again shortly.")
+          : owner.status === "completed" ? localText("已检查任务完成后的余量。","Post-run usage checked.")
           : localText("已检查用量，当前选席未变。","Usage checked. Your selection is unchanged.");
         panel.replaceWith(next);
       } catch {
@@ -2430,12 +2530,12 @@
         button.disabled = false;
       }
     };
-    function usagePanel(accounts) {
+    function usagePanel(accounts, expanded = false) {
       if (!Array.isArray(accounts) || !accounts.length) return "";
       const L=localText, empty=accounts.flatMap(a=>a.quota_pools || []).filter(p=>p.exhausted).length;
       const summary=L("订阅用量","Subscription usage")+" · "+accounts.length+L(" 个渠道"," channels")
         +(empty?" · "+empty+L(" 个额度池已排除"," pools excluded"):"");
-      return `<details class="usage-panel"><summary>${esc(summary)}</summary>${accounts.map(a=>{
+      return `<details class="usage-panel"${expanded ? " open" : ""}><summary>${esc(summary)}</summary>${accounts.map(a=>{
         const rows=(a.quota_pools || []).map(p=>{
           const f=p.remaining_fraction, stamp=Date.parse(p.observed_at);
           const freshness=p.freshness==="fresh"?L("新鲜","fresh"):p.freshness==="stale"?L("偏旧","stale"):L("未知","unknown");
@@ -2715,6 +2815,16 @@
     function render() {
       const root = document.getElementById("root");
       if (!state.data) return;
+      if (planViewport && root.style) {
+        if(state.view==="plan"){
+          root.style.height=planViewport.height+"px";
+          root.style.overflowY="auto";
+          root.style.overflowAnchor="none";
+        } else {
+          root.style.height=root.style.overflowY=root.style.overflowAnchor="";
+          planViewport=null;
+        }
+      }
       const left=root.querySelector("#flow,.columns")?.scrollLeft || 0;
       if (state.view === "plan") root.innerHTML = renderPlanCard(state.data);
       else if (state.view === "monitor") root.innerHTML = renderMonitor(state.data);
@@ -2736,6 +2846,7 @@
         const strip=root.querySelector("#flow,.columns");
         if(strip) strip.scrollLeft=left;
       }
+      if(planViewport && !editing) root.scrollTop=planViewport.top;
       bridge.scheduleSizeReport();
     }
 

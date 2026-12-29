@@ -65,7 +65,7 @@ WHITELIST_PATCH_KEYS = frozenset(
 )
 
 
-def decision_summary(markdown: str, limit: int = 1600) -> str:
+def decision_summary(markdown: str, limit: int = 1600, *, formatted: bool = False) -> str:
     """Prefer the deliverable over protocol fields. Never return a partial line."""
     plain = [
         re.sub(
@@ -77,10 +77,13 @@ def decision_summary(markdown: str, limit: int = 1600) -> str:
     ]
     start = next((i for i, line in enumerate(plain)
                   if re.match(r"^(?:最终交付|最终答案|Final answer|Final deliverable)(?:$|[：:（( ])", line, re.I)), None)
+    if start is None:
+        start = next((i for i, line in enumerate(plain)
+                      if re.match(r"^(?:核心结论|最终结论|结论|Conclusion)(?:$|[：:])", line, re.I)), None)
     preview_lines: list[str] | None = None
     if start is None:
         from .workflow.adjudication import adjudication_preview
-        preview = adjudication_preview(markdown[:16384])
+        preview = adjudication_preview(markdown[:limit if formatted else 16384], compact=not formatted)
         if preview:
             clean_preview = preview.replace("**", "").replace("`", "")
             if len(clean_preview) <= limit:
@@ -93,12 +96,18 @@ def decision_summary(markdown: str, limit: int = 1600) -> str:
         body = preview_lines
     else:
         body = plain
+    source = markdown.splitlines() if formatted and preview_lines is None else []
     result: list[str] = []
+    used = 0
     numbered = re.compile(r"^\d+[.、)]\s*")
-    for line in body:
+    for index, line in enumerate(body):
         if not line:
             continue
-        if start is not None and result and numbered.match(result[0]) and not numbered.match(line):
+        raw = source[(start or 0) + index].strip() if source else ""
+        if start is not None and result and (raw.startswith("#") or (
+            numbered.match(result[0]) and not numbered.match(line) and
+            (not formatted or re.match(r"^[-+*]\s", raw))
+        )):
             break
         if preview_lines is None and (
             line == "---" or re.match(r"^(?:关键依据|未采纳理由|残余风险|下一步|改变结论的条件|裁决类型|OUTCOME)[：:]", line, re.I)
@@ -106,7 +115,9 @@ def decision_summary(markdown: str, limit: int = 1600) -> str:
             if start is not None and result:
                 break
             continue
-        space = limit - sum(len(x) + 1 for x in result)
+        if source and (start is None or index > 0):
+            line = raw
+        space = limit - used
         if len(line) > space:
             complete = re.match(r"^.*(?:[。！？]|[.!?](?=\s))", line[:max(0, space - 2)])
             if complete:
@@ -115,6 +126,7 @@ def decision_summary(markdown: str, limit: int = 1600) -> str:
                 result.append("…")
             break
         result.append(line)
+        used += len(line) + 1
     if not result:
         result = [line for line in (preview_lines or plain) if line and len(line) <= limit][:1]
     return "\n".join(result)
@@ -932,11 +944,25 @@ class ControlService:
             if state and ev.get("stage_id"):
                 states[ev["stage_id"]] = state
         active = [seat for seat in planned if states.get(seat) != "skipped"]
+        if task["status"] in {"failed", "cancelled"}:
+            for seat in active:
+                if states.get(seat) in {None, "pending", "running", "switching", "waiting"}:
+                    states[seat] = "cancelled"
         reviews = [seat for seat in active if seat.startswith("analyst_")]
         summary = None
+        terminal_details = {}
         files = []
         if task["status"] in ("ready_to_apply", "completed", "applied", "rolled_back"):
             decision = self.engine.runs_dir / str(task["task_id"]) / "council" / "decision.md"
+            if task["playbook_id"] == "council_decision":
+                snapshot = self.state_db.get_routing_snapshot(only_usable=False)
+                terminal_details["subscription_usage"] = self.subscription_usage(
+                    snapshot["routes"], snapshot["pool_states"]
+                )
+                proof, _ = self.read_deliverables({"deliverables_path": decision.parent.parent / "deliverables.json"})
+                for assignment in (proof or {}).get("verification", {}).get("routes_used", []):
+                    if assignment.get("stage") == "decision" and "same_family_analysts" in assignment:
+                        terminal_details["same_family_analysts"] = assignment["same_family_analysts"]
             if task["playbook_id"] != "council_decision" and active:
                 run = decision.parent.parent
                 decision = run / "stages" / (active[-1] + ".md")
@@ -949,7 +975,7 @@ class ControlService:
                     with decision.open(encoding="utf-8") as stream:
                         content = stream.read(65537)
                     if task["playbook_id"] == "council_decision":
-                        summary = decision_summary(content)
+                        summary = decision_summary(content, 65536, formatted=True)
                     else:
                         lines = [line.strip() for line in content[:4096].splitlines() if line.strip()]
                         summary = "\n".join(lines[:14])[:1200]
@@ -970,6 +996,7 @@ class ControlService:
                          or (planned[seat] and routes.get(seat) and routes[seat] != planned[seat])],
             "next_wakeup_at": task.get("next_wakeup_at"),
             "summary": summary,
+            **terminal_details,
         }
 
     def build_blocker_summary(
@@ -1074,13 +1101,17 @@ class ControlService:
             suggested_actions = ["先核对工作区差异和已保存的修改，避免重复写入。"]
             suggested_actions_en = ["Review the workspace diff and saved changes before continuing."]
         elif status == "waiting_quota":
-            reason_zh, reason_en = "等待可用额度或独立席位", "Waiting for quota or an independent seat"
+            reason_zh, reason_en = {
+                "quota_exhausted": ("订阅窗口额度已耗尽", "Subscription window exhausted"),
+                "quota_critical": ("订阅窗口余量仅剩 1% 或更少", "Subscription window at or below 1%"),
+                "rate_limit_429": ("渠道短时限流", "Temporary rate limit"),
+            }.get(code_lc, ("等待可用额度或独立席位", "Waiting for quota or an independent seat"))
             suggested_actions = [
-                "查看额度重置时间，等待额度恢复后继续执行。",
+                ("暂停时间结束后可检查渠道。" if next_wakeup_at else "额度重置时间未知，请先核实渠道余量。"),
                 "如需立即执行，可重新配置并改选其他可用订阅渠道。",
             ]
             suggested_actions_en = [
-                "Check the quota reset time and resume once quota is available.",
+                ("Check availability after the pause." if next_wakeup_at else "Reset time unknown. Check quota first."),
                 "Reconfigure with another available subscription channel to start sooner.",
             ]
         elif any(k in code_lc for k in ("quota", "rate_limit", "429", "cooldown", "all_routes_exhausted")):
@@ -1150,10 +1181,14 @@ class ControlService:
                 "Check the failed stage details and stage_errors.log.",
                 "Reconfigure the model or resume from the checkpoint.",
             ]
+        if status == "waiting_quota":
+            suggested_actions.insert(0, f"任务不会自动重试。恢复后请手动运行 hgrid resume {task_id}。")
+            suggested_actions_en.insert(0, f"No automatic retries. When available, run hgrid resume {task_id}.")
         return {
             "status": status,
             "stage_id": stage_id,
             "code": code,
+            **({"auto_resume": False, "resume_command": f"hgrid resume {task_id}"} if status == "waiting_quota" else {}),
             "user_message": sanitize_text(user_message) if user_message else None,
             "detail_excerpt": detail_excerpt,
             "reason_zh": reason_zh,

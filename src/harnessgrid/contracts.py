@@ -183,7 +183,7 @@ class ClassifiedFailure:
     bucket: FailureBucket
     code: str
     reason: str
-    scope: str = "route"  # "route" | "account"
+    scope: str = "route"  # "route" | "pool" | "account"
     reset_at: str | None = None  # ISO-8601 timestamp if upstream reports quota reset
 
 

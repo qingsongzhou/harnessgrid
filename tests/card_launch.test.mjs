@@ -277,9 +277,9 @@ test("stage timeout and backup coalesce, late chat gets an actionable failure wi
   a.reportEvents("mine", res);
   a.reportEvents("mine", res);
   await new Promise(resolve => setImmediate(resolve));
-  assert.equal(a.sent.length, 2);
+  assert.equal(a.sent.length, 1);
   assert.match(a.sent[0], /stage_timeout.*backup.*second/);
-  assert.match(a.sent[1], /permission_cancelled.*仍在执行/);
+  assert.doesNotMatch(a.sent.join(""), /仍在执行|permission_cancelled/);
   assert.doesNotMatch(a.sent.join(""), /undefined/);
   Object.assign(a.state.data, {status:"failed", last_seq:4, blocker:{
     stage_id:"b", code:"permission_cancelled", reason_zh:"工具授权请求被取消",
@@ -287,9 +287,9 @@ test("stage timeout and backup coalesce, late chat gets an actionable failure wi
   }});
   await a.notifyTaskCompletion("mine","failed");
   await a.notifyTaskCompletion("mine","failed");
-  assert.equal(a.sent.length, 3);
-  assert.match(a.sent[2], /授权请求被取消.*permission_cancelled.*仅允许必要操作/);
-  assert.doesNotMatch(a.sent[2], /private log/);
+  assert.equal(a.sent.length, 2);
+  assert.match(a.sent[1], /授权请求被取消.*permission_cancelled.*仅允许必要操作/);
+  assert.doesNotMatch(a.sent[1], /private log/);
 });
 
 test("busy slot is distinct from exhausted quota, terminal failure stays visible without ui/message", async () => {

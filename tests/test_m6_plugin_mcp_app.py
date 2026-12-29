@@ -133,6 +133,11 @@ class TestM6PluginMCPApp(IsolatedEnvTestCase):
             summary = plan["content"][0]["text"]
             self.assertLess(len(summary.encode()), 600)
             self.assertNotIn("available_models", summary)
+            self.assertIn("one short confirmation sentence", full["host_instruction"])
+            self.assertIn("Do not repeat", summary)
+            from harnessgrid.mcp_server import TOOLS_MANIFEST
+            tool = next(t for t in TOOLS_MANIFEST if t["name"] == "hgrid_plan")
+            self.assertIn(full["host_instruction"], tool["description"])
             pid = full["plan_id"]
             started = call("hgrid_ui_execute_plan", plan_id=pid, pinned_routes={"analyst_c": "__skip__"})
             tid = started["structuredContent"]["task_id"]

@@ -7,7 +7,7 @@ import re
 from ..contracts import ClassifiedFailure, FailureBucket
 
 _RESET_AT_PATTERN = re.compile(
-    r"(?:resets?_at|retry_after_iso|reset_time)\s*[=:]\s*[\"']?(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))[\"']?",
+    r"(?:resets?_at|retry_after_iso|reset_time)[\"']?\s*[=:]\s*[\"']?(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))[\"']?",
     re.IGNORECASE,
 )
 
@@ -100,18 +100,24 @@ def classify_failure(
             reset_at=reset_at,
         )
 
-    # Rate limits / temporary quota windows
+    # A 429/RESOURCE_EXHAUSTED alone does not identify a billing window.
     usage_limit = "usage limit reached" in lower or "hit your usage limit" in lower
+    model_limit = usage_limit and "switch to a different model" in lower
+    if not model_limit and (usage_limit or any(k in lower for k in (
+        "ai credits balance is too low", "quota_exhausted", "quota exhausted",
+        "credits exhausted", "weekly limit reached", "out of ai credits",
+    ))):
+        return ClassifiedFailure(
+            bucket=FailureBucket.FAILOVER_ROUTE, code="quota_exhausted",
+            reason="Subscription quota window exhausted", scope="account", reset_at=reset_at,
+        )
     if usage_limit or any(k in lower for k in ("429", "rate_limit", "rate limit", "resource_exhausted", "too many requests", "quota_exhausted")):
         # A provider suggesting a model switch still allows sibling routes on this account.
-        model_limit = usage_limit and "switch to a different model" in lower
-        account_limit = "usage limit" in lower or "quota_exhausted" in lower
-        scope = "account" if account_limit and not model_limit else "route"
         return ClassifiedFailure(
             bucket=FailureBucket.FAILOVER_ROUTE,
             code="rate_limit_429",
-            reason="Upstream rate limit or quota window reached",
-            scope=scope,
+            reason="Temporary upstream rate limit",
+            scope="route" if model_limit else "pool",
             reset_at=reset_at,
         )
 

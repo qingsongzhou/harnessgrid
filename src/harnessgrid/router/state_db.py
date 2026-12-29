@@ -782,7 +782,7 @@ class StateDB:
             ("deliverables_path", deliverables_path),
             ("proof_path", proof_path),
         ):
-            if val is not None:
+            if val is not None or (col == "next_wakeup_at" and status is not None):
                 updates.append(f"{col} = ?")
                 params.append(val)
         params.append(task_id)
@@ -800,8 +800,8 @@ class StateDB:
             rows = conn.execute(
                 """
                 SELECT * FROM tasks
-                WHERE status = 'waiting_quota' AND next_wakeup_at IS NOT NULL AND next_wakeup_at <= ?
-                ORDER BY next_wakeup_at ASC
+                WHERE status = 'waiting_quota' AND julianday(next_wakeup_at) <= julianday(?)
+                ORDER BY julianday(next_wakeup_at) ASC
                 """,
                 (cutoff,),
             ).fetchall()

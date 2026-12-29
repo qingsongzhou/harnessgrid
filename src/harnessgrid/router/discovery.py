@@ -37,6 +37,7 @@ from .state_db import StateDB
 
 QUOTA_SOFT_TTL_SECONDS = 180
 QUOTA_HARD_TTL_SECONDS = 900
+QUOTA_CRITICAL_FRACTION = 0.01
 QUOTA_HYSTERESIS_DEGRADE_THRESHOLD = 0.20
 QUOTA_HYSTERESIS_RECOVER_THRESHOLD = 0.30
 QUOTA_PROBE_DEFAULT_TIMEOUT = 2.0
@@ -782,7 +783,10 @@ def evaluate_quota_snapshot(
                 for w in buckets if w.get("remaining_fraction") == 0
             )
 
-        if prior_exhausted and closed_window(prior_reset, prior.get("observed_at"), previous):
+        prior_left = _fraction(prior.get("remaining_fraction"))
+        if (prior_exhausted or (prior_left is not None and prior_left <= QUOTA_CRITICAL_FRACTION)) and closed_window(
+            prior_reset, prior.get("observed_at"), previous
+        ):
             prior_exhausted = False
             degrade_reason = "expired_quota_window"
             prior_hyst = HysteresisState.NORMAL.value
@@ -885,6 +889,20 @@ def evaluate_quota_snapshot(
             hyst_state = HysteresisState.NORMAL.value
             effective_tier = static_tier
             effective_source = static_source
+
+    # A cache timeout is not evidence of a refill. Preserve a known near-empty
+    # window until its reset or a newer live reading, without inventing a zero.
+    if freshness == QuotaFreshness.UNKNOWN.value and not exhausted:
+        for left, end, observed, buckets in (
+            (_fraction(rem_raw), reset_at, obs_iso, windows),
+            (_fraction(prior.get("remaining_fraction")), prior_reset, prior.get("observed_at"), previous),
+        ):
+            until = _parse_iso_utc(end)
+            if left is not None and 0 < left <= QUOTA_CRITICAL_FRACTION and until and until > ref:
+                rem, reset_at, obs_iso, windows = left, end, observed, buckets
+                effective_tier, hyst_state = QuotaTier.SCARCE, HysteresisState.DEGRADED.value
+                degrade_reason = "quota_critical"
+                break
 
     if active_cooldown is not None:
         cd_blocked = _parse_iso_utc(str(active_cooldown.get("blocked_at") or ""))
@@ -1429,7 +1447,7 @@ def sync_discovered_routes(
             snap.windows_json,
         )
         for pool_id, snap in snapshots.items()
-        if snap.freshness != QuotaFreshness.UNKNOWN.value or snap.exhausted or snap.degrade_reason == "expired_quota_window"
+        if snap.freshness != QuotaFreshness.UNKNOWN.value or snap.exhausted or snap.degrade_reason in {"expired_quota_window", "quota_critical"}
     ]
     pool_cooldown_rows = [
         (
