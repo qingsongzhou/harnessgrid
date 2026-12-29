@@ -36,15 +36,20 @@ def interrupted(db, key, code):
 def inspect_worker(db, key):
     row = db.get_task(key)
     path = marker(db, key)
-    if row and row["status"] == "running" and path.exists() and path.stat().st_size:
+    if row and path.exists() and path.stat().st_size:
+        if row["status"] != "running" and path.read_bytes() == b"done":
+            return row
         lock = acquire(path)
         if lock:
             with lock:
                 row = db.get_task(key)
-                if row["status"] == "running" and path.stat().st_size:
+                if row and row["status"] == "running" and path.stat().st_size:
                     interrupted(db, key, "worker_lost")
                     row = db.get_task(key)
         else:
+            # The worker may have stored the terminal status but still be writing the
+            # last event or checkpoint. Observers must not stop before that tail.
+            row["status"] = "running"
             row["heartbeat_age_seconds"] = max(0, int(time.time() - path.stat().st_mtime))
     return row
 
@@ -57,6 +62,8 @@ def guarded(method):
         if not key and not resume:
             key = kwargs["task_id"] = "tsk_" + uuid.uuid4().hex[:10]
         db = self.state_db
+        if resume and not db.get_task(key):
+            return dict(task_id=key, status="failed", error_code="task_not_found")
         path = marker(db, key)
         ensure_secure_dir(path.parent)
         lock = acquire(path)
@@ -64,9 +71,12 @@ def guarded(method):
             return dict(task_id=key, status="running", error_code="worker_busy")
         with lock:
             row = db.get_task(key)
-            incomplete = (row and resume and row["status"] == "ready_to_apply"
-                          and row["playbook_id"] == "council_decision"
-                          and "decision" not in self._load_checkpoint(self.runs_dir / key)["completed_stages"])
+            incomplete = False
+            if row and resume and row["status"] == "ready_to_apply" and row["playbook_id"] == "council_decision":
+                try:
+                    incomplete = "decision" not in self._load_checkpoint(self.runs_dir / key)["completed_stages"]
+                except (OSError, ValueError):
+                    return self._invalid_resume(key, "invalid_resume_checkpoint")
             if row and not incomplete and (not resume or row["status"] not in ("running", "waiting_quota", "failed")):
                 return dict(task_id=key, status=row["status"], replayed=True)
             lock.seek(0)
@@ -84,11 +94,15 @@ def guarded(method):
             try:
                 if resume and row:
                     db.settle_interrupted(key)
-                    self._emit_event(task_id=key, event_type="worker_resumed",
-                                     user_message="正在从上次保存的进度恢复。", tech_detail={"from": row["status"]})
                 result = method(self, *args, **kwargs)
                 if result.get("stopped_after"):
                     lock.truncate(0)
+                elif result.get("status") != "running":
+                    # Preserve evidence that a worker owned the task for lost-worker checks.
+                    lock.seek(0)
+                    lock.write("done")
+                    lock.truncate()
+                    lock.flush()
                 return result
             except BaseException:
                 if (db.get_task(key) or {}).get("status") == "running":

@@ -488,8 +488,21 @@ class WorkflowEngine:
 
     def _load_checkpoint(self, run_dir: Path) -> dict[str, Any]:
         cp_path = run_dir / "checkpoint.json"
-        if cp_path.is_file():
-            return json.loads(cp_path.read_text(encoding="utf-8"))
+        try:
+            cp = json.loads(cp_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            pass  # New tasks and interruptions before the first checkpoint.
+        else:
+            if (not isinstance(cp, dict)
+                    or not all(isinstance(cp.get(k), list) for k in
+                               ("completed_stages", "implementer_families", "routes_used", "failovers"))
+                    or not isinstance(cp.get("stage_outputs"), dict)
+                    or not all(isinstance(cp.get(k, {}), dict) for k in ("stage_hashes", "group_outputs", "group_absent"))
+                    # Explicitly skipped optional seats are complete without producing text.
+                    or not all(isinstance(k, str) and (k in cp["stage_outputs"] or k in OPTIONAL_SKIPPABLE_ANALYSTS)
+                               for k in cp["completed_stages"])):
+                raise ValueError("Invalid checkpoint")
+            return cp
         return {
             "completed_stages": [],
             "stage_outputs": {},
@@ -1274,32 +1287,49 @@ class WorkflowEngine:
             stop_after_stage=stop_after_stage,
         )
 
+    def _invalid_resume(self, task_id: str, code: str) -> dict[str, Any]:
+        message = ("断点损坏或缺失，请先恢复已保存的进度，避免重复执行。"
+                   if code == "invalid_resume_checkpoint" else "执行计划或工作区不完整，请核对后重新准备。")
+        self._emit_event(task_id=task_id, event_type="task_failed_closed",
+                         user_message=message, tech_detail={"code": code})
+        self.state_db.update_task(task_id, status="failed")
+        return dict(task_id=task_id, status="failed", error_code=code)
+
     @guarded
     def resume_task(self, task_id: str, *, stop_after_stage: str | None = None) -> dict[str, Any]:
         task_row = self.state_db.get_task(task_id)
         if not task_row:
-            raise KeyError(f"Task not found: {task_id!r}")
+            return dict(task_id=task_id, status="failed", error_code="task_not_found")
         run_dir = self.runs_dir / task_id
-        plan_payload = json.loads((run_dir / "plan.json").read_text(encoding="utf-8"))
-        if sha256_json(plan_payload) != task_row["plan_sha256"] or not task_row.get("sandbox_path"):
-            self._emit_event(task_id=task_id, event_type="task_failed_closed",
-                             user_message="执行计划或工作区不完整，请核对后重新准备。",
-                             tech_detail={"code": "invalid_resume_plan"})
-            self.state_db.update_task(task_id, status="failed")
-            return dict(task_id=task_id, status="failed", error_code="invalid_resume_plan")
+        try:
+            plan_payload = json.loads((run_dir / "plan.json").read_text(encoding="utf-8"))
+        except (ValueError, OSError):
+            return self._invalid_resume(task_id, "invalid_resume_plan")
+        if (not isinstance(plan_payload, dict) or not plan_payload.get("playbook_id")
+                or sha256_json(plan_payload) != task_row["plan_sha256"] or not task_row.get("sandbox_path")
+                or not Path(task_row["sandbox_path"]).is_dir()):
+            return self._invalid_resume(task_id, "invalid_resume_plan")
+        events = self.state_db.list_events(task_id)
+        try:
+            cp = self._load_checkpoint(run_dir)
+        except (OSError, ValueError):
+            return self._invalid_resume(task_id, "invalid_resume_checkpoint")
+        if not (run_dir / "checkpoint.json").is_file() and any(e["event_type"] == "stage_completed" for e in events):
+            return self._invalid_resume(task_id, "invalid_resume_checkpoint")
         playbook = build_effective_playbook(plan_payload["playbook_id"], **plan_payload.get("workflow", {}))
         driver = self._driver_for_task(task_row)
         sandbox = self._sandbox_from_task(task_row)
-        events = self.state_db.list_events(task_id)
         last = next((e for e in reversed(events) if e.get("stage_id")), {})
-        cp = self._load_checkpoint(run_dir)
         partial_meta = cp.get("partial_side_effect") if isinstance(cp, Mapping) else None
         partial = (
             partial_meta.get("stage_id")
             if isinstance(partial_meta, Mapping) and partial_meta.get("stage_id")
             else (last.get("stage_id") if (last.get("tech_detail") or {}).get("code") == "partial_write" else None)
         )
-        if partial and isinstance(partial_meta, Mapping):
+        if not (partial and isinstance(partial_meta, Mapping)):
+            self._emit_event(task_id=task_id, event_type="worker_resumed",
+                             user_message="正在从上次保存的进度恢复。", tech_detail={"from": task_row["status"]})
+        else:
             self._emit_event(
                 task_id=task_id,
                 stage_id=str(partial),

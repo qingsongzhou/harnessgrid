@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+import io
+import json
 import tempfile
+from contextlib import redirect_stdout
+from unittest.mock import patch
 import unittest
 from pathlib import Path
 
 from harnessgrid.config import load_config
+from harnessgrid.cli import main
 from harnessgrid.contracts import RouteSpec
 from harnessgrid.mcp_server import HarnessGridMCPServer
 from harnessgrid.router.state_db import StateDB
-from harnessgrid.security import atomic_write_json
+from harnessgrid.security import atomic_write_json, sha256_json
 from harnessgrid.workflow.engine import WorkflowEngine
 from tests._env import IsolatedEnvTestCase
 
@@ -60,6 +65,104 @@ auto_discover_harnesses = false
             plan_sha256="",
             status=status,
         )
+
+    def cli(self, *args):
+        with redirect_stdout(io.StringIO()) as output:
+            rc = main(["--config", str(self.cfg_path), "--state-dir", str(self.state_dir), *args])
+        return rc, output.getvalue()
+
+    def test_recover_task_id_and_follow_once_through_pause(self):
+        key = "tsk_trace"
+        self.create_task(key, "code_strict", "running")
+        recent = self.server._call_tool("hgrid_status", {})
+        self.assertEqual(set(recent["tasks"][0]), {"task_id", "playbook_id", "status", "created_at", "updated_at"})
+        self.assertEqual(json.loads(self.cli("status", "--json")[1]), recent)
+        self.db.append_event(task_id=key, stage_id="implement", event_type="stage_started",
+                             user_message="entered-stage", tech_detail={})
+        def pause(_):
+            self.db.append_event(task_id=key, stage_id="implement", event_type="waiting_quota",
+                                 user_message="slot-paused", tech_detail={"pool_busy": True})
+            self.db.update_task(key, status="waiting_quota")
+        with patch("harnessgrid.cli.time.sleep", side_effect=pause):
+            rc, output = self.cli("status", "pln_trace", "--follow")
+        self.assertEqual(rc, 0)
+        self.assertEqual(output.count("entered-stage"), 1)
+        self.assertEqual(output.count("slot-paused"), 1)
+        self.assertIn("pool_busy", output)
+        current = json.loads(self.cli("status", key, "--json")[1])
+        self.assertIn("execution_summary", current)
+        self.assertIn("槽位", current["blocker"]["reason_zh"])
+
+    def test_status_waits_for_worker_to_publish_final_reason(self):
+        from harnessgrid.workflow.runtime import acquire, marker, inspect_worker
+        key = "tsk_tail"
+        self.create_task(key, "code_strict", "running")
+        path = marker(self.db, key)
+        path.parent.mkdir(exist_ok=True)
+        with acquire(path) as lock:
+            lock.write("active")
+            lock.flush()
+            self.db.update_task(key, status="failed")
+            self.assertEqual(inspect_worker(self.db, key)["status"], "running")
+            self.db.append_event(task_id=key, event_type="task_failed_closed", user_message="超时",
+                                 tech_detail={"code": "stage_timeout"})
+        result = self.server.control.poll_events(task_id=key)
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["blocker"]["code"], "stage_timeout")
+
+    def test_follow_detaches_without_interrupting_the_worker(self):
+        self.create_task("tsk_detach", "code_strict", "running")
+        with patch("harnessgrid.cli.time.sleep", side_effect=KeyboardInterrupt):
+            rc, output = self.cli("status", "tsk_detach", "-f")
+        self.assertEqual(rc, 130)
+        self.assertIn("hgrid status tsk_detach", output)
+        self.assertEqual(self.db.get_task("tsk_detach")["status"], "running")
+
+    def test_quorum_reports_permission_root_and_ignores_previous_attempt(self):
+        key = "tsk_blocked"
+        self.create_task(key, "council_decision", "failed")
+        self.db.append_event(task_id=key, event_type="task_failed", user_message="评审不足",
+                             tech_detail={"failed_stages": [
+                                 {"stage_id": "analyst_a", "error_code": "invalid_report"},
+                                 {"stage_id": "analyst_b", "error_code": "permission_cancelled"}]})
+        result = self.server._call_tool("hgrid_status", {"task_id": key})["blocker"]
+        self.assertEqual((result["stage_id"], result["code"]), ("analyst_b", "permission_cancelled"))
+        self.assertIn("必要操作", result["suggested_actions"][0])
+        self.assertEqual(len(result["failed_stages"]), 2)
+        self.db.append_event(task_id=key, event_type="worker_resumed", user_message="恢复", tech_detail={})
+        self.db.append_event(task_id=key, event_type="task_failed_closed", user_message="中断",
+                             tech_detail={"code": "worker_lost"})
+        current = self.server._call_tool("hgrid_status", {"task_id": key})["blocker"]
+        self.assertIsNone(current["stage_id"])
+        self.assertEqual(current["code"], "worker_lost")
+        self.assertEqual(self.cli("status", key, "-f")[0], 1)
+
+    def test_bad_state_cannot_replay_completed_seats_or_hide_task_status(self):
+        self.assertEqual(self.cli("resume", "tsk_missing")[0], 1)
+        key = "tsk_recover"
+        plan = {"playbook_id": "council_decision"}
+        self.db.create_task(task_id=key, idempotency_key=key, title="test", goal="test",
+                            playbook_id="council_decision", workspace_driver="read_only_ref",
+                            source_path=str(self.ws), plan_sha256=sha256_json(plan), status="failed")
+        run = self.server.control.engine.runs_dir / key
+        run.mkdir(parents=True)
+        path = run / "deliverables.json"
+        path.write_text("{")
+        self.db.update_task(key, sandbox_path=str(self.ws), deliverables_path=str(path))
+        self.db.append_event(task_id=key, event_type="stage_completed", user_message="done",
+                             stage_id="analyst_a", tech_detail={})
+        self.assertIn("deliverables_unreadable", self.server._call_tool("hgrid_status", {"task_id": key})["warnings"])
+        with patch.object(WorkflowEngine, "_execute_from_checkpoint") as invoke:
+            self.assertIn("invalid_resume_plan", self.cli("resume", key)[1])
+            atomic_write_json(run / "plan.json", plan)
+            for broken in (None, "{", "[]", "{}"):
+                if broken is not None:
+                    (run / "checkpoint.json").write_text(broken)
+                rc, output = self.cli("resume", key)
+                self.assertEqual(rc, 1)
+                self.assertIn("invalid_resume_checkpoint", output)
+            invoke.assert_not_called()
+        self.assertNotIn("worker_resumed", [e["event_type"] for e in self.db.list_events(key)])
 
     def test_preset_snapshot_preserved_and_execution_summary_reports_changes_and_timings(self) -> None:
         plan = self.server.control.plan_task(

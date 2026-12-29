@@ -107,6 +107,17 @@ class TestM4DaemonMCPConnectDemo(IsolatedEnvTestCase):
                 task_id = body["result"]["task_id"]
                 self.assertEqual(body["result"]["status"], "ready_to_apply")
 
+                for suffix in ("", "/" + task_id):
+                    req = urllib.request.Request(f"{base}/v1/tasks{suffix}", headers={"Authorization": f"Bearer {token}"})
+                    with urllib.request.urlopen(req, timeout=5) as resp:
+                        current = json.load(resp)
+                    if suffix:
+                        self.assertIsNone(current["blocker"])
+                        self.assertEqual(current["warnings"], [])
+                    else:
+                        self.assertEqual(current["tasks"][0]["task_id"], task_id)
+                        self.assertNotIn("goal", current["tasks"][0])
+
                 # 4. SSE event stream emits valid event.v1 frames
                 sse_req = urllib.request.Request(
                     f"{base}/v1/tasks/{task_id}/events",

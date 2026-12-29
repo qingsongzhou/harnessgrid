@@ -442,10 +442,34 @@ class ControlService:
     def _list_recent_tasks(self, limit: int = 12) -> list[dict[str, Any]]:
         with self.state_db.read_conn() as conn:
             rows = conn.execute(
-                "SELECT task_id, playbook_id, status, title, created_at, updated_at FROM tasks ORDER BY created_at DESC LIMIT ?",
+                "SELECT task_id, playbook_id, status, title, created_at, updated_at FROM tasks "
+                "ORDER BY created_at DESC, rowid DESC LIMIT ?",
                 (limit,),
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def recent_tasks(self) -> dict[str, Any]:
+        """Recover a lost task ID without exposing other tasks' prompts or workspaces."""
+        from .workflow.runtime import inspect_worker
+        fields = ("task_id", "playbook_id", "status", "created_at", "updated_at")
+        tasks = []
+        for item in self._list_recent_tasks():
+            if item["status"] == "running":
+                item = inspect_worker(self.state_db, item["task_id"]) or item
+            tasks.append({k: item[k] for k in fields})
+        return {"ok": True, "tasks": tasks}
+
+    @staticmethod
+    def read_deliverables(task: Mapping[str, Any]) -> tuple[dict[str, Any] | None, list[str]]:
+        if not task.get("deliverables_path"):
+            return None, []
+        try:
+            data = json.loads(Path(task["deliverables_path"]).read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data, []
+        except (OSError, ValueError):
+            pass
+        return None, ["deliverables_unreadable"]
 
     def _route_preview(self) -> dict[str, list[dict[str, Any]]]:
         selector = SmartSelector(self.config, self.state_db)
@@ -859,13 +883,17 @@ class ControlService:
             if task["playbook_id"] != "council_decision" and active:
                 run = decision.parent.parent
                 decision = run / "stages" / (active[-1] + ".md")
-                if (run / "deliverables.json").is_file():
-                    proof = json.loads((run / "deliverables.json").read_text(encoding="utf-8"))
-                    files = proof.get("preview", {}).get("files_changed", [])[:30]
+                proof, _ = self.read_deliverables({"deliverables_path": run / "deliverables.json"})
+                preview = (proof or {}).get("preview")
+                if isinstance(preview, dict) and isinstance(preview.get("files_changed"), list):
+                    files = preview["files_changed"][:30]
             if decision.is_file():
-                with decision.open(encoding="utf-8") as stream:
-                    lines = [line.strip() for line in stream.read(4096).splitlines() if line.strip()]
-                summary = "\n".join(lines[:14])[:1200]
+                try:
+                    with decision.open(encoding="utf-8") as stream:
+                        lines = [line.strip() for line in stream.read(4096).splitlines() if line.strip()]
+                    summary = "\n".join(lines[:14])[:1200]
+                except (OSError, UnicodeError):
+                    summary = None
         return {
             "completed_reviews": sum(states.get(seat) == "complete" for seat in reviews),
             "total_reviews": len(reviews),
@@ -895,25 +923,42 @@ class ControlService:
         stage_id: str | None = None
         code: str | None = None
         user_message: str | None = None
+        next_wakeup_at = None
+        failed_stages: list[dict[str, str]] = []
         for ev in reversed(all_events):
             ev_type = ev.get("event_type")
+            if ev_type == "worker_resumed":
+                break
             if ev_type not in {
                 "stage_failed", "stage_timeout", "task_failed_closed", "waiting_quota",
-                "task_waiting_quota", "route_failover", "task_failed",
+                "task_waiting_quota", "stage_invalid_report", "task_failed",
             }:
                 continue
             detail = ev.get("tech_detail") or {}
-            event_code = detail.get("code")
+            event_code = detail.get("code") or detail.get("error_code")
             if ev_type in {"waiting_quota", "task_waiting_quota"}:
-                event_code = event_code or "waiting_quota"
+                if status != "waiting_quota":
+                    continue
+                next_wakeup_at = detail.get("next_wakeup_at")
+                event_code = "pool_busy" if detail.get("pool_busy") else (event_code or "waiting_quota")
             if ev_type == "task_failed" and detail.get("failed_stages"):
-                event_code = event_code or "quorum_insufficient"
+                # Quorum loss is a consequence. Keep the affected seat and its cause together.
+                failed_stages = [
+                    {"stage_id": str(item["stage_id"]), "code": str(item["error_code"])}
+                    for item in detail["failed_stages"]
+                    if isinstance(item, Mapping) and item.get("stage_id") and item.get("error_code")
+                ]
+                if failed_stages:
+                    root = next((s for s in failed_stages if "permission" in s["code"]), failed_stages[0])
+                    stage_id, event_code = root["stage_id"], root["code"]
+                else:
+                    event_code = event_code or "quorum_insufficient"
             if not user_message:
                 user_message = str(ev.get("user_message") or "").strip() or None
             stage_id = stage_id or ev.get("stage_id")
             if code is None and event_code:
                 code = str(event_code)
-            if stage_id and code:
+            if code:
                 break
         if not user_message and all_events:
             last = all_events[-1]
@@ -942,8 +987,32 @@ class ControlService:
                     detail_excerpt = sanitize_text(raw)[-1500:]
                     break
 
-        code_lc = (code or "").lower()
-        if status == "waiting_quota":
+        code = code or ("waiting_quota" if status == "waiting_quota" else "unknown_failure")
+        code_lc = code.lower()
+        reason_zh, reason_en = "执行受阻", "Execution blocked"
+        if code_lc == "pool_busy":
+            reason_zh, reason_en = "并发槽位已满", "Concurrency limit reached"
+            suggested_actions = ["等待其他任务释放槽位，再从断点继续。已完成的报告会保留。"]
+            suggested_actions_en = ["Wait for a slot to free up, then resume. Saved reports are retained."]
+        elif code_lc in {"permission_denied", "permission_cancelled", "verifier_read_denied", "turn_cancelled"}:
+            reason_zh, reason_en = {
+                "permission_denied": ("工具权限被拒绝", "Tool permission denied"),
+                "permission_cancelled": ("工具授权请求被取消", "Tool permission request cancelled"),
+                "verifier_read_denied": ("验证席读取权限不足", "Verifier read access denied"),
+                "turn_cancelled": ("模型执行被取消", "Model turn cancelled"),
+            }[code_lc]
+            suggested_actions = ["核对受阻席位的工具请求和工作目录，仅允许必要操作，确认后从断点恢复。"]
+            suggested_actions_en = ["Check the seat's tool request and workspace. Allow only required operations, then resume."]
+        elif code_lc in {"invalid_resume_plan", "invalid_resume_checkpoint", "invalid_stage_artifact"}:
+            reason_zh, reason_en = "已保存的计划、断点或产物未通过校验", "Saved run data failed validation"
+            suggested_actions = ["从可信备份还原对应文件和工作区，核对一致后再恢复，避免重复执行。"]
+            suggested_actions_en = ["Restore the affected files and workspace from a trusted backup before resuming."]
+        elif code_lc == "partial_write":
+            reason_zh, reason_en = "中断前已产生部分改动", "Partial changes detected"
+            suggested_actions = ["先核对工作区差异和已保存的修改，避免重复写入。"]
+            suggested_actions_en = ["Review the workspace diff and saved changes before continuing."]
+        elif status == "waiting_quota":
+            reason_zh, reason_en = "等待可用额度或独立席位", "Waiting for quota or an independent seat"
             suggested_actions = [
                 "查看额度重置时间，等待额度恢复后继续执行。",
                 "如需立即执行，可重新配置并改选其他可用订阅渠道。",
@@ -953,6 +1022,7 @@ class ControlService:
                 "Reconfigure with another available subscription channel to start sooner.",
             ]
         elif any(k in code_lc for k in ("quota", "rate_limit", "429", "cooldown", "all_routes_exhausted")):
+            reason_zh, reason_en = "额度或可用线路受限", "Quota or route unavailable"
             suggested_actions = [
                 "检查订阅渠道的可用额度，恢复后从断点继续，或改选其他可用订阅渠道。",
             ]
@@ -960,6 +1030,7 @@ class ControlService:
                 "Check subscription quota, then resume when quota is available or select another channel.",
             ]
         elif "timeout" in code_lc or "deadline" in code_lc:
+            reason_zh, reason_en = "阶段执行超时", "Stage timed out"
             suggested_actions = [
                 "查看超时环节日志，确认卡住的位置。可缩小任务范围或换用响应更快的模型后重试。",
             ]
@@ -967,11 +1038,13 @@ class ControlService:
                 "Check the timed-out stage logs, then retry with a smaller scope or faster model.",
             ]
         elif any(k in code_lc for k in ("worker_lost", "worker_error", "interrupt")):
+            reason_zh, reason_en = "执行进程中断", "Worker interrupted"
             suggested_actions = [
                 "检查目标工作区与最后一次调用日志，确认无残留冲突后从断点恢复。",
             ]
             suggested_actions_en = ["Inspect the workspace and last run log, then resume from the checkpoint."]
         elif any(k in code_lc for k in ("quorum", "invalid", "empty", "preamble")):
+            reason_zh, reason_en = "有效报告不足", "Insufficient valid reports"
             suggested_actions = [
                 "查看缺席或无效席位的错误详情（stage_errors.log）。",
                 "重新配置并更换异常席位模型，或调整并行评审人数后重试。",
@@ -981,6 +1054,7 @@ class ControlService:
                 "Replace the affected model or adjust the review seats, then retry.",
             ]
         elif any(k in code_lc for k in ("gate", "check", "repair", "verify", "fail_closed")):
+            reason_zh, reason_en = "验证未通过", "Verification failed"
             suggested_actions = [
                 "查看 stage_errors.log 与失败的验证输出，确认具体报错原因。",
                 "修正问题或调整验证命令后重新执行。",
@@ -1004,6 +1078,10 @@ class ControlService:
             "code": code,
             "user_message": sanitize_text(user_message) if user_message else None,
             "detail_excerpt": detail_excerpt,
+            "reason_zh": reason_zh,
+            "reason_en": reason_en,
+            "failed_stages": failed_stages,
+            "next_wakeup_at": next_wakeup_at,
             "suggested_actions": suggested_actions,
             "suggested_actions_en": suggested_actions_en,
         }
@@ -1241,7 +1319,9 @@ class ControlService:
             deliv_path = run_dir / "deliverables.json"
             if not deliv_path.is_file():
                 return {"ok": False, "error": "artifact_not_found:diff_summary"}
-            data = json.loads(deliv_path.read_text(encoding="utf-8"))
+            data, warnings = self.read_deliverables({"deliverables_path": deliv_path})
+            if warnings or not data or not all(isinstance(data.get(k, {}), dict) for k in ("preview", "verification")):
+                return {"ok": False, "error": "deliverables_unreadable"}
             summary_text = json.dumps(
                 {
                     "files_changed": data.get("preview", {}).get("files_changed", []),

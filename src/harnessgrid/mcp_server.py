@@ -153,12 +153,11 @@ TOOLS_MANIFEST: list[dict[str, Any]] = [
     },
     {
         "name": "hgrid_status",
-        "description": "Read status without rendering a card. Use the task ID or original pln_ ID. "
+        "description": "Read status without rendering a card. Omit task_id to list recent tasks. Use the task ID or original pln_ ID. "
                        "Acknowledge each launch once. For switched seats report the final model, subscription "
                        "and backup priority from council_progress.assignments (0 = primary).",
         "inputSchema": {
             "type": "object",
-            "required": ["task_id"],
             "properties": {"task_id": {"type": "string"}},
         },
     },
@@ -976,6 +975,8 @@ class HarnessGridMCPServer:
             return enforce_response_size_guard({"view": "run", **res})
 
         if name == "hgrid_status":
+            if "task_id" not in arguments:
+                return self.control.recent_tasks()
             task_id = str(arguments["task_id"])
             if task_id.startswith("pln_"):
                 task_id = "tsk_" + task_id.removeprefix("pln_")
@@ -987,15 +988,17 @@ class HarnessGridMCPServer:
                     return {"view": "run", "task_id": task_id, "playbook_id": pending[1],
                             "status": "running", "last_seq": 0, "events": []}
                 return {"error": f"task not found: {task_id}"}
-            deliverables = None
+            deliverables, warnings = self.control.read_deliverables(task)
             council_decision_md = None
-            if task.get("deliverables_path") and Path(task["deliverables_path"]).is_file():
+            if task.get("deliverables_path"):
                 deliv_path = Path(task["deliverables_path"])
-                deliverables = json.loads(deliv_path.read_text(encoding="utf-8"))
                 decision_file = deliv_path.parent / "council" / "decision.md"
-                if decision_file.is_file():
+                try:
                     with decision_file.open(encoding="utf-8") as stream:
                         council_decision_md = stream.read(65537)
+                except (OSError, UnicodeError):
+                    if task["playbook_id"] == "council_decision":
+                        warnings.append("decision_unreadable")
             all_events = self.state_db.list_events(task_id)
             events = all_events[-20:] if self.ui_enabled else all_events[-100:]
             timing_info = timings(task, all_events)
@@ -1021,6 +1024,8 @@ class HarnessGridMCPServer:
                 "council_progress": progress,
                 "execution_summary": self.control.build_execution_summary(task, all_events, progress, timing_info),
             }
+            if warnings:
+                payload["warnings"] = warnings
             if self.ui_enabled:
                 payload["artifacts_manifest"] = self.control._artifacts_manifest(task_id)
             # Status is data-only, including in interactive hosts.

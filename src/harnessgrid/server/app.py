@@ -177,18 +177,23 @@ class HarnessGridRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if parts == ["v1", "tasks"]:
+            self._send_json(HTTPStatus.OK, self.server.control.recent_tasks())
+            return
+
         if len(parts) == 3 and parts[0] == "v1" and parts[1] == "tasks":
             from ..workflow.runtime import inspect_worker, timings
             task = inspect_worker(self.server.state_db, parts[2])
             if task:
-                task["timings"] = timings(task, self.server.state_db.list_events(parts[2]))
+                events = self.server.state_db.list_events(parts[2])
+                task["timings"] = timings(task, events)
             if not task:
                 self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "task_not_found"})
                 return
-            deliverables = None
-            if task.get("deliverables_path") and Path(task["deliverables_path"]).is_file():
-                deliverables = json.loads(Path(task["deliverables_path"]).read_text(encoding="utf-8"))
-            self._send_json(HTTPStatus.OK, {"ok": True, "task": task, "deliverables": deliverables})
+            deliverables, warnings = self.server.control.read_deliverables(task)
+            blocker = self.server.control.build_blocker_summary(parts[2], task["status"], events)
+            self._send_json(HTTPStatus.OK, {"ok": True, "task": task, "deliverables": deliverables,
+                                           "warnings": warnings, "blocker": blocker})
             return
 
         if len(parts) == 4 and parts[0] == "v1" and parts[1] == "tasks" and parts[3] == "events":

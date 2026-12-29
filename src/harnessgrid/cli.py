@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 from pathlib import Path
 from typing import Sequence
 
@@ -104,8 +105,10 @@ def build_parser() -> argparse.ArgumentParser:
     usage.add_argument("--json", action="store_true")
 
     p_status = sub.add_parser("status", help="Inspect task status, deliverables, and events")
-    p_status.add_argument("task_id")
-    p_status.add_argument("--json", action="store_true")
+    p_status.add_argument("task_id", nargs="?", help="Task or plan ID. Omit to list recent tasks")
+    status_mode = p_status.add_mutually_exclusive_group()
+    status_mode.add_argument("--json", action="store_true")
+    status_mode.add_argument("--follow", "-f", action="store_true", help="Stream through completion or pause")
 
     p_apply = sub.add_parser("apply", help="Promote verified sandbox changes to target workspace")
     p_apply.add_argument("task_id")
@@ -179,6 +182,28 @@ def _print_usage(report: dict) -> None:
                 print("    " + " | ".join(fields))
     if report.get("pending"):
         print("Refresh pending for " + ", ".join(report["pending"]))
+
+
+def _follow_progress(db: StateDB, task_id: str) -> int:
+    """Read each new event once. The caller fetches the final snapshot and any tail."""
+    from .workflow.runtime import inspect_worker
+    seq, stage = 0, ""
+    start = last = time.monotonic()
+    print(f"{task_id} | Ctrl-C stops watching only", flush=True)
+    while (row := inspect_worker(db, task_id)) and row["status"] == "running":
+        for ev in db.list_events(task_id, after_seq=seq):
+            seq = ev["seq"]
+            stage = ev.get("stage_id") or stage
+            print(f"  [{seq}] ({ev['event_type']}) {ev['user_message']}", flush=True)
+            last = time.monotonic()
+        now = time.monotonic()
+        if now - last >= 15:
+            age = row.get("heartbeat_age_seconds")
+            pulse = f" | last heartbeat {age}s ago" if age is not None else ""
+            print(f"{task_id} | running | watching {int(now - start)}s | last stage {stage or '-'}{pulse}", flush=True)
+            last = now
+        time.sleep(1)
+    return seq
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -480,6 +505,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.command == "run":
+        if not args.json and not args.quiet:
+            print("Checking local channels…", flush=True)
         probed = probe_local_harnesses()
         sync_discovered_routes(cfg, db, probe_report=probed)
         pinned: dict[str, str] = {}
@@ -491,11 +518,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             pinned[stage_key.strip()] = route_val.strip()
 
         if not args.json and not args.quiet:
-            engine = WorkflowEngine(
-                cfg,
-                db,
-                event_callback=lambda ev: print(f"[{ev['event_type']}] {ev['user_message']}", flush=True),
-            )
+            announced = False
+
+            def show_progress(ev):
+                nonlocal announced
+                if not announced:
+                    print(f"Follow: hgrid status {ev['task_id']} --follow", flush=True)
+                    announced = True
+                print(f"[{ev['event_type']}] {ev['user_message']}", flush=True)
+
+            engine = WorkflowEngine(cfg, db, event_callback=show_progress)
 
         res = engine.run_task(
             goal=args.goal,
@@ -513,6 +545,28 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "status":
         from .workflow.runtime import inspect_worker, timings
+        ctl = ControlService(cfg, db, engine=engine)
+        if not args.task_id:
+            if args.follow:
+                print("Use hgrid status <task_id> --follow", file=sys.stderr)
+                return 2
+            recent = ctl.recent_tasks()
+            if args.json:
+                print(json.dumps(recent, ensure_ascii=False, indent=2))
+            elif recent["tasks"]:
+                for row in recent["tasks"]:
+                    print(f"{row['task_id']} | {row['status']} | {row['playbook_id']} | {row['updated_at']}")
+                print("hgrid status <task_id> --follow")
+            else:
+                print("No recent tasks.")
+            return 0
+        if args.task_id.startswith("pln_"):
+            args.task_id = "tsk_" + args.task_id.removeprefix("pln_")
+        try:
+            shown = _follow_progress(db, args.task_id) if args.follow else 0
+        except KeyboardInterrupt:
+            print(f"Stopped watching. Reconnect with hgrid status {args.task_id} --follow")
+            return 130
         task = inspect_worker(db, args.task_id)
         if not task:
             print(json.dumps({"ok": False, "error": "task_not_found"}) if args.json else f"Task not found: {args.task_id}", file=sys.stderr)
@@ -522,9 +576,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         payload = {"ok": True, "task": task, "events": events}
         progress = None
         if task["playbook_id"] == "council_decision":
-            progress = HarnessGridMCPServer(cfg, db, engine=engine).control.council_progress(task, events)
+            progress = ctl.council_progress(task, events)
             payload["council_progress"] = progress
+        blocker = ctl.build_blocker_summary(args.task_id, task["status"], events)
+        if blocker:
+            payload["blocker"] = blocker
         if args.json:
+            payload["execution_summary"] = ctl.build_execution_summary(task, events, progress, task["timings"])
             print(json.dumps(payload, ensure_ascii=False, indent=2))
         else:
             print(f"{task['task_id']} | playbook={task['playbook_id']} | status={task['status']} | events={len(events)}")
@@ -540,7 +598,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                     print(progress["summary"])
                     print(engine.runs_dir / args.task_id / "council" / "decision.md")
             for ev in events:
-                print(f"  [{ev['seq']}] ({ev['event_type']}) {ev['user_message']}")
+                if ev["seq"] > shown:
+                    print(f"  [{ev['seq']}] ({ev['event_type']}) {ev['user_message']}")
+            if blocker:
+                print(f"{blocker['stage_id'] or '-'} | {blocker['code']} | {blocker['reason_zh']}")
+                for suggestion in blocker["suggested_actions"]:
+                    print(f"  - {suggestion}")
+            if task.get("deliverables_path"):
+                print(f"Deliverables: {task['deliverables_path']}")
+        if args.follow and task["status"] == "failed":
+            return 1
         return 0
 
     if args.command == "apply":
@@ -556,7 +623,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "resume":
         res = engine.resume_task(args.task_id) if args.task_id else engine.resume_due_tasks()
         print(json.dumps(res, ensure_ascii=False, indent=2))
-        return 0
+        results = [res] if args.task_id else res
+        return int(any(r.get("status") == "failed" or r.get("error_code") == "worker_busy" for r in results))
 
     if args.command == "worker":
         probed = probe_local_harnesses()
