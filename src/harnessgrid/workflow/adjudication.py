@@ -237,23 +237,47 @@ def build_adjudication_prompt(
     return "\n".join(lines)
 
 
-_FENCED_CODE_RE = re.compile(r"```.*?```", re.S)
-_INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
+_FENCE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})")
+_OUTCOME_CODE_RE = re.compile(r"\b(?:ADOPT_[ABC]|SYNTHESIZE|REJECT_ALL|DEFER)\b", re.I)
+_OUTCOME_DECLARATION_RE = re.compile(
+    r"^[ \t]*(?:#{1,6}[ \t]+)?(?:[-*+][ \t]+)?[*_]{0,2}"
+    r"(?:(?:final(?:[ \t]+decision)?|最终裁决|裁决|结论)[ \t：:]+)?"
+    r"OUTCOME[*_]{0,2}[ \t]*[:：][ \t]*(.*)$", re.I | re.M,
+)
 
-_OUTCOME_TAG_RE = re.compile(
-    r"\bOUTCOME\s*[:：]\s*(ADOPT_A|ADOPT_B|ADOPT_C|SYNTHESIZE|REJECT_ALL|DEFER)\b",
-    re.I,
-)
-_OUTCOME_LINE_RE = re.compile(
-    r"(?m)^[ \t]*(?:(?:#{1,6}[ \t]+)?(?:[-*+][ \t]+)?)(?:\*{1,2})?OUTCOME(?:\*{1,2})?"
-    r"[ \t]*[:：][ \t]*(?:\*{1,2})?([A-Za-z_]+)(?:\*{1,2})?[ \t]*$",
-    re.I,
-)
-_OUTCOME_ANY_LINE_RE = re.compile(
-    r"(?m)^[ \t]*(?:(?:#{1,6}[ \t]+)?(?:[-*+][ \t]+)?)(?:\*{1,2})?OUTCOME(?:\*{1,2})?"
-    r"[ \t]*[:：][ \t]*([^\n]*)",
-    re.I,
-)
+
+def _decision_prose(text: str) -> str:
+    """A quoted example cannot supply fields, votes or an outcome for the real verdict."""
+    lines: list[str] = []
+    fence = ""
+    for line in text.splitlines():
+        if fence:
+            tail = line.strip()
+            if tail.startswith(fence) and not tail.strip(fence[0]):
+                fence = ""
+        elif match := _FENCE_RE.match(line):
+            fence = match.group(1)
+            lines.append("")
+        elif not line.lstrip().startswith(">"):
+            lines.append(line)
+    return "\n".join(lines)
+
+
+def _declared_outcome(text: str) -> tuple[str, bool]:
+    """Allow emphasis and repeated matching declarations, never competing choices."""
+    codes: set[str] = set()
+    invalid = False
+    for match in _OUTCOME_DECLARATION_RE.finditer(text):
+        tail = match.group(1).strip(" \t*_`")
+        found = _OUTCOME_CODE_RE.findall(tail)
+        codes.update(code.upper() for code in found)
+        if not _OUTCOME_CODE_RE.match(tail) or re.search(r"\bOUTCOME\s*[:：]", tail, re.I):
+            invalid = True
+    if len(codes) != 1 or invalid:
+        return "INVALID", len(codes) > 1
+    return next(iter(codes)), False
+
+
 _FIELD_HEADER_RE = re.compile(
     r"(?m)^[ \t]*(?:(?:#{1,6}[ \t]+)?(?:[-*+][ \t]+)?(?:\d+[.)、][ \t]+)?)(?:\*{1,2})?"
     r"(关键依据|未采纳理由|残余风险|改变结论的条件|下一步|反证|最小补证清单|补证清单)"
@@ -270,15 +294,13 @@ _PLACEHOLDER_WHOLE_RE = re.compile(
     r"not\s+available)[。.,，!！；;、:\s()（）\[\]]*$",
     re.I,
 )
-_PLACEHOLDER_SHORT_PREFIX_RE = re.compile(
-    r"^(?:待定|待补|待查|尚待|占位|暂无|未知|无|没有|未提供|不适用|略|无可用|无法提供|"
-    r"不清楚|尚无|待提供|无须|无需补充|"
-    r"(?:tbd|todo|pending|none|unknown|not\s+available|no\s+(?:evidence|counterevidence|checklist))\b)",
-    re.I,
+_PLACEHOLDER_TOKEN_RE = re.compile(
+    r"(?:待定|待补充?|待查|占位符?|暂无|未知|不适用|未提供|无|"
+    r"tbd|todo|pending|none|unknown|n/?a|placeholder)", re.I,
 )
 _ABSENT_SEAT_DISCLOSURE_RE = re.compile(
     r"(?:(?:analyst_|Seat\s*|报告\s*|席位\s*)[ABC](?![A-Za-z])|(?<![A-Za-z])[ABC]\s*席)"
-    r"[ \t]*(?:\([^)\n]{0,40}(?:skip|absent|early_synthesis|quorum|缺席|跳过|未参与|未开启)[^)\n]{0,40}\)|"
+    r"[ \t]*(?:[（(][^）)\n]{0,40}(?:skip|absent|early_synthesis|quorum|缺席|跳过|未参与|未开启)[^）)\n]{0,40}[）)]|"
     r"(?:已)?(?:缺席|跳过|未参与|未开启|未提供|不在场|为空|不可用)|"
     r"(?:is\s+|was\s+)?(?:skipped|absent|unavailable|not\s+participating)\b)",
     re.I,
@@ -292,9 +314,8 @@ def _is_meaningful_field_value(value: str) -> bool:
         return False
     if _PLACEHOLDER_WHOLE_RE.match(cleaned):
         return False
-    if alnum_len < 16 and _PLACEHOLDER_SHORT_PREFIX_RE.match(cleaned):
-        return False
-    return True
+    tokens = re.findall(r"[\w/]+", cleaned)
+    return not all(_PLACEHOLDER_TOKEN_RE.fullmatch(token) for token in tokens)
 
 
 def _extract_structured_fields(cleaned: str) -> dict[str, str]:
@@ -330,6 +351,28 @@ def _extract_structured_fields(cleaned: str) -> dict[str, str]:
     return fields
 
 
+def latest_adjudication_reasons(events: Sequence[Mapping[str, Any]], stage_id: str | None) -> list[str]:
+    """Use only the last rejected attempt in this run, even with older terminal events."""
+    for event in reversed(events):
+        if event.get("event_type") == "worker_resumed":
+            break
+        if event.get("stage_id") != stage_id:
+            continue
+        detail = event.get("tech_detail") or {}
+        if event.get("event_type") == "task_failed_closed":
+            if detail.get("code") != "invalid_adjudication":
+                break
+            if "invalid_reasons" in detail:
+                return list(detail["invalid_reasons"] or ())
+            continue  # Historical terminal events stored only the code.
+        if event.get("event_type") != "stage_invalid_report":
+            continue
+        if detail.get("code") == "invalid_adjudication":
+            return list(detail.get("invalid_reasons") or ())
+        break
+    return []
+
+
 def format_adjudication_repair_hint(decision: Mapping[str, Any]) -> str:
     """Build a concise, actionable repair prompt suffix from structured invalid_reasons."""
     reasons = list(decision.get("invalid_reasons") or [])
@@ -360,67 +403,37 @@ def format_adjudication_repair_hint(decision: Mapping[str, Any]) -> str:
 def parse_adjudication_decision(text: str, *, available_seats: Sequence[str] | None = None) -> dict[str, Any]:
     """Parse structured adjudication outcome and protocol compliance fields from D's Markdown output."""
     cleaned = (text or "").strip()
-    scan_text = _FENCED_CODE_RE.sub("", cleaned)
-    scan_inline_safe = _INLINE_CODE_RE.sub("", scan_text)
+    scan_text = _decision_prose(cleaned)
+    outcome, conflicting_outcomes = _declared_outcome(scan_text)
+    outcome_tag_ok = outcome != "INVALID"
 
-    # 1. Extract explicit OUTCOME declaration (prefer standalone line, fallback to non-code inline tag).
-    line_any = _OUTCOME_ANY_LINE_RE.findall(scan_text)
-    line_valid: list[str] = []
-    has_invalid_outcome_line = False
-    for raw_tail in line_any:
-        m_code = re.match(r"^(?:\*{1,2})?(ADOPT_A|ADOPT_B|ADOPT_C|SYNTHESIZE|REJECT_ALL|DEFER)(?:\*{1,2})?(?:\b|$)", raw_tail.strip(), re.I)
-        if m_code:
-            line_valid.append(m_code.group(1).upper())
-        else:
-            has_invalid_outcome_line = True
-
-    outcome_tag_ok = False
-    conflicting_outcomes = False
-    if line_any:
-        unique_line_outcomes = list(dict.fromkeys(line_valid))
-        if len(unique_line_outcomes) == 1 and not has_invalid_outcome_line:
-            outcome = unique_line_outcomes[0]
-            outcome_tag_ok = True
-        elif len(unique_line_outcomes) > 1:
-            outcome = unique_line_outcomes[0]
-            conflicting_outcomes = True
-        else:
-            outcome = "INVALID"
-    else:
-        inline_tags = [m.upper() for m in _OUTCOME_TAG_RE.findall(scan_inline_safe)]
-        all_inline_outcome_markers = re.findall(r"\bOUTCOME\s*[:：]", scan_inline_safe, re.I)
-        unique_inline = list(dict.fromkeys(inline_tags))
-        if len(unique_inline) == 1 and len(inline_tags) == len(all_inline_outcome_markers):
-            outcome = unique_inline[0]
-            outcome_tag_ok = True
-        elif len(unique_inline) > 1:
-            outcome = unique_inline[0]
-            conflicting_outcomes = True
-        elif re.search(r"暂缓(?:决定|裁决|放行|上线|公开)|\bdefer(?:red)?\b|证据不足.{0,12}暂缓", cleaned, re.I):
+    # Legacy narrative classifications are for analysis only, never a valid declaration.
+    if not outcome_tag_ok and not conflicting_outcomes:
+        if re.search(r"暂缓(?:决定|裁决|放行|上线|公开)|\bdefer(?:red)?\b|证据不足.{0,12}暂缓", scan_text, re.I):
             outcome = "DEFER"
-        elif re.search(r"全部否决|两份报告均(?:错|不成立|否决)|\breject\s+all\b|\bboth\s+reports?\s+(?:are\s+)?wrong\b", cleaned, re.I):
+        elif re.search(r"全部否决|两份报告均(?:错|不成立|否决)|\breject\s+all\b|\bboth\s+reports?\s+(?:are\s+)?wrong\b", scan_text, re.I):
             outcome = "REJECT_ALL"
-        elif re.search(r"采纳\s*(?:报告\s*)?A\b|选\s*A\b|\badopt\s+(?:report\s+)?a\b|\boption\s+a\b", cleaned, re.I) and not re.search(
-            r"综合\s*A\s*[与和及/]\s*B|\bsynthesize\b|\bcombined\s+a\b", cleaned, re.I
+        elif re.search(r"采纳\s*(?:报告\s*)?A\b|选\s*A\b|\badopt\s+(?:report\s+)?a\b|\boption\s+a\b", scan_text, re.I) and not re.search(
+            r"综合\s*A\s*[与和及/]\s*B|\bsynthesize\b|\bcombined\s+a\b", scan_text, re.I
         ):
             outcome = "ADOPT_A"
-        elif re.search(r"采纳\s*(?:报告\s*)?B\b|选\s*B\b|\badopt\s+(?:report\s+)?b\b|\boption\s+b\b", cleaned, re.I) and not re.search(
-            r"综合\s*A\s*[与和及/]\s*B|\bsynthesize\b|\bcombined\s+a\b", cleaned, re.I
+        elif re.search(r"采纳\s*(?:报告\s*)?B\b|选\s*B\b|\badopt\s+(?:report\s+)?b\b|\boption\s+b\b", scan_text, re.I) and not re.search(
+            r"综合\s*A\s*[与和及/]\s*B|\bsynthesize\b|\bcombined\s+a\b", scan_text, re.I
         ):
             outcome = "ADOPT_B"
-        elif re.search(r"采纳\s*(?:报告\s*)?C\b|选\s*C\b|\badopt\s+(?:report\s+)?c\b", cleaned, re.I):
+        elif re.search(r"采纳\s*(?:报告\s*)?C\b|选\s*C\b|\badopt\s+(?:report\s+)?c\b", scan_text, re.I):
             outcome = "ADOPT_C"
-        elif re.search(r"采纳第一份报告", cleaned):
+        elif re.search(r"采纳第一份报告", scan_text):
             outcome = "ADOPT_A"
-        elif re.search(r"采纳第二份报告", cleaned):
+        elif re.search(r"采纳第二份报告", scan_text):
             outcome = "ADOPT_B"
-        elif re.search(r"综合|\bsynthesize\b", cleaned, re.I):
+        elif re.search(r"综合|\bsynthesize\b", scan_text, re.I):
             outcome = "SYNTHESIZE"
         else:
             outcome = "INVALID"
 
     # 2. Structured fields are a necessary condition, not a claim of factual correctness.
-    fields = _extract_structured_fields(cleaned)
+    fields = _extract_structured_fields(scan_text)
     invalid_reasons: list[str] = []
     if conflicting_outcomes:
         invalid_reasons.append("conflicting_outcomes")
@@ -455,7 +468,7 @@ def parse_adjudication_decision(text: str, *, available_seats: Sequence[str] | N
             seat_ok = False
             invalid_reasons.append(f"unsupported_adopted_seat:{adopted}")
 
-    basis = fields.get("关键依据", "")
+    basis = _ABSENT_SEAT_DISCLOSURE_RE.sub("", fields.get("关键依据", ""))
     supported = {
         sid for sid, code in _SEAT_CODE.items()
         if re.search(rf"(?:报告\s*|Seat\s*|analyst_){code}(?![A-Za-z])|(?<![A-Za-z]){code}\s*席", basis, re.I)

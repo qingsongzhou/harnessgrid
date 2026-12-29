@@ -211,12 +211,46 @@ def humanize_stage_failed(
     return f"Stage {stage_id} failed ({family} / {model}, {error_code}{detail})."
 
 
+_DECISION_ERRORS = {
+    "missing_or_invalid_outcome": ("缺少有效的 OUTCOME", "missing or invalid OUTCOME"),
+    "conflicting_outcomes": ("结论相互冲突", "conflicting outcomes"),
+    "unsupported_adopted_seat": ("采纳了缺席席位", "adopted an unavailable seat"),
+    "unavailable_seat_cited": ("引用了缺席席位", "cited an unavailable seat"),
+    "insufficient_synthesized_seats": ("关键依据需引用至少两份有效报告", "cite two available reports in the evidence"),
+    "missing_basis_seat_citation": ("关键依据未引用所采纳的报告", "missing citation for the adopted report"),
+    "missing_counterevidence": ("缺少具体反证", "missing counterevidence"),
+    "missing_evidence_checklist": ("缺少补证清单", "missing evidence checklist"),
+}
+
+
+def humanize_adjudication_resume(task_id: str, *, locale: str | None = None) -> str:
+    if _is_zh(locale):
+        return f"核对裁决后可用 hgrid resume {task_id} 复用有效报告，继续裁决。"
+    return f"Review the verdict, then run hgrid resume {task_id} to reuse valid reports and retry adjudication."
+
+
 def humanize_invalid_review(
     stage_id: str,
     reason_code: str = "empty_review",
     *,
+    invalid_reasons: Sequence[str] = (),
     locale: str | None = None,
 ) -> str:
+    if reason_code == "invalid_adjudication":
+        zh = _is_zh(locale)
+        messages = []
+        for reason in invalid_reasons:
+            code, _, field = reason.partition(":")
+            if code == "missing_field":
+                messages.append(f"缺少「{field}」" if zh else f"missing {field}")
+            elif code == "placeholder_field":
+                messages.append(f"「{field}」缺少具体内容" if zh else f"incomplete {field}")
+            elif code in _DECISION_ERRORS:
+                messages.append(_DECISION_ERRORS[code][0 if zh else 1])
+        details = ("，" if zh else ", ").join(dict.fromkeys(messages))
+        if zh:
+            return "已收到汇总裁决，" + (details or "格式校验未通过") + "。"
+        return "Adjudication received. " + (details[:1].upper() + details[1:] if details else "Format validation failed") + "."
     if _is_zh(locale):
         if reason_code == "pending_roster_review":
             return f"阶段 {stage_id} 仍在等待排班确认，未给出有效结论。"

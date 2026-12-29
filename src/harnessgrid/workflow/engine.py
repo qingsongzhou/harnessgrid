@@ -41,6 +41,7 @@ from ..server.humanizer import (
     humanize_failover,
     humanize_failure,
     humanize_frozen_design_skipped,
+    humanize_adjudication_resume,
     humanize_invalid_review,
     humanize_quorum_degraded,
     humanize_quorum_insufficient,
@@ -1002,11 +1003,21 @@ class WorkflowEngine:
                             invalid_detail: dict[str, Any] = {"route_id": route.route_id, "code": code}
                             if invalid_reasons:
                                 invalid_detail["invalid_reasons"] = invalid_reasons
+                            if (resp.stdout or "").strip():
+                                stages_dir = ensure_secure_dir(self.runs_dir / task_id / "stages")
+                                rejected = sanitize_text(resp.stdout.strip()) + "\n"
+                                if code == "invalid_adjudication":
+                                    # Keep distinct attempts out of the deliverable manifest.
+                                    digest = sha256_bytes(rejected.encode())[:16]
+                                    snapshot = f"{stage.stage_id}.invalid.{digest}.md"
+                                    atomic_write_text(stages_dir / snapshot, rejected)
+                                    invalid_detail["invalid_artifact"] = f"stages/{snapshot}"
+                                atomic_write_text(stages_dir / f"{stage.stage_id}.invalid.md", rejected)
                             self._emit_event(
                                 task_id=task_id,
                                 stage_id=stage.stage_id,
                                 event_type="stage_invalid_report",
-                                user_message=humanize_invalid_review(stage.stage_id, code),
+                                user_message=humanize_invalid_review(stage.stage_id, code, invalid_reasons=invalid_reasons),
                                 tech_detail=invalid_detail,
                             )
                             diag_stderr = resp.stderr or ""
@@ -1016,12 +1027,6 @@ class WorkflowEngine:
                             self._record_stage_error(self.runs_dir / task_id, stage_id=stage.stage_id,
                                                      route_id=route.route_id, exit_code=resp.exit_code,
                                                      error_code=code, stderr=diag_stderr, stdout=resp.stdout)
-                            if (resp.stdout or "").strip():
-                                stages_dir = ensure_secure_dir(self.runs_dir / task_id / "stages")
-                                atomic_write_text(
-                                    stages_dir / f"{stage.stage_id}.invalid.md",
-                                    sanitize_text((resp.stdout or "").strip()) + "\n",
-                                )
                             if stage.write_mode == "read_only" and stage.parallel_group != "custom_parallel":
                                 if (repairing is None and route.cost_mode == CostMode.SUBSCRIPTION_QUOTA
                                         and stage.confirmed_route_ids and code != "pending_roster_review"):
@@ -1029,7 +1034,9 @@ class WorkflowEngine:
                                     repair_hint = next_repair_hint
                                     ranked.insert(idx + 1, candidate)
                                     self._emit_event(task_id=task_id, stage_id=stage.stage_id,
-                                        event_type="repair_triggered", user_message="报告不完整，请原席补交一次。",
+                                        event_type="repair_triggered",
+                                        user_message=("正在请原裁决席按校验提示补交一次，已完成的报告将保留。"
+                                                      if code == "invalid_adjudication" else "报告不完整，请原席补交一次。"),
                                         tech_detail=invalid_detail)
                                     continue
                                 if idx + 1 < len(ranked) and stage.confirmed_route_ids:
@@ -2108,9 +2115,16 @@ class WorkflowEngine:
                             tech_detail={"attempt": attempt, "reason": str(err_code)},
                         )
                         continue
+                    failure_detail: dict[str, Any] = {"code": str(err_code)}
+                    failure_message = "阶段未能完成，请检查最后一次尝试后恢复。"
+                    if err_code == "invalid_adjudication":
+                        from .adjudication import latest_adjudication_reasons
+                        reasons = latest_adjudication_reasons(self.state_db.list_events(task_id), stage.stage_id)
+                        failure_detail["invalid_reasons"] = reasons
+                        failure_message = humanize_invalid_review(stage.stage_id, err_code, invalid_reasons=reasons)
+                        failure_message += " " + humanize_adjudication_resume(task_id)
                     self._emit_event(task_id=task_id, stage_id=stage.stage_id, event_type="task_failed_closed",
-                                     user_message="阶段未能完成，请检查最后一次尝试后恢复。",
-                                     tech_detail={"code": str(err_code)})
+                                     user_message=failure_message, tech_detail=failure_detail)
                     self.state_db.update_task(task_id, status="failed")
                     return {"task_id": task_id, "status": "failed", "error_code": str(err_code)}
 

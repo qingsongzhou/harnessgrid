@@ -978,7 +978,8 @@ class ControlService:
         if stages_dir.is_dir():
             candidates.extend(sorted(stages_dir.glob("*.rejected.md")))
         candidates.append(run_dir / "stage_errors.log")
-        for path in candidates:
+        # A rejected verdict may contain model prose unrelated to the validation error.
+        for path in ([] if code == "invalid_adjudication" else candidates):
             if path.is_file():
                 try:
                     raw = path.read_text(encoding="utf-8", errors="replace").strip()
@@ -1044,6 +1045,22 @@ class ControlService:
                 "检查目标工作区与最后一次调用日志，确认无残留冲突后从断点恢复。",
             ]
             suggested_actions_en = ["Inspect the workspace and last run log, then resume from the checkpoint."]
+        elif code_lc == "invalid_adjudication":
+            from .server.humanizer import humanize_adjudication_resume, humanize_invalid_review
+            from .workflow.adjudication import latest_adjudication_reasons
+
+            reasons = latest_adjudication_reasons(all_events, stage_id)
+            reason_zh = humanize_invalid_review(stage_id or "decision", code_lc, invalid_reasons=reasons, locale="zh")
+            reason_en = humanize_invalid_review(stage_id or "decision", code_lc, invalid_reasons=reasons, locale="en")
+            user_message = humanize_invalid_review(stage_id or "decision", code_lc, invalid_reasons=reasons)
+            suggested_actions = [
+                humanize_adjudication_resume(task_id, locale="zh"),
+                "查看 stages/decision.invalid.md（如有）或 stage_errors.log。",
+            ]
+            suggested_actions_en = [
+                humanize_adjudication_resume(task_id, locale="en"),
+                "Check stages/decision.invalid.md if present, or stage_errors.log.",
+            ]
         elif any(k in code_lc for k in ("quorum", "invalid", "empty", "preamble")):
             reason_zh, reason_en = "有效报告不足", "Insufficient valid reports"
             suggested_actions = [
@@ -1082,6 +1099,7 @@ class ControlService:
             "reason_zh": reason_zh,
             "reason_en": reason_en,
             "failed_stages": failed_stages,
+            **({"invalid_reasons": reasons} if code_lc == "invalid_adjudication" else {}),
             "next_wakeup_at": next_wakeup_at,
             "suggested_actions": suggested_actions,
             "suggested_actions_en": suggested_actions_en,

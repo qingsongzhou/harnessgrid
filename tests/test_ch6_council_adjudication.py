@@ -1462,6 +1462,99 @@ class TestChapter6CouncilAdjudication(IsolatedEnvTestCase):
         )
         self.assertEqual(wilson_interval(0, 0)["rate"], None)
 
+    def test_verdict_examples_conflicts_and_detailed_evidence(self):
+        report = (
+            "OUTCOME: SYNTHESIZE\n"
+            "关键依据：报告A、报告B均指出 README 与安装手册的冲突。\n"
+            "未采纳理由：仅改文案会遗漏首跑故障。\n"
+            "残余风险：无法覆盖离线安装流程。\n"
+            "改变结论的条件：干净环境三次首跑成功。\n"
+            "下一步：验证首次安装。"
+        )
+        for valid, examples in (
+            (True, [
+                report,
+                report.replace("SYNTHESIZE", "`SYNTHESIZE`"),
+                report.replace("报告A、报告B", "\n- 报告A\n- 报告B"),
+                report.replace("无法覆盖离线安装流程。", "Pending status blocks publication."),
+                report + "\n示例 `OUTCOME: DEFER`",
+                report + "\n> OUTCOME: ADOPT_C\n~~~text\nOUTCOME: DEFER\n~~~",
+            ]),
+            (False, [
+                "OUTCOME: SYNTHESIZE\n```text\n" + report + "\n```",
+                "OUTCOME: SYNTHESIZE\n> " + report.replace("\n", "\n> "),
+                "Example: " + report,
+                report + "\nFinal OUTCOME: ADOPT_C",
+                report.replace("SYNTHESIZE", "SYNTHESIZE / OUTCOME: ADOPT_A"),
+                report.replace("SYNTHESIZE", "SYNTHESIZE or ADOPT_A"),
+                report.replace("SYNTHESIZE", "SYNTHESIZE_WITHOUT_ANYTHING"),
+                report.replace("SYNTHESIZE", "DEFER"),
+                report.replace("报告B", "报告B 和报告C"),
+                report.replace("报告B", "报告B（缺席）"),
+                report.replace("无法覆盖离线安装流程。", "TBD " * 7),
+                report.split("\n下一步")[0],
+                report.replace("验证首次安装。", "TODO"),
+            ]),
+        ):
+            for sample in examples:
+                with self.subTest(text=sample):
+                    parsed = parse_adjudication_decision(sample, available_seats=("analyst_a", "analyst_b"))
+                    self.assertEqual(parsed["valid_response"], valid, parsed)
+
+    def test_failed_decision_preserves_attempts_explains_and_resumes_only_decision(self):
+        from harnessgrid.control import ControlService
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            cfg, db, _, _ = _seed_db_from_frozen_snapshot(ws)
+            pins = dict(analyst_a="local:codex:codex_plus:gpt-6.3-astra",
+                        analyst_b="local:grok:grok_build:grok-4.7",
+                        decision="local:codex:codex_plus:gpt-6.3-astra")
+            verdict = (
+                "OUTCOME: SYNTHESIZE\n关键依据：报告A、报告B定位到相同的安装问题。\n"
+                "未采纳理由：仅调整简介不足以解决安装失败。\n残余风险：离线安装仍会失败。\n"
+                "改变结论的条件：离线首跑成功。\n下一步：在干净环境测试。"
+            )
+            replies = iter(("第一次报告缺少格式", verdict.split("\n下一步")[0], verdict))
+
+            def respond(req, _attempt):
+                body = next(replies) if req.stage_id == "decision" else f"报告 {req.stage_id} 指出安装文档有遗漏。"
+                return HarnessResponse(0, body, "", req.route.model)
+
+            mock = MockHarnessAdapter(respond)
+            eng = WorkflowEngine(cfg, db, adapters={"codex": mock, "grok": mock})
+            control = ControlService(cfg, db, engine=eng)
+            result = eng.run_task(goal="评估新用户的安装步骤", workspace_path=ws, playbook_id="council_decision",
+                                  pinned_routes=pins, confirmed_routes={key: [value] for key, value in pins.items()})
+            self.assertEqual(result["status"], "failed", result)
+            tid = result["task_id"]
+            run = eng.runs_dir / tid
+            events = db.list_events(tid)
+            rejected = [e for e in events if e["event_type"] == "stage_invalid_report"]
+            self.assertEqual(len(rejected), 2)
+            for event, body in zip(rejected, ("第一次报告缺少格式", verdict.split("\n下一步")[0])):
+                self.assertEqual((run / event["tech_detail"]["invalid_artifact"]).read_text().strip(), body)
+            self.assertFalse((run / "council" / "decision.md").exists())
+            self.assertIn("下一步", events[-1]["user_message"])
+            blocker = control.build_blocker_summary(tid, "failed", events)
+            self.assertEqual(blocker["invalid_reasons"], ["missing_field:下一步"])
+            self.assertIn("缺少「下一步」", blocker["reason_zh"])
+            self.assertIn("missing", blocker["reason_en"].lower())
+            self.assertIn(f"hgrid resume {tid}", blocker["suggested_actions"][0])
+            self.assertIsNone(blocker["detail_excerpt"])
+            self.assertFalse(any("invalid" in item["artifact"] for item in control._artifacts_manifest(tid)))
+            terminal = control.build_blocker_summary(tid, "failed", [events[-1]])
+            self.assertEqual(terminal["invalid_reasons"], blocker["invalid_reasons"])
+            self.assertIn(f"hgrid resume {tid}", events[-1]["user_message"])
+            old_failure = dict(events[-1], tech_detail={"code": "invalid_adjudication"})
+            legacy = events + [{"event_type": "worker_resumed"}, old_failure]
+            self.assertEqual(control.build_blocker_summary(tid, "failed", legacy)["invalid_reasons"], [])
+            resumed = eng.resume_task(tid)
+            self.assertEqual(resumed["status"], "ready_to_apply", resumed)
+            self.assertEqual([call.stage_id for call in mock.calls[2:]], ["decision"] * 3)
+            self.assertEqual((run / "council" / "decision.md").read_text().strip(), verdict)
+            self.assertIsNone(control.build_blocker_summary(tid, resumed["status"], db.list_events(tid)))
+
     def test_adjudication_parser_stability_and_repair_diagnostics(self) -> None:
         """Regression guard for real-world adjudication outputs (Pending/TODO/None words, section reuse, absent disclosures, targeted repair)."""
         from harnessgrid.workflow.adjudication import format_adjudication_repair_hint
