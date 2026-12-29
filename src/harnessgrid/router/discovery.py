@@ -776,9 +776,17 @@ def evaluate_quota_snapshot(
         positive = Counter(w["window"] for w in windows if (w["remaining_fraction"] or 0) > 0)
         blocked = {w["window"] for w in previous if w["remaining_fraction"] == 0}
         incomplete = {key for key in blocked if positive[key] < required[key]}
+        confirmed_window_recovery = bool(
+            freshness == QuotaFreshness.FRESH.value
+            and windows
+            and rem is not None
+            and rem > 0
+            and not incomplete
+            and (not previous or bool(blocked))
+        )
         if (freshness != QuotaFreshness.FRESH.value or rem is None or not observed
                 or (last and observed <= last)
-                or (prior_reset_dt and observed < prior_reset_dt and rem > 0)
+                or (prior_reset_dt and observed < prior_reset_dt and rem > 0 and not confirmed_window_recovery)
                 or (incomplete and rem > 0)):
             if observed and (not last or observed > last) and rem is not None and rem > 0:
                 latest_reading = {

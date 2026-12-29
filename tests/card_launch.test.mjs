@@ -866,6 +866,11 @@ test("plan card displays bound goal, revision, quota explainability, recomputes 
   assert.match(htmlV1, /剩余 0 tokens/);
   assert.match(htmlV1, /用量未知/);
   assert.match(htmlV1, /低置信度测试提示/);
+  context.window._editStep(0);
+  const htmlEdit = renderPlanCard(state.data);
+  assert.match(htmlEdit, /<option value="r_gem" selected>gemini-4-neon<\/option>/);
+  assert.doesNotMatch(htmlEdit, /<option[^>]*>gemini-4-neon \(/);
+  context.window._closeStep();
 
   const workingBridge = bridge.callTool;
   bridge.callTool = async () => ({ok:false});

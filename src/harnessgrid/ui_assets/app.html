@@ -1842,10 +1842,7 @@
       return parts.join(" · ");
     }
     function _modelOptionLabel(m) {
-      const base = _modelDisplay(m);
-      if (!m) return base;
-      const meta = _quotaMetaText(m);
-      return meta ? `${base} (${meta})` : base;
+      return _modelDisplay(m);
     }
     function routePicker(id,i) {
       const current=routeFor(id), key=_channelKey(current);

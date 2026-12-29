@@ -156,6 +156,33 @@ class SmartPlannerAndQuotaTests(IsolatedEnvTestCase):
         self.assertEqual(snap.latest_reading["hold_reason"], "awaiting_reset")
         self.assertEqual(snap.latest_reading["freshness"], "fresh")
 
+    def test_complete_fresh_windows_clear_prior_exhaustion_before_old_reset(self):
+        now = datetime.now(timezone.utc)
+        snap = evaluate_quota_snapshot(
+            quota_pool_id="antigravity:gemini_sub:gemini", static_tier=QuotaTier.ABUNDANT, static_source="static_rule",
+            cost_mode=CostMode.SUBSCRIPTION_QUOTA, now_dt=now,
+            prior_pool_state={
+                "exhausted": True,
+                "observed_at": (now - timedelta(hours=16)).isoformat(),
+                "reset_at": (now + timedelta(hours=24)).isoformat(),
+                "windows_json": json.dumps([
+                    {"window": "weekly", "remaining_fraction": 0.0, "reset_time": (now + timedelta(hours=24)).isoformat()},
+                    {"window": "5h", "remaining_fraction": 1.0, "reset_time": None},
+                ]),
+            },
+            live_bucket={
+                "observed_at": now.isoformat(),
+                "windows": [
+                    {"window": "weekly", "remaining_fraction": 0.986, "reset_time": (now + timedelta(hours=24)).isoformat()},
+                    {"window": "5h", "remaining_fraction": 0.975, "reset_time": (now + timedelta(hours=4)).isoformat()},
+                ],
+            },
+        )
+        self.assertFalse(snap.exhausted)
+        self.assertEqual(snap.freshness, "fresh")
+        self.assertAlmostEqual(snap.remaining_fraction, 0.975, places=3)
+        self.assertIsNone(snap.latest_reading)
+
     def test_partial_unnamed_windows_cannot_clear_exhaustion(self):
         now = datetime.now(timezone.utc)
         for key in ("—", "daily"):
