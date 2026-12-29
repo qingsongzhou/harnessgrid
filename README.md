@@ -8,7 +8,7 @@ HarnessGrid turns the AI tools you already have into one coordinated team: **get
 
 [简体中文](README.zh-CN.md) · [What it does](#what-it-does) · [How to use it](#how-to-use-it) · [Get started in 3 minutes](#get-started-in-3-minutes) · [FAQ](#faq) · [Desktop setup](docs/hosts.md)
 
-> 🚧 **Alpha status (0.2.2rc1)**: Start with the built-in zero-key simulation or try it on non-critical projects first.
+> 🚧 **Alpha status (0.2.2rc2)**: Start with the built-in zero-key simulation or try it on non-critical projects first.
 
 ## What it does
 
@@ -138,7 +138,7 @@ hgrid demo
 hgrid demo --council
 ```
 
-**Offline install**: The GitHub source ZIP does not include a wheel. If you have a trusted wheel, place it next to `pyproject.toml` and replace `python -m pip install .` with `python -m pip install --no-index --no-deps ./harnessgrid-0.2.2rc1-py3-none-any.whl`.
+**Offline install**: The GitHub source ZIP does not include a wheel. If you have a trusted wheel, place it next to `pyproject.toml` and replace `python -m pip install .` with `python -m pip install --no-index --no-deps ./harnessgrid-0.2.2rc2-py3-none-any.whl`.
 
 | Try | What to watch for |
 | --- | --- |
@@ -149,6 +149,18 @@ hgrid demo --council
 [Replay the terminal demo](docs/demo.cast) with `asciinema play docs/demo.cast`.
 
 </details>
+
+## Find a run and check subscription usage
+
+```sh
+hgrid usage                # Local data only. Use --refresh to check stale windows.
+hgrid status               # Recent tasks and IDs, even after the card closes
+hgrid status TASK_ID --follow
+```
+
+Replace `TASK_ID` with a task or plan ID. A live run prints its ID, stage changes and a heartbeat while waiting. Following ends at completion or a pause. Ctrl+C stops watching and leaves the worker running. If a chat notice is unconfirmed, use the card or CLI. After fixing a reported blocker, use `hgrid resume TASK_ID` with the task ID to reuse completed stages.
+
+Shared pools count once for selection. Exhausted pools are excluded. Fresh low balances weigh against otherwise comparable routes. Usage shows the limits the provider actually reports, including exact token counts when available. Unknown usage is never displayed as zero.
 
 ## Connect real AIs & advanced controls
 

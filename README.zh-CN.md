@@ -14,7 +14,7 @@ HarnessGrid 帮你把这些 AI 组织成一支听你指挥的小团队：**重�
 
 [English](README.md) · [它能帮你做什么](#它能帮你做什么) · [如何使用](#如何使用) · [3 分钟上手](#3-分钟上手) · [常见问题](#常见问题) · [桌面安装](docs/hosts.md)
 
-> 🚧 **当前处于 Alpha 阶段（0.2.2rc1）**：建议先用免密钥的本地模拟模式体验，或在非核心项目上试用。
+> 🚧 **当前处于 Alpha 阶段（0.2.2rc2）**：建议先用免密钥的本地模拟模式体验，或在非核心项目上试用。
 
 ## 它能帮你做什么
 
@@ -134,7 +134,7 @@ hgrid demo
 hgrid demo --council
 ```
 
-**离线安装**：GitHub 源码 ZIP 不含 wheel。如已另行取得可信 wheel，放在 `pyproject.toml` 同级目录，将安装命令替换为 `python -m pip install --no-index --no-deps ./harnessgrid-0.2.2rc1-py3-none-any.whl`。
+**离线安装**：GitHub 源码 ZIP 不含 wheel。如已另行取得可信 wheel，放在 `pyproject.toml` 同级目录，将安装命令替换为 `python -m pip install --no-index --no-deps ./harnessgrid-0.2.2rc2-py3-none-any.whl`。
 
 | 你能验证什么 | 观察结果 |
 | --- | --- |
@@ -145,6 +145,18 @@ hgrid demo --council
 可使用 `asciinema play docs/demo.cast` [回放终端演示](docs/demo.cast)。
 
 </details>
+
+## 找回任务，查看订阅用量
+
+```sh
+hgrid usage                # 默认只读本地数据，加 --refresh 检查过期用量
+hgrid status               # 关闭卡片后也能查最近任务和编号
+hgrid status TASK_ID --follow
+```
+
+将 `TASK_ID` 换成任务或方案编号。运行时可看到编号、阶段变化和等待心跳。跟随到结束或暂停时自动退出，按 Ctrl+C 可停止查看，后台任务继续执行。宿主未确认聊天通知时，可直接查看卡片或终端。按提示排除阻塞后，用任务编号运行 `hgrid resume TASK_ID`，复用已完成的阶段。
+
+同一订阅的共享额度统一判断。已耗尽的额度池不参与选席，其他条件接近时优先选择近期观测到余量充足的通道。用量按服务商提供的口径显示，有精确 token 数才展示，未知用量不会显示成零。
 
 ## 接入自己的 AI 与进阶用法
 

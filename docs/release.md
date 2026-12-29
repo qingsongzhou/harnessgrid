@@ -1,4 +1,6 @@
-# 0.2.2rc1 · Internal release candidate
+# 0.2.2rc2 · Internal release candidate
+
+The working tree may include changes since the packaged RC. Check the commit alongside the version when validating the installed CLI and plugin. The evidence below includes earlier RC checks.
 
 **Release decision: hold pending external validation.** CLI, adapter and host coverage are separate. A local test result does not attest to a vendor's desktop release.
 
