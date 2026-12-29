@@ -415,6 +415,7 @@ class TestM6PluginMCPApp(IsolatedEnvTestCase):
                 with self.assertRaises(urllib.error.HTTPError) as no_tok:
                     urllib.request.urlopen(f"{origin}/")
                 self.assertEqual(no_tok.exception.code, 403)
+                no_tok.exception.close()
 
                 with urllib.request.urlopen(f"{origin}/?token={token}") as resp:
                     body = resp.read().decode("utf-8")
@@ -430,6 +431,7 @@ class TestM6PluginMCPApp(IsolatedEnvTestCase):
                 with self.assertRaises(urllib.error.HTTPError) as post_no_tok:
                     urllib.request.urlopen(req_no_tok)
                 self.assertEqual(post_no_tok.exception.code, 403)
+                post_no_tok.exception.close()
 
                 req_ok = urllib.request.Request(
                     f"{origin}/hgrid_ui_open_console",

@@ -27,11 +27,13 @@ from .config import (
     load_config,
     parse_config_mapping,
 )
-from .contracts import CostMode, HarnessRequest, ModelTier, QuotaTier, StageRequirement
+from .contracts import CostMode, HarnessRequest, ModelTier, QuotaTier, RouteSpec, StageRequirement
 from .router.discovery import (
     DEFAULT_HARNESS_MODELS,
+    GLOBAL_QUOTA_PROBE_MANAGER,
     discover_live_models,
     harness_supports_model_selection,
+    normalize_quota_windows,
     probe_local_harnesses,
     sync_discovered_routes,
 )
@@ -474,28 +476,77 @@ class ControlService:
             ]
         return previews
 
+    def subscription_usage(
+        self, routes: Sequence[RouteSpec], pool_states: Mapping[str, Mapping[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """One entry per subscription and pool, including unavailable and exhausted pools."""
+        states = shared_pool_states(routes, pool_states)
+        accounts = {
+            aid: {"account_id": aid, "channel_label": self._channel_label(acc.harness, aid),
+                  "harness": acc.harness, "enabled": acc.enabled, "quota_pools": []}
+            for aid, acc in sorted(self.config.accounts.items()) if acc.kind != "metered_api"
+        }
+        seen = set()
+        for route in routes:
+            if route.cost_mode != CostMode.SUBSCRIPTION_QUOTA:
+                continue
+            pid = route.effective_quota_pool_id
+            key = (route.account_id, pid)
+            if key in seen:
+                continue
+            seen.add(key)
+            account = accounts.setdefault(route.account_id, {
+                "account_id": route.account_id, "channel_label": self._channel_label(route.harness, route.account_id),
+                "harness": route.harness, "enabled": True, "quota_pools": [],
+            })
+            pool = states.get(pid, {})
+            exhausted = bool(pool.get("exhausted") or pool.get("remaining_fraction") == 0)
+            left = pool.get("remaining_fraction", route.remaining_fraction)
+            if route.quota_freshness == "unknown":
+                left = None
+            windows = []
+            if route.quota_freshness != "unknown" or exhausted:
+                try:
+                    windows = normalize_quota_windows(json.loads(pool.get("windows_json") or "[]"))
+                except (ValueError, TypeError):
+                    pass
+            account["quota_pools"].append({
+                "pool": pid.rsplit(":", 1)[-1],
+                "remaining_fraction": 0 if exhausted else left,
+                "exhausted": exhausted,
+                "freshness": route.quota_freshness,
+                "source": route.quota_source,
+                "observed_at": pool.get("observed_at") or route.quota_observed_at,
+                "reset_time": pool.get("reset_at") or route.quota_reset_at,
+                "windows": windows,
+            })
+        return list(accounts.values())
+
+    def get_usage(self, *, refresh: bool = False) -> dict[str, Any]:
+        # Reading usage must not enable a newly discovered client in a running task.
+        probed = probe_local_harnesses(versions=False)
+        snapshot: dict[str, Any] = {}
+        sync_discovered_routes(self.config, self.state_db, probe_report=probed,
+                               trigger_async_probe=refresh, persist=False, out_snapshot=snapshot)
+        pending = []
+        if refresh:
+            deadline = time.monotonic() + 16
+            for key in ("codex", "grok", "antigravity"):
+                if not GLOBAL_QUOTA_PROBE_MANAGER.wait_for_pool(key, max(0, deadline - time.monotonic())):
+                    pending.append(key)
+            sync_discovered_routes(self.config, self.state_db, probe_report=probed,
+                                   trigger_async_probe=False, persist=False, out_snapshot=snapshot)
+        return {"ok": True, "subscription_usage": self.subscription_usage(snapshot["routes"], snapshot["pool_states"]),
+                "pending": pending}
+
     def get_console_snapshot(self, *, tab: str | None = None) -> dict[str, Any]:
         self._reload_config_if_present()
         probed = probe_local_harnesses(versions=False)
         snapshot: dict[str, Any] = {}
         synced = sync_discovered_routes(self.config, self.state_db, probe_report=probed,
                                         trigger_async_probe=True, out_snapshot=snapshot)
-        quota_by_account = {}
-        for route in synced:
-            if route.cost_mode != CostMode.SUBSCRIPTION_QUOTA:
-                continue
-            pid = route.effective_quota_pool_id
-            pools = quota_by_account.setdefault(route.account_id, {})
-            if pid in pools:
-                continue
-            pool = snapshot["pool_states"].get(pid, {})
-            windows = json.loads(pool.get("windows_json") or "[]") if route.quota_freshness != "unknown" else []
-            pools[pid] = {
-                "pool": pid.rsplit(":", 1)[-1],
-                "remaining_fraction": 0 if pool.get("exhausted") else route.remaining_fraction,
-                "reset_time": route.quota_reset_at,
-                "windows": windows,
-            }
+        quota_by_account = {a["account_id"]: a["quota_pools"]
+                            for a in self.subscription_usage(synced, snapshot["pool_states"])}
         cooldowns = self._active_cooldowns()
 
         routes_view: list[dict[str, Any]] = []
@@ -534,7 +585,7 @@ class ControlService:
                     "display_name": acc.display_name,
                     "channel_label": self._channel_label(acc.harness, acc_id),
                     "kind": acc.kind,
-                    **({"quota_pools": list(quota_by_account.get(acc_id, {}).values())}
+                    **({"quota_pools": quota_by_account.get(acc_id, [])}
                        if acc.kind != "metered_api" else {}),
                     "family": acc.family,
                     "harness": acc.harness,
@@ -1980,6 +2031,8 @@ class ControlService:
                 "council_comparison": council_comparison,
                 "risk_notices": list(dict.fromkeys(risk_notices)),
                 "available_models": available_models,
+                "subscription_usage": self.subscription_usage(all_usable_routes, pool_states),
+                "complexity": task_complexity(goal),
                 "config_etag": self.patcher.compute_etag(),
                 "prefer_subscription_over_metered": self.config.routing.prefer_subscription_over_metered,
                 "enforce_cross_family_review": self.config.routing.enforce_cross_family_review,

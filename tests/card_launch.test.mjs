@@ -719,6 +719,13 @@ test("plan card displays bound goal, revision, quota explainability, recomputes 
       pruning_reasons: {},
     },
     risk_notices: ["低置信度测试提示"],
+    subscription_usage: [
+      {channel_label:"已耗尽的订阅", quota_pools:[{pool:"weekly", exhausted:true,
+        remaining_fraction:0, freshness:"stale", windows:[{window:"weekly",remaining_fraction:0,remaining_tokens:0}]}]},
+      {channel_label:"<custom>", quota_pools:[{pool:"shared",freshness:"fresh",remaining_fraction:.005,
+        windows:[{window:"5h",remaining_fraction:.005,remaining_tokens:5,used_tokens:995}]}]},
+      {channel_label:"未上报", quota_pools:[]}
+    ],
     available_models: [
       {
         route_id: "r_gem", account_id: "agy", channel_label: "Google AI Pro", model: "gemini-4-neon",
@@ -777,7 +784,13 @@ test("plan card displays bound goal, revision, quota explainability, recomputes 
   const htmlV1 = renderPlanCard(state.data);
   assert.match(htmlV1, /重构后端路由器与配额账本协议/);
   assert.match(htmlV1, /tsk_1234567890 · v1/);
-  assert.match(htmlV1, /主力充沛 · 实时探针 · 新鲜 · 68%/);
+  assert.match(htmlV1, /主力充沛 · 实时探针 · 新鲜 · 剩余 68%/);
+  assert.match(htmlV1, /订阅用量 · 3 个渠道 · 1 个池已用尽，已排除/);
+  assert.match(htmlV1, /已用 995 tokens · 剩余 5 tokens/);
+  assert.match(htmlV1, /剩余 &lt;1%/);
+  assert.match(htmlV1, /&lt;custom&gt;/);
+  assert.match(htmlV1, /剩余 0 tokens/);
+  assert.match(htmlV1, /用量未知/);
   assert.match(htmlV1, /低置信度测试提示/);
 
   const workingBridge = bridge.callTool;

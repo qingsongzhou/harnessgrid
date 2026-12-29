@@ -70,6 +70,7 @@ class TestM4DaemonMCPConnectDemo(IsolatedEnvTestCase):
                 with self.assertRaises(urllib.error.HTTPError) as ctx_401:
                     urllib.request.urlopen(f"{base}/v1/health", timeout=3)
                 self.assertEqual(ctx_401.exception.code, 401)
+                ctx_401.exception.close()
 
                 # 2. Malicious Origin header -> 403 even with valid Bearer token
                 req_evil = urllib.request.Request(
@@ -79,6 +80,13 @@ class TestM4DaemonMCPConnectDemo(IsolatedEnvTestCase):
                 with self.assertRaises(urllib.error.HTTPError) as ctx_403:
                     urllib.request.urlopen(req_evil, timeout=3)
                 self.assertEqual(ctx_403.exception.code, 403)
+                ctx_403.exception.close()
+
+                inventory = db.list_routes()
+                req = urllib.request.Request(f"{base}/v1/usage", headers={"Authorization": f"Bearer {token}"})
+                with urllib.request.urlopen(req, timeout=3) as resp:
+                    self.assertIsInstance(json.load(resp)["subscription_usage"], list)
+                self.assertEqual(inventory, db.list_routes())
 
                 # 3. Valid authorized POST /v1/tasks -> ready_to_apply
                 post_req = urllib.request.Request(

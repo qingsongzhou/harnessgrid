@@ -99,6 +99,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--quiet", action="store_true", help="Suppress live event streaming on stdout")
     p_run.add_argument("--json", action="store_true")
 
+    usage = sub.add_parser("usage", help="Show subscription limits, usage windows and reset times")
+    usage.add_argument("--refresh", action="store_true", help="Refresh stale local subscription data without sending prompts")
+    usage.add_argument("--json", action="store_true")
+
     p_status = sub.add_parser("status", help="Inspect task status, deliverables, and events")
     p_status.add_argument("task_id")
     p_status.add_argument("--json", action="store_true")
@@ -143,6 +147,38 @@ def build_parser() -> argparse.ArgumentParser:
     p_conn.add_argument("--json", action="store_true")
 
     return parser
+
+
+def _print_usage(report: dict) -> None:
+    def percent(value):
+        if value is None:
+            return "unknown"
+        if 0 < value < .01:
+            return "<1%"
+        return f"{value:.1%}" if 0 < value < 1 else f"{value:.0%}"
+
+    if not report["subscription_usage"]:
+        print("No subscription channels discovered. Run hgrid doctor to check local clients.")
+    for account in report["subscription_usage"]:
+        print(account["channel_label"] + ("" if account["enabled"] else " (disabled)"))
+        if not account["quota_pools"]:
+            print("  Usage unknown")
+        for pool in account["quota_pools"]:
+            status = "exhausted" if pool["exhausted"] else "left " + percent(pool["remaining_fraction"])
+            print(f"  {pool['pool']} | {status} | {pool['freshness']} | {pool['source']} | "
+                  f"observed {pool['observed_at'] or 'unknown'}")
+            for w in pool["windows"] or [pool]:
+                left = w.get("remaining_fraction")
+                fields = [w.get("window") or "limit", "used " + percent(1 - left if left is not None else None),
+                          "left " + percent(left)]
+                for key in ("used", "remaining", "total"):
+                    count = w.get(key + "_tokens")
+                    if count is not None:
+                        fields.append(f"{key} {count} tokens")
+                fields.append("reset " + (w.get("reset_time") or "unknown"))
+                print("    " + " | ".join(fields))
+    if report.get("pending"):
+        print("Refresh pending for " + ", ".join(report["pending"]))
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -323,6 +359,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 mark = "PASS" if item["ok"] else f"FAIL(exit={item['exit_code']})"
                 print(f"  smoke [{mark}] {item['route_id']} ({item['duration_ms']}ms) {item['stderr_excerpt']}")
         return 0 if payload["ok"] else 1
+
+    if args.command == "usage":
+        ctl = ControlService(cfg, db, config_path=Path(args.config) if args.config else None)
+        report = ctl.get_usage(refresh=args.refresh)
+        if args.json:
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+        else:
+            _print_usage(report)
+        return 0
 
     if args.command == "routes":
         probed = probe_local_harnesses()

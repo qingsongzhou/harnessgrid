@@ -163,18 +163,31 @@ def _fraction(value: Any) -> float | None:
     return None
 
 
-def _windows(items: Any) -> list[dict[str, Any]]:
+def normalize_quota_windows(items: Any) -> list[dict[str, Any]]:
     result = []
     for item in items if isinstance(items, list) else ():
         if not isinstance(item, Mapping):
             continue
-        tokens = item.get("remaining_tokens")
-        tokens = tokens if type(tokens) is int and tokens >= 0 else None
+        def count(name: str) -> int | None:
+            value = item.get(name)
+            return value if type(value) is int and value >= 0 else None
+
+        tokens, used, total = count("remaining_tokens"), count("used_tokens"), count("total_tokens")
+        # Only infer counts from exact token limits, never from rounded percentages.
+        if total and tokens is None and used is not None and used <= total:
+            tokens = total - used
+        if total and used is None and tokens is not None and tokens <= total:
+            used = total - tokens
+        left = _fraction(item.get("remaining_fraction"))
+        if total and tokens is not None and tokens <= total:
+            left = min(1 if left is None else left, tokens / total)
         reset = item.get("reset_time")
         result.append({
             "window": str(item.get("window") or item.get("id") or "—")[:64],
-            "remaining_fraction": 0.0 if tokens == 0 else _fraction(item.get("remaining_fraction")),
+            "remaining_fraction": 0.0 if tokens == 0 else left,
             "remaining_tokens": tokens,
+            **({"used_tokens": used} if used is not None else {}),
+            **({"total_tokens": total} if total is not None else {}),
             "reset_time": reset if _parse_iso_utc(reset) else None,
         })
     return result
@@ -218,7 +231,7 @@ def parse_agy_usage_json(raw_text: str) -> dict[str, dict[str, Any]]:
         if not isinstance(buckets, list) or not buckets:
             continue
         pool_key = "gemini" if "gemini" in gname else ("third_party" if ("claude" in gname or "gpt" in gname or "3p" in gname) else gname)
-        windows = parsed.get(pool_key, {}).get("windows", []) + _windows(buckets)
+        windows = parsed.get(pool_key, {}).get("windows", []) + normalize_quota_windows(buckets)
         if windows:
             parsed[pool_key] = {**_summary(windows), "models_hint": desc[:240]}
     return parsed
@@ -403,7 +416,7 @@ def read_cached_live_quota_usage(
             b_fresh, b_iso = compute_quota_freshness(b_obs, now_dt=now_dt, hard_ttl=hard_ttl)
             rem = bucket.get("min_remaining")
             rem_f = _fraction(rem)
-            windows = _windows(bucket.get("windows"))
+            windows = normalize_quota_windows(bucket.get("windows"))
             h_out[str(p_key)] = {
                 "min_remaining": rem_f,
                 "reset_time": bucket.get("reset_time") if isinstance(bucket.get("reset_time"), str) else None,
@@ -719,7 +732,7 @@ def evaluate_quota_snapshot(
     prior_exhausted = prior_exhausted or (prior_pool_state or {}).get("remaining_fraction") == 0
     prior = prior_pool_state or {}
     previous = json.loads(prior.get("windows_json") or "[]")
-    windows = _windows((live_bucket or {}).get("windows"))
+    windows = normalize_quota_windows((live_bucket or {}).get("windows"))
     if windows:
         live_bucket = {**live_bucket, **_summary(windows, live_bucket)}
 
@@ -1249,6 +1262,7 @@ def sync_discovered_routes(
     allow_live_exec: bool = False,
     trigger_async_probe: bool = False,
     quota_only: bool = False,
+    persist: bool = True,
     now_dt: datetime | None = None,
     out_snapshot: dict[str, Any] | None = None,
 ) -> list[RouteSpec]:
@@ -1390,7 +1404,7 @@ def sync_discovered_routes(
     changed_cd_rows = [
         cd_row for cd_row in pool_cooldown_rows if cd_row[0] not in snap_before["cooldowns"]
     ]
-    if changed_routes or stale_updates or changed_pool_rows or changed_cd_rows:
+    if persist and (changed_routes or stale_updates or changed_pool_rows or changed_cd_rows):
         state_db.sync_routes_and_pools_batch(
             routes=[*changed_routes, *stale_updates],
             pool_state_rows=changed_pool_rows,

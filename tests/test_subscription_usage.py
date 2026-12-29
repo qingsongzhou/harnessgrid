@@ -8,6 +8,47 @@ from harnessgrid.router.subscription_usage import codex_windows, grok_windows
 
 
 class SubscriptionUsageTests(unittest.TestCase):
+    def test_cli_usage_is_cache_only_by_default(self):
+        import io
+        import json
+        from contextlib import redirect_stdout
+        from harnessgrid.cli import main
+        from harnessgrid.router.state_db import StateDB
+        from harnessgrid.contracts import RouteSpec
+
+        with tempfile.TemporaryDirectory() as tmp, patch("harnessgrid.control.probe_local_harnesses", return_value={}), \
+                patch("harnessgrid.router.discovery.GLOBAL_QUOTA_PROBE_MANAGER.schedule_probe") as probe:
+            config = Path(tmp) / "config.toml"
+            config.write_text("version = 1\n[routing]\nauto_discover_harnesses = false\n")
+            db = StateDB(Path(tmp))
+            db.upsert_route(RouteSpec("local", "mock", "sample", "family", "test",
+                                      quota_freshness="fresh", remaining_fraction=.25))
+            args = ["--config", str(config), "--state-dir", tmp, "usage"]
+            with redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(main(args + ["--json"]), 0)
+            pool = json.loads(out.getvalue())["subscription_usage"][0]["quota_pools"][0]
+            self.assertEqual(pool["remaining_fraction"], .25)
+            with redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(main(args), 0)
+            self.assertIn("used 75.0% | left 25.0%", out.getvalue())
+            probe.assert_not_called()
+
+    def test_exact_counts_only_and_no_fraction_to_token_conversion(self):
+        from harnessgrid.router.discovery import normalize_quota_windows
+
+        windows = normalize_quota_windows([
+            {"total_tokens": 1000, "used_tokens": 997},
+            {"total_tokens": 1000, "remaining_tokens": 0, "remaining_fraction": 1},
+            {"remaining_fraction": .45},
+            {"remaining_tokens": True, "total_tokens": -1},
+        ])
+        self.assertEqual(windows[0]["remaining_tokens"], 3)
+        self.assertEqual(windows[0]["remaining_fraction"], .003)
+        self.assertEqual(windows[1]["remaining_fraction"], 0)
+        self.assertEqual(windows[1]["used_tokens"], 1000)
+        self.assertIsNone(windows[2]["remaining_tokens"])
+        self.assertIsNone(windows[3]["remaining_tokens"])
+
     def test_limits(self):
         windows = codex_windows({"primary": {"usedPercent": 100, "windowDurationMins": 300},
                                  "secondary": {"usedPercent": 12, "windowDurationMins": 10080}})

@@ -90,7 +90,7 @@ TOOLS_MANIFEST: list[dict[str, Any]] = [
     CHAT_TOOL,
     {
         "name": "hgrid_capabilities",
-        "description": "Inspect available AI harness batteries, discovered routes, and playbooks.",
+        "description": "Inspect usable routes, playbooks and subscription usage by pool and window. Report exact token counts only if supplied.",
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
@@ -551,8 +551,12 @@ class HarnessGridMCPServer:
                 self.interaction.resolve(request_params or {}, self.ui_enabled, {"mode": "chat"})
             return result
         if name == "hgrid_capabilities":
-            probed = probe_local_harnesses()
-            synced = sync_discovered_routes(self.config, self.state_db, probe_report=probed)
+            from .router.selector import shared_pool_states
+            probed = probe_local_harnesses(versions=False)
+            snapshot = {}
+            sync_discovered_routes(self.config, self.state_db, probe_report=probed, out_snapshot=snapshot, persist=False)
+            synced = snapshot["routes"]
+            states = shared_pool_states(synced, snapshot["pool_states"])
             return enforce_response_size_guard(
                 {
                     "version": __version__,
@@ -560,7 +564,9 @@ class HarnessGridMCPServer:
                     "strategy": self.config.routing.strategy,
                     "prefer_subscription_over_metered": self.config.routing.prefer_subscription_over_metered,
                     "playbooks": [p.playbook_id for p in list_playbooks()],
-                    "usable_routes": [r.route_id for r in synced if r.usable],
+                    "subscription_usage": self.control.subscription_usage(synced, states),
+                    "usable_routes": [r.route_id for r in synced if r.usable and not
+                                      self.engine.selector._effective_quota_tier(r, states)[1]],
                 }
             )
 

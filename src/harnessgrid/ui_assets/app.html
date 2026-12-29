@@ -367,6 +367,11 @@
     @media(max-width:380px){.v8 .grid,.v8 .positions{grid-template-columns:minmax(0,1fr)}.v8 header{font-size:12px}}
 .quota{display:flex;align-items:center;justify-content:flex-start;gap:7px;width:124px;font:500 11.5px var(--sans);color:var(--text-secondary);border:0;background:none;padding:0;white-space:nowrap;cursor:pointer;position:relative}
 .qbar{width:60px;height:5px;border-radius:4px;background:var(--bg-hover);overflow:hidden}.qbar i{display:block;height:100%;background:var(--qc);border-radius:4px}
+.usage-panel{font-size:12px;line-height:1.6;color:var(--text-secondary);margin:6px 0 10px;overflow-wrap:anywhere}
+.usage-panel summary{cursor:pointer;font-weight:550}
+.usage-panel section{padding:6px 0;border-bottom:1px solid var(--border-hairline)}
+.usage-panel progress{accent-color:var(--dot-green);width:72px;height:8px;margin:0 6px}
+.usage-panel [data-empty] progress{accent-color:var(--dot-red)}
 .qtip{display:none;position:absolute;right:0;top:100%;background:var(--text-primary);color:var(--bg-surface);padding:6px 9px;border-radius:6px;z-index:4}
 .quota:hover .qtip,.quota[aria-expanded=true] .qtip{display:block}
 @media(max-width:650px){div:has(>div>.quota){flex-wrap:wrap}div:has(>.quota){margin-left:auto}.qtip{right:auto;left:-30px}}
@@ -1789,7 +1794,7 @@
       else if (m.quota_freshness === "stale") parts.push(localText("偏旧", "stale"));
       else parts.push(localText("未知", "unknown"));
       if (typeof m.remaining_fraction === "number") {
-        parts.push(Math.round(m.remaining_fraction * 100) + "%");
+        parts.push(localText("剩余 ", "Left ") + quotaPercent(m.remaining_fraction));
       }
       return parts.join(" · ");
     }
@@ -1851,6 +1856,7 @@
       return `<div class="shell-card"><div class="card v8"><div class="pad">
         <header class="line"><b>HarnessGrid<span class="mono" style="font-size:11px;font-weight:400;color:var(--text-muted);">${esc(taskBadge + revBadge)}</span></b>${renderLangButton()}</header>
         ${d.goal ? `<div class="council-notice" style="background:var(--bg-subtle);border-color:var(--border-hairline);margin:4px 0 8px;"><strong style="font-size:11.5px;color:var(--text-secondary);">${L("任务目标","Goal")}：</strong><span>${esc(d.goal)}</span></div>` : ""}
+        ${usagePanel(d.subscription_usage)}
         ${riskNotices.map(msg => `<div class="council-notice">⚠ ${esc(msg)}</div>`).join("")}
         <fieldset ${state.planExecuting?"disabled":""}>
         <div class="line modes">${toggle(L("并行决策","Council"),council,"_mode('council')")}
@@ -2273,19 +2279,50 @@
         </div>`;
     }
 
+    function quotaPercent(f) {
+      return !Number.isFinite(f) ? localText("未知","unknown") : f > 0 && f < .01 ? "<1%" :
+        f > .99 && f < 1 ? ">99%" : Math.round(f*100)+"%";
+    }
+    function quotaLines(pool) {
+      const L=localText;
+      return (pool.windows?.length ? pool.windows : [pool]).map(w => {
+        const reset=Date.parse(w.reset_time), f=w.remaining_fraction;
+        const fields=[w.window, L("已用 ","Used ")+quotaPercent(Number.isFinite(f)?1-f:null),
+          L("剩余 ","Left ")+quotaPercent(f)];
+        for (const [key,label] of [["used",L("已用","Used")],["remaining",L("剩余","Left")],["total",L("总计","Total")]]) {
+          const value=w[key+"_tokens"];
+          if (Number.isSafeInteger(value)) fields.push(label+" "+value.toLocaleString()+" tokens");
+        }
+        if (Number.isFinite(reset)) fields.push(L("重置 ","Reset ")+new Date(reset).toLocaleString());
+        return fields.filter(Boolean).join(" · ");
+      });
+    }
+    function usagePanel(accounts) {
+      if (!Array.isArray(accounts) || !accounts.length) return "";
+      const L=localText, empty=accounts.flatMap(a=>a.quota_pools || []).filter(p=>p.exhausted).length;
+      const summary=L("订阅用量","Subscription usage")+" · "+accounts.length+L(" 个渠道"," channels")
+        +(empty?" · "+empty+L(" 个池已用尽，已排除"," exhausted pools excluded"):"");
+      return `<details class="usage-panel"><summary>${esc(summary)}</summary>${accounts.map(a=>{
+        const rows=(a.quota_pools || []).map(p=>{
+          const f=p.remaining_fraction, stamp=Date.parse(p.observed_at);
+          const freshness=p.freshness==="fresh"?L("新鲜","fresh"):p.freshness==="stale"?L("偏旧","stale"):L("未知","unknown");
+          const meta=[p.pool,p.exhausted?L("已用尽，已排除","Exhausted, excluded"):L("剩余 ","Left ")+quotaPercent(f),
+            freshness,Number.isFinite(stamp)&&new Date(stamp).toLocaleString()].filter(Boolean).join(" · ");
+          const bar=Number.isFinite(f)?`<progress aria-label="${esc(L("剩余","Remaining"))}" max="1" value="${f}"></progress>`:"";
+          return `<div ${p.exhausted?"data-empty":""}>${bar}${esc(meta)}${quotaLines(p).map(line=>`<div>${esc(line)}</div>`).join("")}</div>`;
+        }).join("");
+        return `<section><b>${esc(a.channel_label)}${a.enabled===false?L("（已停用）"," (disabled)"):""}</b>${rows||L(" · 用量未知"," · Unknown usage")}</section>`;
+      }).join("")}<small>${L("只展示渠道提供的额度。未知余量不代表零。","Only reported limits are shown. Unknown usage does not imply exhaustion.")}</small></details>`;
+    }
     function quotaMeter(account) {
       if (account.kind === "metered_api") return "";
       const pools = account.quota_pools?.length ? account.quota_pools : [{}];
       const known = pools.map(p => p.remaining_fraction).filter(Number.isFinite);
       const left = known.length ? Math.min(...known) : null;
       const color = left === null ? "--text-muted" : left === 0 ? "--dot-red" : left < .2 ? "--dot-amber" : "--dot-green";
-      const percent = f => !Number.isFinite(f) ? "—" : f > 0 && f < .01 ? "<1%" : Math.round(f*100)+"%";
-      const lines = pools.flatMap(p => (p.windows?.length ? p.windows : [p]).map(w => {
-        const reset = Date.parse(w.reset_time);
-        const label = [pools.length > 1 && p.pool, w.window || "—"].filter(Boolean).join(" · ");
-        return label+"  "+percent(w.remaining_fraction)+" · "+(w.remaining_tokens ?? "—")+" token · "+
-          localText("恢复 ", "Reset ")+(Number.isFinite(reset) ? new Date(reset).toLocaleString() : "—");
-      }));
+      const percent = quotaPercent;
+      const lines = pools.flatMap(p => quotaLines(p).map(line =>
+        [pools.length > 1 && p.pool, p.freshness, line].filter(Boolean).join(" · ")));
       if (account.harness === "antigravity" && pools.some(p => ["gemini","third_party"].includes(p.pool))) {
         const rows = ["gemini","third_party"].map(key => {
           const f = pools.find(p => p.pool === key)?.remaining_fraction;
@@ -2763,8 +2800,7 @@
           const refreshed=await bridge.callTool("hgrid_ui_open_console",{refresh_plan_id:data.plan_id});
           if(previousCard!==session) return;
           if(refreshed.plan_id) {
-            data.available_models=refreshed.available_models;
-            data.plan_id=refreshed.plan_id;
+            Object.assign(data, refreshed);
           }
         } catch {showToast(localText("刷新渠道失败","Refresh failed"));}
       }

@@ -110,6 +110,10 @@ class HarnessGridRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if parts == ["v1", "usage"]:
+            self._send_json(HTTPStatus.OK, self.server.control.get_usage())
+            return
+
         if parts == ["v1", "battery"]:
             routes = self.server.state_db.list_routes(only_usable=False)
             accounts_info: dict[str, Any] = {}
