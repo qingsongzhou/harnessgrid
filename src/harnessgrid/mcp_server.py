@@ -1195,9 +1195,9 @@ class HarnessGridMCPServer:
         if data.get("interaction") == "chat" and "preview_id" in data:
             return {k: data[k] for k in ("ok", "interaction", "plan_id", "preview_id", "plan_revision",
                                         "user_message", "requires_metered_approval", "routes")}
-        if not self.ui_enabled or not data.get("ok", True) or "error" in data:
+        if not data.get("ok", True) or "error" in data:
             return data
-        if tool_name == "hgrid_plan":
+        if self.ui_enabled and tool_name == "hgrid_plan":
             if data.get("view") == "run" and data.get("task_id"):
                 return {k: data.get(k) for k in ("view", "task_id", "playbook_id", "status", "defaults_started")}
             return {
@@ -1218,24 +1218,33 @@ class HarnessGridMCPServer:
                 ],
             }
         if tool_name in {"hgrid_status", "hgrid_wait"}:
+            # Text-only hosts also pay for every repeated event. Leave the full log
+            # in structuredContent and project the latest human-readable update.
+            events = data.get("events") or []
+            latest = next((e for e in reversed(events)
+                           if isinstance(e, Mapping) and e.get("user_message")), None)
+            last_event = ({key: latest.get(key) for key in ("stage_id", "event_type")}
+                          if latest else {})
+            if latest:
+                last_event["user_message"] = str(latest["user_message"])[:320]
             if data.get("status") == "running":
                 cp = data.get("council_progress") or {}
                 assignments = cp.get("assignments")
                 active_models: list[str] = []
-                if isinstance(assignments, Mapping):
-                    for a in assignments.values():
-                        if isinstance(a, Mapping) and not a.get("skipped"):
-                            m = a.get("final_model") or a.get("model") or a.get("primary_model")
-                            if m:
-                                active_models.append(str(m))
-                elif isinstance(assignments, list):
-                    for a in assignments:
-                        if isinstance(a, Mapping) and not a.get("skipped"):
-                            m = a.get("final_model") or a.get("model") or a.get("primary_model")
-                            if m:
-                                active_models.append(str(m))
+                rows = assignments.values() if isinstance(assignments, Mapping) else assignments or ()
+                for a in rows:
+                    if isinstance(a, Mapping) and not a.get("skipped"):
+                        m = a.get("final_model") or a.get("model") or a.get("primary_model")
+                        if m:
+                            active_models.append(str(m))
                 if not active_models and isinstance(cp.get("models"), Mapping):
                     active_models = [str(m) for m in cp["models"].values() if m]
+                progress = {key: cp[key] for key in ("completed_reviews", "total_reviews", "switched")
+                            if key in cp}
+                if cp.get("switched") and isinstance(assignments, Mapping):
+                    progress["assignments"] = {sid: assignments[sid] for sid in cp["switched"]
+                                               if sid in assignments}
+                timings = data.get("timings") or {}
                 return {
                     "task_id": data.get("task_id"),
                     "playbook_id": data.get("playbook_id"),
@@ -1243,12 +1252,20 @@ class HarnessGridMCPServer:
                     "last_seq": data.get("last_seq", 0),
                     "timed_out": data.get("timed_out", False),
                     "active_models": active_models,
+                    **({"last_event": last_event} if latest else {}),
+                    **({"council_progress": progress} if progress else {}),
+                    **{k: timings[k] for k in ("total_ms", "heartbeat_stale") if k in timings},
                 }
             slim = dict(data)
             slim.pop("events", None)
             slim.pop("artifacts_manifest", None)
+            if latest and data.get("status") in {"failed", "waiting_quota"} and not data.get("blocker"):
+                slim["last_event"] = last_event
             if slim.get("council_decision_markdown"):
                 slim.pop("council_decision_summary", None)
+                if isinstance(slim.get("council_progress"), Mapping):
+                    slim["council_progress"] = {k: v for k, v in slim["council_progress"].items()
+                                                if k != "summary"}
             return slim
         return data
 

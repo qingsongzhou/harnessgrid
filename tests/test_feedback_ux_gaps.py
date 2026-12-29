@@ -141,6 +141,39 @@ auto_discover_harnesses = false
         self.assertEqual(result["status"], "failed")
         self.assertEqual(result["blocker"]["code"], "stage_timeout")
 
+    def test_text_status_and_wait_keep_decision_and_worker_feedback_without_repeating_logs(self):
+        assignment = {"model": "backup", "channel": "subscription", "priority": 1}
+        data = {"task_id": "tsk_sample", "status": "running",
+                "events": [{"stage_id": "review", "event_type": "stage_started",
+                            "user_message": "using backup", "tech_detail": {"trace": "x" * 4096}}],
+                "council_progress": {"assignments": {"review": assignment}, "switched": ["review"],
+                                     "completed_reviews": 1, "total_reviews": 2},
+                "timings": {"total_ms": 3200, "heartbeat_stale": False}}
+        for ui in (False, True):
+            self.server.ui_enabled = ui
+            for name in ("hgrid_status", "hgrid_wait"):
+                with patch.object(self.server, "_call_tool", return_value=data):
+                    result = self.server.handle_message({
+                        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                        "params": {"name": name, "arguments": {"task_id": data["task_id"]}},
+                    })["result"]
+                self.assertEqual(result["structuredContent"], data)
+                text = json.loads(result["content"][0]["text"])
+                self.assertNotIn("events", text)
+                self.assertEqual(text["active_models"], ["backup"])
+                self.assertEqual(text["last_event"]["user_message"], "using backup")
+                self.assertEqual(text["council_progress"]["assignments"]["review"], assignment)
+                self.assertEqual(text["total_ms"], 3200)
+                self.assertNotIn("tech_detail", text["last_event"])
+                done = {**data, "status": "ready_to_apply", "council_decision_markdown": "full",
+                        "council_decision_summary": "short", "council_progress": {"summary": "short"}}
+                projected = self.server._project_llm_text_payload(name, done)
+                self.assertEqual(projected["council_decision_markdown"], "full")
+                self.assertNotIn("short", json.dumps(projected))
+                self.assertEqual(done["council_progress"]["summary"], "short")
+                failed = self.server._project_llm_text_payload(name, {**data, "status": "failed"})
+                self.assertIn("last_event", failed)
+
     def test_usage_refresh_does_not_recompute_the_plan(self):
         control = self.server.control
         with patch.object(control, "get_usage", return_value={"ok": True}) as refresh, \
