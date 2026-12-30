@@ -1180,3 +1180,31 @@ test("waiting and failed cards render localized, escaped blocker suggestions", (
   data.status = "running";
   assert.doesNotMatch(renderCouncilCard(data), /Suggested next steps/);
 });
+
+test("error tool result (ok:false without view) renders error card instead of empty console", () => {
+  const root = { innerHTML: "", querySelector() { return null; }, style: {}, append() {} };
+  const context = createCardContext({
+    window: { addEventListener() {} },
+    document: {
+      documentElement: { dataset: {} },
+      getElementById(id) { return id === "root" ? root : null; },
+      createElement() { return { className: "", style: {}, append() {} }; },
+    },
+    navigator: { language: "zh-CN" },
+    setTimeout() {},
+  });
+  vm.runInContext(script, context);
+  const { bridge, state, renderErrorCard } = vm.runInContext("({ bridge, state, renderErrorCard })", context);
+  const errPayload = {
+    ok: false,
+    error: "read_only_conflict",
+    user_message: "目标要求只读，无法使用写入流程。请使用议会或先修订任务目标。",
+  };
+  bridge.onToolResult({ structuredContent: errPayload });
+  assert.equal(state.view, "error");
+  const html = renderErrorCard(state.data);
+  assert.match(html, /无法生成执行排班/);
+  assert.match(html, /read_only_conflict/);
+  assert.match(html, /目标要求只读，无法使用写入流程/);
+  assert.doesNotMatch(html, /<select\b/);
+});

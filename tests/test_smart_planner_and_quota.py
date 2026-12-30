@@ -576,6 +576,26 @@ class SmartPlannerAndQuotaTests(IsolatedEnvTestCase):
             self.assertEqual(avail_by_model["gemini-4-neon"]["quota_tier"], "abundant")
             self.assertEqual(avail_by_model["claude-opus-5-5"]["quota_tier"], "scarce")
 
+            # Preliminary read-only scan step inside a relay implementation goal must not trigger read_only_conflict.
+            from harnessgrid.workflow.planner import requires_read_only
+            relay_with_scan = (
+                "严格按照方案执行个人 Skills 落地迁移：\n"
+                "1. 全盘只读扫描与核查先行；\n"
+                "2. 初始化私有 Git 仓并编写 link.sh 完成迁移。"
+            )
+            self.assertFalse(requires_read_only(relay_with_scan))
+            self.assertFalse(requires_read_only("Run a read-only scan first, then implement the fix."))
+            self.assertTrue(requires_read_only("只读评审这个方案，禁止修改任何文件"))
+            self.assertTrue(requires_read_only("read-only review of this PR"))
+            scan_plan = ctl.plan_task(
+                goal=relay_with_scan,
+                workspace_path=str(work),
+                playbook_id="code_strict",
+            )
+            self.assertTrue(scan_plan.get("ok"), scan_plan)
+            self.assertEqual(scan_plan.get("view"), "plan")
+            self.assertTrue(scan_plan.get("available_models"))
+
 
 if __name__ == "__main__":
     unittest.main()

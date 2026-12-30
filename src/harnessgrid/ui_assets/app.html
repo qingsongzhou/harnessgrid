@@ -2827,6 +2827,21 @@
         </div>`;
     }
 
+    function renderErrorCard(d) {
+      const L = localText;
+      const msg = d.user_message || d.error || L("无法生成执行排班，请修订任务目标后重试。", "Unable to prepare plan. Please revise the goal and retry.");
+      const code = d.error ? `<span class="badge err">${esc(d.error)}</span>` : "";
+      return `<div class="wrap v8">
+        <header>
+          <div><h2>${esc(L("无法生成执行排班", "Unable to Prepare Plan"))}</h2></div>
+          ${code}
+        </header>
+        <div class="card" style="padding:14px 16px;">
+          <p style="margin:0;color:var(--text-primary);line-height:1.6;">${esc(msg)}</p>
+        </div>
+      </div>`;
+    }
+
     function render() {
       const root = document.getElementById("root");
       if (!state.data) return;
@@ -2841,7 +2856,8 @@
         }
       }
       const left=root.querySelector("#flow,.columns")?.scrollLeft || 0;
-      if (state.view === "plan") root.innerHTML = renderPlanCard(state.data);
+      if (state.view === "error") root.innerHTML = renderErrorCard(state.data);
+      else if (state.view === "plan") root.innerHTML = renderPlanCard(state.data);
       else if (state.view === "monitor") root.innerHTML = renderMonitor(state.data);
       else if (state.view === "run" || state.view === "decision") root.innerHTML = renderInlineCard(state.data);
       else root.innerHTML = renderConsole(state.data);
@@ -3323,7 +3339,7 @@
       if (state.data?.task_id !== sc.task_id) state.detailsOpen = false;
       state.data = sc;
       if (sc.view !== "plan") restoreOutbox(sc.task_id);
-      state.view = sc.view || (sc.task_id ? "run" : "console");
+      state.view = sc.ok === false && !sc.view ? "error" : (sc.view || (sc.task_id ? "run" : "console"));
       if (state.view === "run" && ["running", "starting", "waiting_quota"].includes(sc.status) && sc.task_id) {
         syncRunClock(sc.task_id, runClockMs(sc.timings));
         startElapsedTimer();

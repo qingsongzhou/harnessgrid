@@ -31,7 +31,9 @@ VALID_WORKFLOW_MODES = frozenset({"council", "relay"})
 # --- 1. Explicit hard constraints ---
 _READ_ONLY_NOUN_RE = re.compile(
     r"只读(?:沙箱|模式|监控|视图|副本|接口|权限|缓存|节点|环节|目录|工作区)"
-    r"|\bread[- ]?only\s+(?:sandbox|mode|monitor|view|replica|driver|workspace|reference|cache|panel)\b",
+    r"|只读(?:扫描|核查|检查|读取|查看|访问|盘点|巡检|探查|探测)(?:与[^\n，,。；;]{1,12})?先行"
+    r"|\bread[- ]?only\s+(?:sandbox|mode|monitor|view|replica|driver|workspace|reference|cache|panel)\b"
+    r"|\bread[- ]?only\s+(?:scan|check|inspection|probe|pass|step)\s+first\b",
     re.IGNORECASE,
 )
 
