@@ -59,7 +59,7 @@ class CodexAdapter(HarnessAdapter):
 
         observed_model: str | None = None
         evidence = "cli_accepted"
-        extracted_messages: list[str] = []
+        final_messages: list[str] = []
         failed = False
         for line in stdout.splitlines():
             line = line.strip()
@@ -82,12 +82,13 @@ class CodexAdapter(HarnessAdapter):
                     and item.get("type") == "agent_message"
                     and isinstance(item.get("text"), str)
                     and item["text"].strip()
+                    and item.get("phase") != "commentary"
                 ):
-                    extracted_messages.append(item["text"].strip())
+                    final_messages.append(item["text"].strip())
             except json.JSONDecodeError:
                 continue
 
-        clean_stdout = extracted_messages[-1] if extracted_messages else ""
+        clean_stdout = final_messages[-1] if final_messages else ""
         if failed and not rc:
             rc, clean_stdout = 1, ""
         if not rc and not clean_stdout:

@@ -38,6 +38,13 @@ class TestM2RouterAndAdapters(IsolatedEnvTestCase):
             (CodexAdapter(), '{"type":"thread.started"}', 65),
             (CodexAdapter(), '{"type":"turn.failed","error":"failed"}', 1),
             (CodexAdapter(), '{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}', 0),
+            (CodexAdapter(), '{"type":"item.completed","item":{"type":"agent_message","phase":"commentary","text":"working..."}}', 65),
+            (
+                CodexAdapter(),
+                '{"type":"item.completed","item":{"type":"agent_message","phase":"commentary","text":"reading..."}}\n'
+                '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"ok"}}',
+                0,
+            ),
             (ClaudeCodeAdapter(), 'invalid', 65),
             (ClaudeCodeAdapter(), '{"result":"error","is_error":true}', 1),
             (ClaudeCodeAdapter(), '{"result":"ok"}', 0),

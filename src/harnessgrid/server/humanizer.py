@@ -262,11 +262,15 @@ def humanize_invalid_review(
             return f"阶段 {stage_id} 仍在等待排班确认，未给出有效结论。"
         if reason_code == "preamble_only_review":
             return f"阶段 {stage_id} 仅返回开场白，未收到有效评审，已从汇总人数中剔除。"
+        if reason_code == "incomplete_review":
+            return f"阶段 {stage_id} 声明评审未完成或未读取指定材料，未收到有效评审，已从汇总人数中剔除。"
         return f"阶段 {stage_id} 返回空内容，未收到有效评审，已从汇总人数中剔除。"
     if reason_code == "pending_roster_review":
         return f"Stage {stage_id} returned a pending roster instead of a completed report."
     if reason_code == "preamble_only_review":
         return f"Stage {stage_id} returned only an opening preamble (no valid review); excluded from quorum."
+    if reason_code == "incomplete_review":
+        return f"Stage {stage_id} returned an incomplete review without reading the specified sources; excluded from quorum."
     return f"Stage {stage_id} returned an empty response (no valid review); excluded from quorum."
 
 

@@ -117,6 +117,51 @@ _PENDING_ROSTER = re.compile(
 )
 
 
+_INCOMPLETE_STATUS_RE = re.compile(
+    r"(?:\*{0,2})(?:本(?:次|席))?(?:评审|分析|审查|核查|报告)状态(?:\*{0,2})\s*[：:]\s*(?:\*{0,2})(?:未完成|待完成|不完整)"
+    r"|(?:^|[\n。！？])[\s*#]*(?:本(?:次|席))?(?:评审|分析|审查|报告)(?:目前|当前|暂)?未完成(?:[。！!，,\s*]|$)"
+    r"|\b(?:review|analysis|assessment)\s+status\s*:\s*incomplete\b"
+    r"|\bstatus\s*:\s*incomplete\b",
+    re.IGNORECASE,
+)
+_UNREAD_SOURCES_RE = re.compile(
+    r"(?:本次|当前|本席|目前)?(?:尚|暂)?未读取(?:任何)?(?:[\d一二两三四五六七八九十]+份|上述|指定|相关|目标|原始|本地|这些)?(?:的)?(?:数据|原始|参考)?(?:报告|文件|资料|材料|文档)"
+    r"|\b(?:have\s+not|haven't|did\s+not|didn't)\s+read\s+(?:any\s+of\s+)?(?:the\s+)?(?:specified|referenced|required|target|source|local)\s+(?:files?|reports?|documents?|materials?)\b",
+    re.IGNORECASE,
+)
+_UNVERIFIED_FRAMEWORK_RE = re.compile(
+    r"仅为.{0,8}框架|(?:均|尚)未核实|\bframework\s+only\b|\bnot\s+verified\b",
+    re.IGNORECASE,
+)
+_REFERENCED_FILE_RE = re.compile(
+    r"`([^`\n]+?\.(?:md|txt|json|toml|ya?ml|py|tsx?|jsx?|csv|pdf|html?))`"
+    r"|(?<![\w/.-])([^\s`'\"()（）《》【】]+?/[^\s`'\"()（）《》【】]+?\.(?:md|txt|json|toml|ya?ml|py|tsx?|jsx?|csv|pdf|html?))",
+    re.IGNORECASE,
+)
+
+
+def _extract_existing_referenced_files(goal: str, cwd: Path | None) -> list[str]:
+    """Return referenced relative file paths from `goal` that actually exist under `cwd`."""
+    if not goal or cwd is None or not cwd.is_dir():
+        return []
+    found: list[str] = []
+    seen: set[str] = set()
+    root = cwd.resolve()
+    for match in _REFERENCED_FILE_RE.finditer(goal):
+        raw = (match.group(1) or match.group(2) or "").strip()
+        if not raw or raw in seen:
+            continue
+        candidate = Path(raw)
+        try:
+            target = candidate if candidate.is_absolute() else (root / candidate)
+            if target.is_file():
+                seen.add(raw)
+                found.append(raw)
+        except OSError:
+            continue
+    return found
+
+
 def council_prompt_goal(goal: str) -> str:
     # Keep the original goal for audit. Only remove the trailing card instruction.
     objective = _ROSTER_SUFFIX.sub("", goal).strip()
@@ -124,11 +169,18 @@ def council_prompt_goal(goal: str) -> str:
             "Do not request roster confirmation. Respect all task constraints.\nGoal: " + objective)
 
 
-def validate_parallel_review(raw_text: str) -> tuple[bool, str | None]:
+def validate_parallel_review(
+    raw_text: str,
+    *,
+    goal: str = "",
+    cwd: Path | None = None,
+    is_adjudicator: bool = False,
+) -> tuple[bool, str | None]:
     """Validate whether a parallel council analyst produced a substantive review.
 
-    Reject placeholders and recognizable progress updates. This is a heuristic,
-    not a semantic assessment of the report's accuracy.
+    Reject placeholders, recognizable progress updates, and self-declared
+    incomplete/unread-source reviews. This is a heuristic, not a semantic
+    assessment of the report's accuracy.
     """
     cleaned = sanitize_text(raw_text or "").strip()
     if not cleaned or _PLACEHOLDER_REVIEW_RE.fullmatch(cleaned):
@@ -137,6 +189,14 @@ def validate_parallel_review(raw_text: str) -> tuple[bool, str | None]:
         r"(?:当前仅预览排班[，, ]*)?(?:等待|待)(?:你|您|用户)?确认[。！! ]*", cleaned
     ):
         return False, "pending_roster_review"
+    if not is_adjudicator:
+        if _INCOMPLETE_STATUS_RE.search(cleaned):
+            return False, "incomplete_review"
+        if _UNREAD_SOURCES_RE.search(cleaned) and (
+            _UNVERIFIED_FRAMEWORK_RE.search(cleaned)
+            or bool(_extract_existing_referenced_files(goal, cwd))
+        ):
+            return False, "incomplete_review"
 
     non_empty_lines = [line.strip() for line in cleaned.splitlines() if line.strip()]
     # Progress updates can span multiple paragraphs and mention planned risk checks.
@@ -1052,9 +1112,21 @@ class WorkflowEngine:
                     resp = replace(resp, exit_code=65, stderr="empty_cli_output")
                 if resp.exit_code == 0:
                     if stage.parallel_group or stage.collect_from_group:
-                        valid_review, invalid_code = validate_parallel_review(resp.stdout or "")
+                        valid_review, invalid_code = validate_parallel_review(
+                            resp.stdout or "",
+                            goal=council_goal,
+                            cwd=exec_cwd,
+                            is_adjudicator=bool(stage.collect_from_group),
+                        )
                         invalid_reasons: list[str] = []
                         next_repair_hint = ""
+                        if not valid_review and invalid_code == "incomplete_review":
+                            existing_refs = _extract_existing_referenced_files(council_goal, exec_cwd)
+                            ref_list = "、".join(existing_refs[:5]) if existing_refs else "当前工作区中的指定文件"
+                            next_repair_hint = (
+                                f"上次输出未读取指定材料或声明评审未完成。当前工作区中以下本地文件可直接只读访问：{ref_list}。"
+                                "请立即使用允许的只读工具读取上述指定文件，基于核实后的真实数据和证据提交完整独立报告，不要提交未完成框架。"
+                            )
                         if valid_review and adjudication_seats is not None:
                             from .adjudication import format_adjudication_repair_hint, parse_adjudication_decision
                             decision = parse_adjudication_decision(resp.stdout or "", available_seats=adjudication_seats)
@@ -1581,7 +1653,11 @@ class WorkflowEngine:
                                              user_message="席位报告校验值不匹配，恢复已停止。",
                                              tech_detail={"code": "incomplete_report"})
                             return dict(task_id=task_id, status="failed", error_code="incomplete_report")
-                        if validate_parallel_review(report)[0]:
+                        if validate_parallel_review(
+                            report,
+                            goal=plan_payload["goal"],
+                            cwd=sandbox.sandbox_path,
+                        )[0]:
                             continue
                         for key in (sid, "decision"):
                             if key in completed:
@@ -1670,6 +1746,9 @@ class WorkflowEngine:
                         "Lead with a short decision brief. Use headings for evidence, counterevidence, "
                         "risks and action items. Avoid repeating the question. "
                         "Return only the completed independent report without progress updates. "
+                        "When the goal references local workspace files, read those files first with your "
+                        "permitted read-only tools before writing your report; do not submit an unverified "
+                        "framework or mark the review incomplete when local files are readable. "
                         "Use only permitted read-only tools. Never request new permissions or run tests. "
                         "If a source is inaccessible, do not retry that action. Identify missing evidence "
                         "and separate verified findings from assumptions. "
@@ -1716,10 +1795,17 @@ class WorkflowEngine:
                         if error:
                             raise error
                         for seat in optional:
-                            if all(k in grp_bucket and validate_parallel_review(grp_bucket[k]["content"])[0]
-                                   and len(grp_bucket[k]["content"].strip()) >= 40
-                                   and sha256_bytes(grp_bucket[k]["content"].encode()) == grp_bucket[k]["sha256"]
-                                   for k in ("analyst_a", "analyst_b")):
+                            if all(
+                                k in grp_bucket
+                                and validate_parallel_review(
+                                    grp_bucket[k]["content"],
+                                    goal=plan_payload["goal"],
+                                    cwd=sandbox.sandbox_path,
+                                )[0]
+                                and len(grp_bucket[k]["content"].strip()) >= 40
+                                and sha256_bytes(grp_bucket[k]["content"].encode()) == grp_bucket[k]["sha256"]
+                                for k in ("analyst_a", "analyst_b")
+                            ):
                                 self._emit_event(task_id=task_id, stage_id=seat.stage_id, event_type="seat_skipped",
                                                  user_message="必要席位报告已通过检查，提前汇总并披露未参与席位。",
                                                  tech_detail={"code": "early_synthesis"})

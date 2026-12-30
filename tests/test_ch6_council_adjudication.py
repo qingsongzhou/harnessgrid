@@ -307,6 +307,131 @@ class TestChapter6CouncilAdjudication(IsolatedEnvTestCase):
                                  [grok, sol] if expected else [grok], result)
                 self.assertEqual(result["status"], "completed" if expected else "failed")
 
+    def test_incomplete_unread_review_triggers_repair_and_failover(self):
+        from harnessgrid.workflow.engine import validate_parallel_review
+
+        incomplete_zh = (
+            "# 控脂增肌综合规划｜独立评审 B\n\n"
+            "## 二、证据与局限\n\n"
+            "本次尚未读取三份指定的数据报告，因此以下个性化指标均未核实。\n\n"
+            "**评审状态：未完成。** 指定数据报告及理论参考尚未核实，以上内容仅为规划框架。"
+        )
+        incomplete_en = (
+            "## Decision Brief\n\nI have not read the specified files yet. "
+            "Review status: incomplete. Framework only."
+        )
+        self.assertEqual(validate_parallel_review(incomplete_zh), (False, "incomplete_review"))
+        self.assertEqual(validate_parallel_review(incomplete_en), (False, "incomplete_review"))
+        # Adjudicator quoting an incomplete analyst must not be falsely rejected.
+        self.assertEqual(
+            validate_parallel_review(f"OUTCOME: ADOPT_A\n未采纳理由：报告B声明“{incomplete_zh}”", is_adjudicator=True),
+            (True, None),
+        )
+        # Valid report noting one genuinely absent optional file remains valid.
+        valid_with_missing_optional = (
+            "## 决策简报\n已完整读取三份核心数据报告，体重 53.15 kg，体脂 16.7%。\n"
+            "## 风险\n体检原件 `体检_2026.md` 不存在，相关指标待补证。"
+        )
+        self.assertEqual(validate_parallel_review(valid_with_missing_optional), (True, None))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ws = root / "kb"
+            (ws / "health").mkdir(parents=True)
+            (ws / "health" / "diet.md").write_text("# 饮食报告\n热量 1704 kcal\n", encoding="utf-8")
+            goal = "基于 `health/diet.md` 制定控脂增肌综合规划"
+            unread_only = "本次尚未读取指定的数据报告，建议先均衡饮食并结合力量训练。"
+            self.assertEqual(validate_parallel_review(unread_only, goal=goal, cwd=ws), (False, "incomplete_review"))
+
+            cfg, db, _, _ = _seed_db_from_frozen_snapshot(root)
+            astra = "local:codex:codex_plus:gpt-6.3-astra"
+            sol = "local:codex:codex_plus:gpt-6.2-sol"
+            grok = "local:grok:grok_build:grok-4.7"
+            pins = dict(analyst_a=grok, analyst_b=sol, decision=astra)
+            routes = {
+                "analyst_a": [grok],
+                "analyst_b": [sol, grok + "-build-fast"],
+                "decision": [astra],
+            }
+
+            # Case 1: Repair succeeds on the same seat after receiving the file-reading hint.
+            repair_prompts: list[str] = []
+            b_attempts = 0
+
+            def repair_handler(req, _attempt):
+                nonlocal b_attempts
+                if req.stage_id == "analyst_b":
+                    b_attempts += 1
+                    repair_prompts.append(req.prompt)
+                    if b_attempts == 1:
+                        return HarnessResponse(0, incomplete_zh, "", req.route.model)
+                    return HarnessResponse(
+                        0,
+                        "## 决策简报\n已读取 `health/diet.md`（1704 kcal），建议一期微盈余增肌。",
+                        "",
+                        req.route.model,
+                    )
+                if req.stage_id == "decision":
+                    return HarnessResponse(
+                        0,
+                        "OUTCOME: SYNTHESIZE\n关键依据：综合 Seat A 与 Seat B 对 `health/diet.md` 的实测数据。\n"
+                        "未采纳理由：直接减脂会导致肌肉流失。\n残余风险：睡眠数据缺失。\n"
+                        "改变结论的条件：体脂率高于 18.5%。\n下一步：补充首周围度记录。",
+                        "",
+                        req.route.model,
+                    )
+                return HarnessResponse(
+                    0,
+                    "## 决策简报\n已核实 `health/diet.md` 为 1704 kcal，建议先增肌后控脂。",
+                    "",
+                    req.route.model,
+                )
+
+            mock1 = MockHarnessAdapter(repair_handler)
+            engine1 = WorkflowEngine(cfg, db, adapters={"codex": mock1, "grok": mock1})
+            res1 = engine1.run_task(
+                goal=goal,
+                workspace_path=ws,
+                playbook_id="council_decision",
+                pinned_routes=pins,
+                confirmed_routes=routes,
+            )
+            self.assertEqual(res1["status"], "completed", res1)
+            self.assertEqual(b_attempts, 2)
+            self.assertIn("health/diet.md", repair_prompts[1])
+            self.assertIn("read those files first", repair_prompts[0])
+            run1 = engine1.runs_dir / res1["task_id"]
+            self.assertTrue((run1 / "stages" / "analyst_b.invalid.md").is_file())
+            self.assertIn("1704 kcal", (run1 / "council" / "analyst_b.md").read_text(encoding="utf-8"))
+
+            # Case 2: Primary keeps returning incomplete review -> fails over to confirmed fallback.
+            seen_b_routes: list[str] = []
+
+            def failover_handler(req, _attempt):
+                if req.stage_id == "analyst_b":
+                    seen_b_routes.append(req.route.route_id)
+                    if req.route.route_id == sol:
+                        return HarnessResponse(0, incomplete_zh, "", req.route.model)
+                    return HarnessResponse(
+                        0,
+                        "## 决策简报\n替补席已读取 `health/diet.md`（1704 kcal），建议渐进超负荷。",
+                        "",
+                        req.route.model,
+                    )
+                return repair_handler(req, _attempt)
+
+            mock2 = MockHarnessAdapter(failover_handler)
+            engine2 = WorkflowEngine(cfg, db, adapters={"codex": mock2, "grok": mock2})
+            res2 = engine2.run_task(
+                goal=goal,
+                workspace_path=ws,
+                playbook_id="council_decision",
+                pinned_routes=pins,
+                confirmed_routes=routes,
+            )
+            self.assertEqual(res2["status"], "completed", res2)
+            self.assertEqual(seen_b_routes, [sol, sol, grok + "-build-fast"])
+
     def test_manual_shared_decision_and_fresh_codex_contexts(self):
         from unittest.mock import patch
         from harnessgrid.contracts import HarnessRequest
