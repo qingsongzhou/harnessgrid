@@ -308,7 +308,7 @@ class TestChapter6CouncilAdjudication(IsolatedEnvTestCase):
                 self.assertEqual(result["status"], "completed" if expected else "failed")
 
     def test_incomplete_unread_review_triggers_repair_and_failover(self):
-        from harnessgrid.workflow.engine import validate_parallel_review
+        from harnessgrid.workflow.engine import _extract_existing_referenced_files, validate_parallel_review
 
         incomplete_zh = (
             "# 控脂增肌综合规划｜独立评审 B\n\n"
@@ -316,21 +316,37 @@ class TestChapter6CouncilAdjudication(IsolatedEnvTestCase):
             "本次尚未读取三份指定的数据报告，因此以下个性化指标均未核实。\n\n"
             "**评审状态：未完成。** 指定数据报告及理论参考尚未核实，以上内容仅为规划框架。"
         )
+        # Even without the explicit status footer, unread three specified reports + unverified framework must fail.
+        incomplete_zh_no_footer = (
+            "# 控脂增肌综合规划｜独立评审 B\n\n"
+            "本次尚未读取三份指定的数据报告，因此以下个性化指标均未核实，以上内容仅为规划框架。"
+        )
         incomplete_en = (
-            "## Decision Brief\n\nI have not read the specified files yet. "
+            "## Decision Brief\n\nI haven't read the files yet.\n"
             "Review status: incomplete. Framework only."
         )
         self.assertEqual(validate_parallel_review(incomplete_zh), (False, "incomplete_review"))
+        self.assertEqual(validate_parallel_review(incomplete_zh_no_footer), (False, "incomplete_review"))
         self.assertEqual(validate_parallel_review(incomplete_en), (False, "incomplete_review"))
-        # Adjudicator quoting an incomplete analyst must not be falsely rejected.
         self.assertEqual(
-            validate_parallel_review(f"OUTCOME: ADOPT_A\n未采纳理由：报告B声明“{incomplete_zh}”", is_adjudicator=True),
-            (True, None),
+            validate_parallel_review("评审状态：无法完成。缺少必要前提。"),
+            (False, "incomplete_review"),
         )
-        # Valid report noting one genuinely absent optional file remains valid.
+        self.assertEqual(
+            validate_parallel_review("本次尚未阅读上述参考材料，以上仅为框架。"),
+            (False, "incomplete_review"),
+        )
+        # Adjudicator quoting an incomplete analyst must not be falsely rejected (with or without explicit flag).
+        adjudication_quote = f"OUTCOME: ADOPT_A\n未采纳理由：报告B声明“{incomplete_zh}”"
+        self.assertEqual(validate_parallel_review(adjudication_quote, is_adjudicator=True), (True, None))
+        self.assertEqual(validate_parallel_review(adjudication_quote), (True, None))
+        # Valid reports must not be falsely rejected on prose, code snippets, or conditional advice.
         valid_with_missing_optional = (
             "## 决策简报\n已完整读取三份核心数据报告，体重 53.15 kg，体脂 16.7%。\n"
-            "## 风险\n体检原件 `体检_2026.md` 不存在，相关指标待补证。"
+            "## 风险\n体检原件 `体检_2026.md` 不存在，相关指标待补证。\n"
+            "用户若未读取报告就调整剂量，容易造成热量估算偏差。\n"
+            "后台任务表中可能出现报告状态：未完成，审查未完成时不应触发写入。\n"
+            "```json\n{\"status\": \"incomplete\"}\n```"
         )
         self.assertEqual(validate_parallel_review(valid_with_missing_optional), (True, None))
 
@@ -339,9 +355,18 @@ class TestChapter6CouncilAdjudication(IsolatedEnvTestCase):
             ws = root / "kb"
             (ws / "health").mkdir(parents=True)
             (ws / "health" / "diet.md").write_text("# 饮食报告\n热量 1704 kcal\n", encoding="utf-8")
+            (root / "secret.json").write_text('{"secret": true}\n', encoding="utf-8")
             goal = "基于 `health/diet.md` 制定控脂增肌综合规划"
             unread_only = "本次尚未读取指定的数据报告，建议先均衡饮食并结合力量训练。"
             self.assertEqual(validate_parallel_review(unread_only, goal=goal, cwd=ws), (False, "incomplete_review"))
+            # Conditional advice mentioning 未读取报告 must NOT trigger false positive even with existing files in goal.
+            self.assertEqual(
+                validate_parallel_review(valid_with_missing_optional, goal=goal, cwd=ws),
+                (True, None),
+            )
+            # Referenced file extraction must stay strictly inside cwd (no .. traversal or absolute paths).
+            traversal_goal = f"参考 `../secret.json`、`{root / 'secret.json'}` 和 `health/diet.md`"
+            self.assertEqual(_extract_existing_referenced_files(traversal_goal, ws), ["health/diet.md"])
 
             cfg, db, _, _ = _seed_db_from_frozen_snapshot(root)
             astra = "local:codex:codex_plus:gpt-6.3-astra"
@@ -398,7 +423,8 @@ class TestChapter6CouncilAdjudication(IsolatedEnvTestCase):
             )
             self.assertEqual(res1["status"], "completed", res1)
             self.assertEqual(b_attempts, 2)
-            self.assertIn("health/diet.md", repair_prompts[1])
+            self.assertIn("上次输出未读取指定材料或声明评审未完成", repair_prompts[1])
+            self.assertIn("可直接只读访问：health/diet.md", repair_prompts[1])
             self.assertIn("read those files first", repair_prompts[0])
             run1 = engine1.runs_dir / res1["task_id"]
             self.assertTrue((run1 / "stages" / "analyst_b.invalid.md").is_file())

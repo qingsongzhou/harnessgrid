@@ -117,16 +117,17 @@ _PENDING_ROSTER = re.compile(
 )
 
 
+_FENCED_CODE_RE = re.compile(r"```.*?```", re.DOTALL)
 _INCOMPLETE_STATUS_RE = re.compile(
-    r"(?:\*{0,2})(?:本(?:次|席))?(?:评审|分析|审查|核查|报告)状态(?:\*{0,2})\s*[：:]\s*(?:\*{0,2})(?:未完成|待完成|不完整)"
-    r"|(?:^|[\n。！？])[\s*#]*(?:本(?:次|席))?(?:评审|分析|审查|报告)(?:目前|当前|暂)?未完成(?:[。！!，,\s*]|$)"
-    r"|\b(?:review|analysis|assessment)\s+status\s*:\s*incomplete\b"
-    r"|\bstatus\s*:\s*incomplete\b",
+    r"(?:^|\n)[ \t>*-]*(?:\*{0,2})(?:(?:本(?:次|席))?(?:评审|分析|核查)状态|本(?:次|席)报告状态)(?:\*{0,2})\s*[：:]\s*(?:\*{0,2})(?:未完成|待完成|不完整|无法完成)"
+    r"|(?:^|\n)[ \t>*-]*(?:\*{0,2})本(?:次|席)(?:评审|分析|审查|报告)(?:目前|当前|暂)?(?:未完成|无法完成)(?:[。！!，,\s*]|$)"
+    r"|(?:^|\n)[ \t>*-]*(?:\*{0,2})(?:review|analysis|assessment)\s+status(?:\*{0,2})\s*:\s*(?:\*{0,2})(?:incomplete|unfinished|not\s+completed?|unable\s+to\s+complete)\b",
     re.IGNORECASE,
 )
 _UNREAD_SOURCES_RE = re.compile(
-    r"(?:本次|当前|本席|目前)?(?:尚|暂)?未读取(?:任何)?(?:[\d一二两三四五六七八九十]+份|上述|指定|相关|目标|原始|本地|这些)?(?:的)?(?:数据|原始|参考)?(?:报告|文件|资料|材料|文档)"
-    r"|\b(?:have\s+not|haven't|did\s+not|didn't)\s+read\s+(?:any\s+of\s+)?(?:the\s+)?(?:specified|referenced|required|target|source|local)\s+(?:files?|reports?|documents?|materials?)\b",
+    r"(?:(?:本次|当前|本席|此次|目前)(?:尚|暂)?(?:未|没有)|(?:尚|暂)未|未能)(?:读取|阅读)(?:任何)?(?:[\d一二两三四五六七八九十百]+[份个篇部条]?)?(?:上述|指定|相关|目标|原始|本地|这些|全部|所有)?(?:的)?(?:数据|原始|参考)?(?:报告|文件|资料|材料|文档)"
+    r"|未(?:读取|阅读)任何(?:[\d一二两三四五六七八九十百]+[份个篇部条]?)?(?:上述|指定|相关|目标|原始|本地|这些)?(?:的)?(?:数据|原始|参考)?(?:报告|文件|资料|材料|文档)"
+    r"|\b(?:i\s+)?(?:have\s+not|haven't|did\s+not|didn't)\s+read\s+(?:any\s+of\s+)?(?:the\s+)?(?:(?:specified|referenced|required|target|source|local)\s+)?(?:files?|reports?|documents?|materials?)\b",
     re.IGNORECASE,
 )
 _UNVERIFIED_FRAMEWORK_RE = re.compile(
@@ -141,7 +142,7 @@ _REFERENCED_FILE_RE = re.compile(
 
 
 def _extract_existing_referenced_files(goal: str, cwd: Path | None) -> list[str]:
-    """Return referenced relative file paths from `goal` that actually exist under `cwd`."""
+    """Return referenced relative file paths from `goal` that exist strictly within `cwd`."""
     if not goal or cwd is None or not cwd.is_dir():
         return []
     found: list[str] = []
@@ -152,9 +153,11 @@ def _extract_existing_referenced_files(goal: str, cwd: Path | None) -> list[str]
         if not raw or raw in seen:
             continue
         candidate = Path(raw)
+        if candidate.is_absolute():
+            continue
         try:
-            target = candidate if candidate.is_absolute() else (root / candidate)
-            if target.is_file():
+            target = (root / candidate).resolve()
+            if target.is_relative_to(root) and target.is_file():
                 seen.add(raw)
                 found.append(raw)
         except OSError:
@@ -189,11 +192,13 @@ def validate_parallel_review(
         r"(?:当前仅预览排班[，, ]*)?(?:等待|待)(?:你|您|用户)?确认[。！! ]*", cleaned
     ):
         return False, "pending_roster_review"
-    if not is_adjudicator:
-        if _INCOMPLETE_STATUS_RE.search(cleaned):
+    effective_adjudicator = is_adjudicator or bool(re.match(r"^\s*OUTCOME\s*:", cleaned, re.IGNORECASE))
+    if not effective_adjudicator:
+        prose = _FENCED_CODE_RE.sub("", cleaned)
+        if _INCOMPLETE_STATUS_RE.search(prose):
             return False, "incomplete_review"
-        if _UNREAD_SOURCES_RE.search(cleaned) and (
-            _UNVERIFIED_FRAMEWORK_RE.search(cleaned)
+        if _UNREAD_SOURCES_RE.search(prose) and (
+            _UNVERIFIED_FRAMEWORK_RE.search(prose)
             or bool(_extract_existing_referenced_files(goal, cwd))
         ):
             return False, "incomplete_review"

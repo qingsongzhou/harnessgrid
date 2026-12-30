@@ -39,10 +39,13 @@ class TestM2RouterAndAdapters(IsolatedEnvTestCase):
             (CodexAdapter(), '{"type":"turn.failed","error":"failed"}', 1),
             (CodexAdapter(), '{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}', 0),
             (CodexAdapter(), '{"type":"item.completed","item":{"type":"agent_message","phase":"commentary","text":"working..."}}', 65),
+            (CodexAdapter(), '{"type":"item.completed","item":{"type":"agent_message","phase":"partial_answer","text":"draft..."}}', 65),
+            (CodexAdapter(), '{"type":"item.completed","item":{"type":"agent_message","phase":"PARTIAL_ANSWER","text":"draft..."}}', 65),
             (
                 CodexAdapter(),
-                '{"type":"item.completed","item":{"type":"agent_message","phase":"commentary","text":"reading..."}}\n'
-                '{"type":"item.completed","item":{"type":"agent_message","phase":"final_answer","text":"ok"}}',
+                '{"type":"item.completed","item":{"type":"agent_message","phase":"Commentary","text":"reading..."}}\n'
+                '{"type":"item.completed","item":{"type":"agent_message","phase":"FINAL_ANSWER","text":"ok"}}\n'
+                '{"type":"item.completed","item":{"type":"agent_message","phase":"partial_answer","text":"trailing draft"}}',
                 0,
             ),
             (ClaudeCodeAdapter(), 'invalid', 65),

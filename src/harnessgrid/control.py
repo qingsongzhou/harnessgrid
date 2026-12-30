@@ -1155,7 +1155,7 @@ class ControlService:
                 humanize_adjudication_resume(task_id, locale="en"),
                 "Check stages/decision.invalid.md if present, or stage_errors.log.",
             ]
-        elif any(k in code_lc for k in ("quorum", "invalid", "empty", "preamble", "incomplete")):
+        elif code_lc == "incomplete_review" or any(k in code_lc for k in ("quorum", "invalid", "empty", "preamble")):
             reason_zh, reason_en = "有效报告不足", "Insufficient valid reports"
             suggested_actions = [
                 "查看缺席或无效席位的错误详情（stage_errors.log）。",

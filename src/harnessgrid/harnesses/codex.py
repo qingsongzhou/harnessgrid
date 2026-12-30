@@ -82,7 +82,7 @@ class CodexAdapter(HarnessAdapter):
                     and item.get("type") == "agent_message"
                     and isinstance(item.get("text"), str)
                     and item["text"].strip()
-                    and item.get("phase") != "commentary"
+                    and str(item.get("phase") or "").strip().lower() in {"", "final_answer"}
                 ):
                     final_messages.append(item["text"].strip())
             except json.JSONDecodeError:
