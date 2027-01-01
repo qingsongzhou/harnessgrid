@@ -1,134 +1,237 @@
 # HarnessGrid
 
-### Put your AIs on one roster—to make better decisions and get work done.
+### One AI is an assistant. A team of AIs gets the job done.
 
-You may already use **Codex, Antigravity, Claude, Grok, or DeepSeek Harness**, yet still spend your day copying prompts across windows and repeating context by hand.
+You may already have **Codex, Antigravity, Claude, Grok Build, or DeepSeek Harness** installed—yet still spend half your time playing messenger between tabs, pasting the same context over and over, and manually comparing who gave the better answer.
 
-HarnessGrid turns the AI tools you already have into one coordinated team: **get independent reviews for big decisions, hand off multi-step work with cross-checks, or build custom workflows with the exact channel and model you want for every stage.** Use visual Roster Cards natively in **Codex and Antigravity**, or run the full workflow in plain language via our universal Skill / CLI in **DeepSeek Harness, Claude Code, or any terminal**—confirm before starting, or explicitly launch with your saved defaults for hands-off runs.
+**HarnessGrid turns the AI tools you already own into a small project team you direct.** No more shuttling prompts back and forth: ask 2–3 AIs to review big decisions independently and synthesize the trade-offs, pass multi-step work like a relay baton inside an isolated copy with a different model cross-checking the result, and let your **pre-approved backups** take over with saved progress when a primary model hits a limit or fails.
 
-[简体中文](README.zh-CN.md) · [What it does](#what-it-does) · [How to use it](#how-to-use-it) · [Get started in 3 minutes](#get-started-in-3-minutes) · [FAQ](#faq) · [Desktop setup](docs/hosts.md)
+Use visual Roster Cards directly inside **Codex and Antigravity**, or run the full workflow in plain language in **DeepSeek Harness, Claude Code, mobile/remote chats, or any terminal**. By default, HarnessGrid shows you the roster before running a single prompt; when you explicitly authorize it, you can also launch straight from your saved subscription defaults.
 
-> 🚧 **Alpha status (0.2.2rc2)**: Start with the built-in zero-key simulation or try it on non-critical projects first.
+[简体中文](README.zh-CN.md) · [What it does](#what-it-does) · [Get started in 3 minutes](#get-started-in-3-minutes) · [Step-by-step walkthrough](#step-by-step-walkthrough) · [Who it is for](#who-it-is-for) · [FAQ](#faq) · [Daily usage, recovery, and upgrades](#daily-usage-recovery-and-upgrades) · [Desktop setup](docs/hosts.md)
+
+> 🚧 **Alpha status (0.2.2rc2)**: Features and native desktop host integrations are still under validation (see [release checks](docs/release.md)). Start with the zero-key offline preview below or try it on a non-critical project first.
 
 ## What it does
 
-| Scenario | Without HarnessGrid | With HarnessGrid |
-|---|---|---|
-| 🧑‍⚖️ **Council (Independent Reviews)**<br>Get balanced second opinions | Paste the same prompt into 3 windows and compare walls of text yourself | 2–3 AIs review **independently**, and a synthesis seat summarizes consensus, disagreements, and blind spots—explicitly flagging any missing seat |
-| 🤝 **Relay (Staged Work & Cross-Checks)**<br>Split complex work with verification | One AI plans, edits your files directly, and grades its own homework | Work progresses stage by stage (e.g., UI Design → Architecture → Implement → Verify) inside an **isolated copy** with automated checks and cross-family verification; apply when ready or roll back anytime |
-| 🧩 **Custom Workflows**<br>Match your own steps and favorite models | Manually shepherd different AIs step by step with no reusable template | Add, remove, and reorder stages freely in **Parallel** or **Sequential** mode; **pick any channel (subscription or metered) and model per stage**, and save workflows for reuse |
-| 🔄 **Approved Backup Hand-off**<br>Keep moving through limits or errors | Switch tools manually and re-explain everything from scratch | Automatically hands saved progress to your pre-approved backup when a model hits a usage limit, becomes unavailable, or fails to launch |
-
-## How to use it
-
-No complex CLI commands to memorize—everyday use takes **3 steps**:
-
-### Step 1: Describe your goal in plain language
-
-Inside Codex or Antigravity, mention `@HarnessGrid` and describe what you want—HarnessGrid picks the right collaboration flow automatically:
-
-- **Major decisions & reviews (Council)**:
-  > `@HarnessGrid Evaluate whether this project is ready to open-source, and list the top risks and improvements.`
-- **Multi-step feature implementation (Relay)**:
-  > `@HarnessGrid Add a 60-second verification code countdown and duplicate-submit guard to the login page with unit tests, using Relay.`
-- **Hands-off launch with saved defaults**:
-  > `@HarnessGrid Run with defaults now: summarize the key change risks in this repository.` *(When explicitly authorized, HarnessGrid starts immediately using your saved subscription defaults—no manual card confirmation required.)*
-
-### Step 2: Confirm your roster & per-step models (two ways)
-
-#### Option A: Visual Roster Card (natively supported in Codex & Antigravity plugins)
-
-The Codex and Antigravity plugins show a roster card when approval is needed. Confirm the proposed lineup once, or request a specific change and execution together. An edit alone leaves the plan pending. Unexpected changes need approval, and metered routes require separate cost consent.
-
-- **Council**: choose 2 or 3 independent reviewers plus 1 synthesis seat, click any seat to switch channels/models or arrange up to 4 ordered backups, or click **⚡ Light** to save quota.
-
-![Council roster card showing reviewer count, per-seat channel/model, and ordered backups](docs/plan-en.png)
-
-- **Relay & Custom Workflows**: switch to **Relay** or **Custom** at the top to add or reorder stages freely, **pick any channel (Antigravity, Codex, Claude, Grok Build, DeepSeek Harness—subscription or metered) and exact model per step**, and save the layout as a reusable custom workflow.
-
-![Relay roster card showing sequential hand-off stages, per-stage model selection, and save as custom workflow](docs/relay-en.png)
-
-*Shown above: local simulated mode—try both cards without configuring any real API keys.*
-
-#### Option B: Plain-language full workflow (for DeepSeek Harness, Claude Code, Skill-only, or terminal users)
-
-If your host **does not have a visual plugin installed** (such as DeepSeek Harness, Claude Code, or a CLI + universal Skill setup via `hgrid connect --target skills`), no visual card pops up. Instead, simply describe the workflow and the channel/model/backups you want for each stage in plain language:
-
-> `Use HarnessGrid Relay to add a login verification countdown: use Antigravity gemini-4-carbon for architecture, Codex gpt-6.2-astra for implementation (with DeepSeek Harness profile-default as backup), and Antigravity gemini-4-neon for verification. Show me the text plan for approval before running.`
-
-*(Note: `dsh --profile headless` does not currently expose a `--model` flag, so DeepSeek Harness always runs the model configured in your local DSH profile rather than switching models per stage.)*
-
-Your assistant presents the text roster and billing modes for approval, then executes the full workflow via `hgrid`. Whenever you want a graphical UI to manage global default rosters or sync models, run `hgrid console` to open the local browser console.
-
-### Step 3: Review structured results, then apply or hand off
-
-Once started, each AI completes its assigned stage with live progress tracking:
-
-- **Council runs**: get a structured summary of consensus, key disagreements, any missing seat notices, and recommended next steps—or click **Hand off to relay** to move straight into implementation.
-- **Relay runs**: code and file changes stay inside an isolated copy until checks pass; review the diff and click **Apply** to merge, or roll back anytime.
-
-### Recovery and timing
-
-`stages_ms` reports elapsed spans including waits. `stage_execution_ms` sums attempt durations per stage, excluding time between attempts. A failed task's original open card checks for resumption every 30 seconds.
-
-Task status includes `timings` in milliseconds. Total time covers parallel work once and includes quota waits. Stage spans can overlap. Missing boundaries produce null values. On POSIX systems, polling checks worker ownership. A stale heartbeat warrants inspection. A released lock on an interrupted run allows recovery after checking the last invocation and workspace. Unsettled reservations are charged at their reserved amount when billing is uncertain.
-
-Council runs all seats by default. Set `early_synthesis = true` under `[routing]` to defer C until A and B finish. If both reports pass validation and checksum checks and each contains at least 40 trimmed characters, synthesis proceeds without C and discloses its absence. Keep the default when C has a unique assignment.
-
-Keep the initiating card open for chat updates. Delivery depends on host support for `ui/message`.
-
-## Who it's for
-
-- ✅ **Anyone using multiple AI tools or channels** (Codex, Antigravity, Claude, Grok Build, DeepSeek Harness, etc.) who wants them working together instead of tab-juggling
-- ✅ **Creators, researchers, and developers** who want per-step model control and reusable custom workflows
-- ✅ **Users who want both interactive control and hands-off default runs** depending on how critical the task is
-- 💡 **Just exploring?** Try the local zero-key preview below—no multiple subscriptions required
-
-## FAQ
-
-- **What consumes quota?** Offline demos and `hgrid doctor --smoke` send no prompts. Running with defaults and `doctor --live-smoke` use subscription quota. Metered routes need separate cost approval in the card or chat. Approved metered connection tests can also incur charges. Budget reservations are estimates. Check provider billing for actual spend.
-- **Does it support hands-off / unattended execution?** Yes. When you explicitly instruct it to "run with defaults now", HarnessGrid starts immediately using your pre-configured subscription roster—while still keeping workspace isolation and safety guardrails intact.
-- **What permissions do child CLIs run with, and is a worktree an OS sandbox?** No—a Git worktree or copied sandbox folder isolates file edits from your primary branch/directory, but is **not** a kernel/VM OS sandbox; child CLIs still run under your OS user account permissions. To run non-interactively, Antigravity (`agy`) appends `--dangerously-skip-permissions` during `sandbox_write` stages, and DeepSeek Harness (`dsh`) currently passes `--approval-policy never` on all `dsh` invocations (both read and write stages). Only run untrusted repositories or prompts inside an OS sandbox, container, or VM. See [SECURITY.md](SECURITY.md).
-- **Where does my data go?** HarnessGrid orchestrates tasks locally on your machine with zero telemetry. Prompts, relevant files, and hand-offs are sent only to **the AI providers you select for that run**.
-- **Do I need to know how to code?** No coding is required for **Council** reviews, research, or custom writing workflows in plain language. Initial setup requires Python and Git—use "Ask your AI assistant to set it up" below for the easiest path.
-- **Does HarnessGrid include free AI quota, or guarantee accuracy?** No—it coordinates your own connected AI tools/accounts. Multiple AIs reduce single-model blind spots, but can still agree on mistakes; always verify critical decisions.
+| Scenario | Without HarnessGrid | With a HarnessGrid team |
+| --- | --- | --- |
+| 🧑‍⚖️ **Council (Independent Reviews)**<br>Pressure-test an important call | Paste the same prompt into 3 windows and compare walls of text yourself | 2–3 AIs review **independently**, then a synthesis seat summarizes consensus, disagreements, and blind spots—explicitly flagging any missing seat instead of faking agreement |
+| 🤝 **Relay (Staged Handoffs & Cross-Checks)**<br>Build multi-step work with oversight | One AI plans, edits your files directly, and grades its own homework | Work moves stage by stage (e.g., UI Design → Architecture → Implement → Verify) inside an **isolated copy** with automated checks and another model **cross-checking** the work; inspect the diff before applying, or roll back anytime |
+| 🧩 **Custom Workflows**<br>Match your own steps and favorite models | Herd different AIs by hand every time with no reusable template | Add or reorder stages freely in parallel or sequential order, **pick any channel and model per stage**, and save the layout as a reusable template |
+| 🔄 **Pre-Approved Backup Handoff**<br>Keep moving past limits or tool errors | Open another tab and re-explain the entire backstory from scratch | When a route hits a usage limit, becomes unavailable, or fails to launch, HarnessGrid hands saved stage outputs to your **pre-approved backups in order**—and pauses cleanly for you if every approved route is exhausted |
 
 ## Get started in 3 minutes
 
-### Option 1: Ask your AI assistant to set it up (Easiest)
+Follow this shortest path from a zero-risk preview to your first real run.
 
-Open the trusted source folder in Codex, Antigravity, or Claude Code and paste this request (for manual setup, see the [Codex](docs/hosts.md#codex) or [Antigravity](docs/hosts.md#antigravity) guide):
+### Step 1: Download the source
 
-> Install HarnessGrid from this checkout. Read README.md and docs/hosts.md. Check Git and Python 3.11–3.14, run `python3 install.py` and run both offline demos. Ask which desktop app to connect if unclear. Check for existing integrations, show me the changes and wait for approval before configuring the plugin. Preserve existing settings. Do not read secrets, call live models or enable paid routes. Report the version, demo results, how to open the card in a new chat and how to uninstall.
+Click **Code → Download ZIP** on GitHub and extract it. You need **Python 3.11–3.14** and **Git** on **macOS or Linux**.
 
-### Option 2: One-command terminal setup
+### Step 2: Try the offline preview first (zero keys, zero risk)
 
-Click **Code → Download ZIP** on GitHub, extract the archive, and open a terminal in the folder containing `install.py` (requires Python 3.11+ and Git). **Pick one line**:
+See how it works before installing anything—**no API keys, no quota spent, and zero changes to your projects**:
 
-```bash
-python3 install.py               # Offline CLI only (pair with `hgrid connect --target skills` for Skill-only hosts)
-python3 install.py codex         # CLI + Codex visual plugin, requires Codex CLI
-python3 install.py antigravity   # CLI + Antigravity visual plugin
-```
-
-Run `~/.local/bin/hgrid demo --council` for a simulated review without keys. For plugins, restart the app and [open the card in a new chat](docs/hosts.md). Reruns reuse the CLI without upgrading it.
-
-### Option 3: Zero-key local preview (no installation needed)
-
-Requires only Python 3.11–3.14. From the extracted source folder, run:
+- 🎬 **Watch the 32-second demo**: [Watch the simulated review walkthrough](docs/harnessgrid.mp4)
+- 🧪 **Click through the real Roster Card locally** (only needs Python 3.11–3.14; run from the extracted source folder):
 
 ```bash
 PYTHONPATH=src python3 scripts/preview_card.py
 ```
 
-Open the local URL printed in your terminal to explore the **Council**, **Relay**, and **Custom** roster cards directly—or click Seat A, add **Standby** then **Rescue** as backups, and click **Confirm and start** to watch automatic quota failover in action. Press `Ctrl+C` to stop.
+Open the local URL printed in your terminal to try the simulated **Council** workflow. Click **Seat A**, add **Standby** then **Rescue** as ordered backups, and click **Confirm and start →** to watch a simulated rate-limit failover and a missing Seat C handled transparently. Press `Ctrl+C` to stop.
+
+### Step 3: Install (choose whichever feels easier)
+
+#### Option A: Paste one prompt and let your AI assistant install it (Recommended for newcomers)
+
+Open the extracted source folder in Codex, Antigravity, or Claude Code and paste this exact message:
+
+> Install HarnessGrid from this checkout. Read README.md and docs/hosts.md. Check Git and Python 3.11–3.14, run `python3 install.py` and run both offline demos. Ask which desktop app to connect if unclear. Check for existing integrations, show me the changes and wait for approval before configuring the plugin. Preserve existing settings. Do not read secrets, call live models or enable paid routes. Report the version, demo results, how to open the card in a new chat and how to uninstall.
+
+#### Option B: One-command terminal setup
+
+Open a terminal inside the folder containing `install.py` and **run one line**:
+
+```bash
+python3 install.py               # Offline CLI only (for Skill/text hosts, pair with `hgrid connect --target skills`)
+python3 install.py codex         # CLI + local Codex plugin (requires Codex CLI)
+python3 install.py antigravity   # CLI + local Antigravity plugin
+```
+
+Verify your install right away with an offline simulated review (no keys or quota used):
+
+```bash
+~/.local/bin/hgrid demo --council
+```
+
+> Note: Re-running `install.py` reuses the existing CLI and does not auto-upgrade it. For manual setup or host specifics, see the [Desktop setup guide](docs/hosts.md) ([Codex](docs/hosts.md#codex) · [Antigravity](docs/hosts.md#antigravity)).
+
+### Step 4: Reload your desktop app and open a new chat
+
+If you installed the Codex or Antigravity plugin, **restart or reload the app and start a fresh chat** so the plugin and MCP server load cleanly. Before your first live task, you can run `hgrid doctor --json` (see [First run](docs/hosts.md#first-run--首次运行)) to confirm your signed-in local CLIs are detected.
+
+### Step 5: Send your first request
+
+In a new chat, describe what you want like you would to a teammate:
+
+- **Independent review for a big decision (Council)**:
+  > `@HarnessGrid Evaluate whether this project is ready to open-source, and call out the biggest risks and fixes.`
+- **Multi-step implementation with cross-checking (Relay)**:
+  > `@HarnessGrid Add a 60-second verification code countdown and duplicate-submit guard to the login page with unit tests, using Relay.`
+- **Hands-off launch with saved defaults**:
+  > `@HarnessGrid Run with defaults now: summarize the key change risks in this repository.` *(When explicitly authorized, HarnessGrid launches immediately using eligible subscription defaults without waiting for manual confirmation.)*
+
+## Step-by-step walkthrough
+
+Here are two complete examples showing how to operate the **visual Roster Card**, how to **plan, adjust, and confirm in plain language**, and how to **read the final results**.
+
+### Walkthrough A: Using the visual Roster Card (Codex & Antigravity plugins)
+
+Suppose you ask `@HarnessGrid` to review whether your project is ready to open-source. In Codex or Antigravity with the plugin installed, a Roster Card opens first—**nothing runs, no quota is spent, and no files change until you click Confirm and start →.**
+
+#### 1. Council card: pick reviewers, swap models, and order backups
+
+![Council roster card in offline simulated mode showing 3 independent reviewers and 1 synthesis seat](docs/plan-en.png)
+
+*Shown above: the real Roster Card running in offline simulated mode (`mock` routes, zero API keys, zero quota spent), matching `scripts/preview_card.py`.*
+
+On the card, you can:
+1. **Set reviewer count or save quota**: toggle **`2`** or **`3`** independent reviewers next to `+ 1 synthesis`, or click **`⚡ Light`** to switch to a lighter 2-reviewer preset.
+2. **Edit any seat and set ordered backups**: click **`A · Independent Review`** (or B, C, or D) to switch its channel or model and arrange 1–4 ordered backups (Seat A above shows 2 backups starting with `Standby`). Click **`Undo`** anytime to revert edits.
+3. **Check billing mode and start**: verify the footer reads **`✓ Subscriptions only · Ordered backups`** (selecting a metered route requires separate cost approval), then click **`Confirm and start →`**.
+
+#### 2. Relay & Custom cards: stage-by-stage handoffs and reusable templates
+
+For multi-step work such as adding a login verification countdown, click the **`Relay`** or **`Custom`** tab at the top:
+
+![Relay roster card in offline simulated mode showing 4 sequential handoff stages and Save as custom](docs/relay-en.png)
+
+*Also captured in offline simulated mode to demonstrate staged handoffs and template saving.*
+
+You can build your exact pipeline in seconds:
+1. **Review the handoff sequence**: stages run in order (`1 · UI Design` → `2 · Architecture` → `3 · Implement` → `4 · Verify`), and each stage automatically receives prior outputs.
+2. **Customize steps and models**: click **`+ Stage`** to add a step, then click any stage card to choose its channel (Antigravity, Codex, Claude, Grok Build, DeepSeek Harness, etc.), exact model, and backup order.
+3. **Save for reuse**: enter a name in the **`Name`** box and click **`Save as custom`** to reuse the same workflow later, then click **`Confirm and start →`**.
+
+---
+
+### Walkthrough B: Plain-language planning, editing, and confirmation (text hosts, terminal, mobile, or remote)
+
+If you use **DeepSeek Harness, Claude Code, or a terminal**, or if you are on **mobile or a remote session** where visual cards cannot render, you can run the entire workflow in plain text:
+
+1. **Describe the task and desired lineup** (or ask for a proposed roster first):
+   > `Use HarnessGrid Relay to add a 60-second login verification countdown: use Antigravity gemini-4-carbon for architecture, Codex gpt-6.2-astra for implementation (with DeepSeek Harness profile-default as backup), and Antigravity gemini-4-neon for verification. Show me the text plan for approval before running.`
+   >
+   > *(Note: `dsh --profile headless` does not currently expose a `--model` flag, so DeepSeek Harness always uses your local DSH profile model, `profile-default`, rather than switching models per stage.)*
+
+2. **If your desktop host opened a card that your phone cannot see**:
+   - Reply **`switch to text`** (or `改用文字` in Chinese) to view that exact same pending plan in chat, including every seat, backup order, and billing type.
+   - Once mobile, card unavailability, or a "can't see the card" message is detected, **subsequent plans in that conversation stay in text mode**. Say **`switch back to plugin mode`** later to restore cards when supported (the assistant explains if the client does not support them). Switching modes never launches a task.
+   - *How preferences are remembered*: when the host provides a session ID, your text-mode preference persists across reconnects using only a hash of that ID and the mode. Without a session ID, the server remembers it until the connection ends and the assistant relies on chat context. Mobile sessions proxied through a desktop without a device signal may need `"switch to text"` once.
+
+3. **Tweak and approve in chat**:
+   - **Edits alone never launch**: say `"switch to council"`, `"change seat 2 backup"`, or `"cancel"`—the plan stays pending until you approve execution.
+   - **Approve once**: confirming the proposed lineup once completes approval for a pending task (e.g., `"confirm and run"`).
+   - **Edit and run in one message**: you can say `"swap B to <model> and run"`. HarnessGrid applies that exact change and starts without another prompt *only* when the task, scope, other seats, backup order, and cost tier stay as agreed. Unexpected changes, new approval requirements, or **metered API routes** always stop for explicit confirmation.
+   - *Without a plugin*: when local HarnessGrid is accessible, your assistant uses `hgrid plan` and `hgrid chat` for the same preview-and-confirm flow. If neither the plugin nor local CLI is available, it can only discuss a draft and will not launch a task.
+
+---
+
+### Reading results: backup handoffs, missing seats, and applying changes
+
+When a run finishes, you get a structured result card (or a structured chat summary in text mode). Here is the simulated open-source readiness result:
+
+![Review conclusion card in offline simulated mode showing Backup 2 Rescue completing Seat A, Seat C flagged with No valid review, and Seat D synthesizing 2/3 valid reviews](docs/result-en.png)
+
+*Captured in offline simulated mode ([watch the 32-second walkthrough video](docs/harnessgrid.mp4)). Here is what to look for:*
+
+1. **Seat outcomes and backup trace**:
+   - **`A · Review`** shows **`Valid review · Backup 2`** (`Rescue`), and the banner below explains that simulated `rate_limit_429` errors hit the primary route and first backup (`Standby`), so your approved second backup (`Rescue`) took over and completed the review.
+   - The provenance lines at the bottom list the model and channel for every completed seat—explicitly noting whether each entry came from an adapter observation or the scheduler request.
+2. **What a missing seat means (no fake quorum)**:
+   - **`C · Review`** is highlighted in red as **`No valid review`**, with the banner **`Seat C returned no valid review (excluded from quorum)`** and progress clearly reading **`Completed 3 / 4 · 2/3 valid reviews received`**.
+   - In this simulation, Seat C returned blank output. Instead of counting empty text or filler as agreement, HarnessGrid excludes it and calls out the missing UX perspective directly in the conclusion. If fewer than 2 valid reviews arrive, synthesis will not run.
+3. **Inspect details or take the next step**:
+   - Expand **`Reviews and technical details ▾`** to lazy-load each reviewer's full output on demand without flooding your chat context.
+   - Click **`Revisit`** to refine the discussion, or **`Hand off to relay →`** to turn the decision straight into an implementation plan.
+4. **Reviewing and applying Relay code changes**:
+   - All file edits happen inside an **isolated copy** (a Git worktree or copied folder) and run your configured checks—your main branch and working directory stay untouched during execution.
+   - Review the diff first, click **`✓ Apply Changes`** (or run `hgrid apply TASK_ID`) when satisfied, and use **`Rollback`** (or `hgrid rollback TASK_ID`) anytime to revert cleanly to the pre-task snapshot.
+
+## Who it is for
+
+- ✅ **Anyone already using 2+ AI tools or subscriptions** (Codex, Antigravity, Claude, Grok Build, DeepSeek Harness, etc.) who is tired of copying prompts between windows
+- ✅ **Developers, builders, researchers, and writers** who want per-stage model control and reusable custom workflows
+- ✅ **Power users who want interactive approval on high-stakes work and default launch on routine tasks**
+- 💡 **Just curious?** Run the zero-key offline preview or watch the 32-second video—no multiple subscriptions needed
+
+## FAQ
+
+- **What consumes quota or costs money?**
+  - **Zero spend**: the offline preview (`preview_card.py`), both offline demos (`hgrid demo` and `hgrid demo --council`), `hgrid doctor --json`, and `hgrid doctor --smoke` send zero prompts.
+  - **Uses subscription quota**: live runs, authorized default-launch runs, and `hgrid doctor --live-smoke` (which sends real test prompts to subscription routes).
+  - **Metered API routes**: off by default and always require **separate explicit cost approval** in the card or chat; approved metered connectivity probes can also incur charges. Budget reservations are estimates—check your provider's bill for exact spend.
+- **Can I run routine tasks hands-off with defaults?**
+  - Yes. When you explicitly instruct HarnessGrid to **"run with defaults now"**, it starts immediately using your saved eligible subscription roster—while still keeping workspace isolation and safety guardrails intact.
+- **Do child CLIs skip permission prompts? Is a Git worktree an OS sandbox?**
+  - **No.** A Git worktree or copied folder isolates **file edits** from your primary branch/directory, but is **not** a kernel, container, or VM sandbox; child processes still run with your host OS user permissions.
+  - To avoid deadlocking on interactive prompts inside non-interactive stages: Antigravity (`agy`) appends `--dangerously-skip-permissions` during `sandbox_write` stages; DeepSeek Harness (`dsh`) currently passes `--approval-policy never` on **all** invocations (both read and write stages); Codex (`codex`) passes `--sandbox read-only` on read-only stages and `--sandbox workspace-write` on write stages.
+  - **Never run write tasks on untrusted repositories or prompts directly on your host machine**—use a container or VM. See [SECURITY.md](SECURITY.md).
+- **Where does my data go?**
+  - HarnessGrid runs locally on your machine with **zero telemetry**. Your prompts, intermediate outputs, and relevant project files are sent only to the AI providers you select for that run.
+- **Do I need to be a programmer to use it?**
+  - No coding is required for Council reviews, research comparisons, or custom writing workflows in plain language. Initial setup needs Python and Git—use the copy-paste assistant installer above for the smoothest path.
+- **Does HarnessGrid include free AI quota, or guarantee that multiple AIs are right?**
+  - No—it coordinates your own AI accounts and tools. Independent multi-model reviews catch many single-model blind spots, but models can still share mistakes; always verify critical decisions and code changes yourself.
+
+## Daily usage, recovery, and upgrades
+
+### Global settings: default rosters, live model sync, and health probes
+
+Open HarnessGrid from the plugin sidebar—or click **`⚙ Settings · Monitor`** on any Roster or Result card—to open the settings console. You can also run `hgrid console` from your terminal and open the tokenized local URL (press `Ctrl+C` to stop):
+
+- **Default Rosters**: set your preferred channels, primary models, and backup order under separate **Council** and **Relay** tabs.
+- **Pool & Budgets**: click **`Sync Models`** beside a channel to query live models from your local CLI and drop retired entries; click **`Smoke Test (Sub only)`** to probe subscription routes concurrently with clear skip or failure reasons.
+
+### Check subscription usage, track runs, and resume paused tasks
+
+Even after closing a card, you can inspect runs and quota windows from the terminal:
+
+```bash
+hgrid usage                  # Local data only; add --refresh to check stale windows
+hgrid status                 # List recent tasks and their IDs
+hgrid status TASK_ID --follow
+```
+
+Replace `TASK_ID` with a task or plan ID:
+- A live follow prints the ID, stage transitions, and waiting heartbeats, stopping automatically on completion or pause. Pressing `Ctrl+C` stops watching while the background worker keeps running. If a host chat notification was not confirmed, inspect the card or CLI directly.
+- After fixing a reported blocker or quota pause, run `hgrid resume TASK_ID` to **reuse completed stages** instead of starting over.
+- **Shared quota pools**: shared subscription pools count once during selection, and exhausted pools are excluded. Among comparable routes, fresher high-headroom pools are preferred. Usage follows what each provider actually reports (exact token counts are shown only when available; unknown usage is never displayed as zero).
+
+### Upgrading, checking installed copies, and clean removal
+
+- **Verify CLI and plugin parity**: after any update, run `hgrid doctor --smoke` (add `--json` to inspect `plugin_runtimes`). This read-only check compares your installed CLI against the managed Antigravity plugin and local Codex marketplace cache. If it reports `different`, update the stale copy and reload your host app (see [docs/hosts.md](docs/hosts.md)).
+- **Upgrading a `install.py` install**: finish active tasks, back up your config and prior source archive, remove host plugins, move `~/.local/share/harnessgrid/offline` (and `offline-market` if present) aside, then install from the new source and re-run both offline demos. Full upgrade and rollback steps are in [docs/hosts.md](docs/hosts.md#upgrade-and-restore--升级与恢复).
+- **Clean removal**: remove host plugins and the one-command CLI following [docs/hosts.md](docs/hosts.md); pip-only users can run `python -m pip uninstall harnessgrid`. Local config, task logs, and backups stay on disk for your review.
+
+## Costs and security
+
+- **Local orchestration, zero plaintext secrets on disk**: credentials are referenced via environment variables or Secret URIs, resolved only in memory for child processes, and stripped from state files, event logs, and exported reports. The local daemon binds strictly to `127.0.0.1` with a `0600` Bearer token and `Origin` checks.
+- **Fail-closed budget ledger**: every metered API attempt reserves budget before running and settles or releases it afterward. If the SQLite ledger is unreadable or corrupted, HarnessGrid fails closed and blocks metered calls instead of resetting spend to zero.
+- **Data and permission boundaries**: selected providers receive your prompts, stage handoffs, and relevant files—review provider terms before running on sensitive repositories. Because worktrees and copied folders are not OS/VM sandboxes, check child CLI permission flags and security reporting instructions in [SECURITY.md](SECURITY.md).
+
+## Advanced setup and internals
+
+This section covers `venv`/`pip` and offline wheel installs, host/worker support tiers, internal playbooks, and recovery/timing details.
 
 <details>
-<summary>🔧 Advanced installation (pip, offline wheel & system requirements)</summary>
+<summary>🔧 Advanced installation (venv / pip, offline wheel, and demo checklist)</summary>
 
-- **Requirements**: Python 3.11–3.14 · Git · macOS and Linux target · Zero mandatory third-party Python runtime packages
+- **Requirements**: Python 3.11–3.14 · Git · macOS or Linux · Zero mandatory third-party Python runtime dependencies (standard library only).
 
-From the folder containing `pyproject.toml` (source installation may download build tools; both demos run offline with simulated models in a temporary Git repository):
+From the directory containing `pyproject.toml` (source `pip` installs may fetch build tools online; both `demo` commands run completely offline with simulated models in a temporary Git repo):
 
 ```bash
 python3 -m venv .venv
@@ -138,33 +241,27 @@ hgrid demo
 hgrid demo --council
 ```
 
-**Offline install**: The GitHub source ZIP does not include a wheel. If you have a trusted wheel, place it next to `pyproject.toml` and replace `python -m pip install .` with `python -m pip install --no-index --no-deps ./harnessgrid-0.2.2rc2-py3-none-any.whl`.
+**Offline wheel install**: the GitHub source ZIP does not include a wheel. If you have a trusted wheel, place it next to `pyproject.toml` and replace `python -m pip install .` with:
 
-| Try | What to watch for |
+```bash
+python -m pip install --no-index --no-deps ./harnessgrid-0.2.2rc2-py3-none-any.whl
+```
+
+What to watch for in the offline demos:
+
+| What you verify | Expected output |
 | --- | --- |
-| A model hits a limit | Two simulated 429 responses. The next approved model receives the completed design. Look for `Failovers: 2`. |
-| Independent code review | A real unit test catches a faulty discount calculation. After repair, a separate simulated reviewer approves. Look for `Verdict: PASS` and `Rollback verified: True`. |
-| Release readiness | One reviewer sends an empty report. Only two reach the final decision. Look for `2/3 valid reviews`. |
+| Pre-approved backup handoff after limits | Two simulated 429 responses trigger the next approved model with the completed design intact; look for `Failovers: 2` |
+| Independent code review and rollback | A real unit test catches a faulty discount calculation; after repair, a separate simulated reviewer approves; look for `Verdict: PASS` and `Rollback verified: True` |
+| Council quorum with a missing seat | One reviewer returns an empty reply, so only two enter synthesis; look for `2/3 valid reviews` |
 
-[Replay the terminal demo](docs/demo.cast) with `asciinema play docs/demo.cast`.
+You can also [replay the terminal demo](docs/demo.cast) with `asciinema play docs/demo.cast`.
 
 </details>
 
-## Find a run and check subscription usage
+### Connecting real AIs and honest scope matrix
 
-```sh
-hgrid usage                # Local data only. Use --refresh to check stale windows.
-hgrid status               # Recent tasks and IDs, even after the card closes
-hgrid status TASK_ID --follow
-```
-
-Replace `TASK_ID` with a task or plan ID. A live run prints its ID, stage changes and a heartbeat while waiting. Following ends at completion or a pause. Ctrl+C stops watching and leaves the worker running. If a chat notice is unconfirmed, use the card or CLI. After fixing a reported blocker, use `hgrid resume TASK_ID` with the task ID to reuse completed stages.
-
-Shared pools count once for selection. Exhausted pools are excluded. Fresh low balances weigh against otherwise comparable routes. Usage shows the limits the provider actually reports, including exact token counts when available. Unknown usage is never displayed as zero.
-
-## Connect real AIs & advanced controls
-
-Use a trusted, disposable project first. Sign in through your installed CLIs, then inspect available routes locally (zero prompts sent):
+Start on a trusted, disposable project. Sign in through your installed CLIs, then run read-only discovery commands (zero prompts sent):
 
 ```bash
 hgrid --version
@@ -173,31 +270,25 @@ hgrid doctor --json
 hgrid routes --role verifier
 ```
 
-| Layer | Currently supported | Interaction & scope |
+| Layer | Currently supported | Interaction & honest boundaries |
 | --- | --- | --- |
-| **Visual Plugin Hosts ([validation status](docs/release.md))** | Codex, Antigravity | Local plugins include MCP Apps visual roster/task cards and bundled Skill support |
-| **Plain-language / Skill / CLI Hosts** | DeepSeek Harness, Claude Code, and other Agent Skills or terminal hosts | No dedicated visual plugin developed or verified yet; run full workflows in plain language via the universal Skill (`hgrid connect --target skills`), text MCP, or `hgrid run`, plus `hgrid console` in a browser for global settings |
-| **Worker Channels (underlying CLIs)** | Codex, Antigravity, Claude Code, Grok Build, DeepSeek Harness (`dsh`), etc. | Dispatched as backend workers (subscriptions by default; metered channels only when explicitly selected). Note: `dsh` has no `--model` flag and uses your local DSH profile model (`profile-default`) with `--approval-policy never`. |
+| **Visual Plugin Hosts** | Codex, Antigravity | Local plugins bundle MCP Apps Roster/Result cards and Skill support; see [release checks](docs/release.md) for current native desktop validation status |
+| **Plain-Language / Skill / CLI Hosts** | DeepSeek Harness, Claude Code, and other Agent Skills or terminal hosts | No dedicated visual plugin built or verified yet; run full workflows in plain text via the universal Skill (`hgrid connect --target skills`), text MCP, or `hgrid run`, plus `hgrid console` in a browser for global settings |
+| **Worker Channels (underlying CLIs)** | Codex, Antigravity, Claude Code, Grok Build, DeepSeek Harness (`dsh`), etc. | Dispatched as backend workers (subscriptions preferred; metered routes only when explicitly authorized). Note: `dsh` has no `--model` flag, uses local `profile-default`, and passes `--approval-policy never` |
 
-> Detecting a CLI does not guarantee quota or entitlements. Model verification, permissions, and card support vary by channel. See [tested combinations](docs/release.md).
+> Detecting a CLI does not guarantee quota or entitlements. Model verification, permissions, and card support vary by channel and host version; cross-family review depends on your confirmed lineup. See [tested combinations](docs/release.md).
 
-### Internal playbooks & task management
+### Internal playbooks, timing, and recovery details
 
-- **Council (`council_decision`)**: runs 2 or 3 independent reviews and synthesizes once at least 2 valid reports arrive; filters empty replies and common preambles, while factual accuracy still requires human verification.
-- **Relay templates**: `code_strict` (requires a clean Git repo and explicit check command `--check` / `check_command`), `app_builder` (may initialize Git in the target folder), and `research_ops` (copies the folder for drafting and verification).
-- **Hands-off default launch**: in interactive hosts, explicit `@HarnessGrid` tasks open the roster card first; saying "run with defaults now" starts a subscription workflow immediately and shows progress.
-- **CLI status & rollback**: inspect with `hgrid status TASK_ID`, apply with `hgrid apply TASK_ID`, undo with `hgrid rollback TASK_ID`, and retry paused tasks with `hgrid resume TASK_ID`. See [configuration example](examples/harnessgrid.example.toml). `hgrid doctor --smoke` checks local executables and adapters offline. Only `hgrid doctor --live-smoke` sends real prompts to subscription routes and consumes quota. Both skip metered invocations.
+- **Built-in playbooks**:
+  - `council_decision` (Council): runs 2 or 3 independent reviews and synthesizes once at least 2 valid reports pass validation, filtering empty replies and common preambles (factual accuracy still requires human verification). All seats run by default; setting `early_synthesis = true` under `[routing]` defers Seat C until A and B finish—if both pass validation and checksum checks with at least 40 trimmed characters each, synthesis proceeds without C and discloses its absence (keep the default when C has a unique assignment).
+  - Relay templates: `code_strict` (requires a clean Git repo and explicit `--check` / `check_command`), `app_builder` (may initialize Git in the target folder), and `research_ops` (copies the directory for drafting and fact-checking).
+- **CLI lifecycle and probe commands**:
+  - Manage runs with `hgrid status TASK_ID`, `hgrid apply TASK_ID`, `hgrid rollback TASK_ID`, and `hgrid resume TASK_ID`. See [examples/harnessgrid.example.toml](examples/harnessgrid.example.toml) for configuration options.
+  - `hgrid doctor --smoke` checks executables and adapters offline; only `hgrid doctor --live-smoke` sends live test prompts to subscription routes and consumes quota. Both skip metered routes.
+- **Timing, polling, and interrupted-run recovery**:
+  - Task status reports `timings` in milliseconds: `stages_ms` spans elapsed time including waits (parallel stages can overlap; missing boundaries are `null`), `stage_execution_ms` sums attempt durations per stage without inter-attempt gaps, and total time counts parallel work once while including quota waits.
+  - A failed task's original open card checks for resumption every 30 seconds. Keep the initiating card open for chat progress notices (delivery depends on host support for `ui/message`).
+  - On POSIX systems, polling checks worker ownership; inspect a stale heartbeat before acting. If an interrupted run has released its lock, inspect the last invocation and workspace before resuming. Unsettled metered reservations are charged at their reserved amount when billing outcome is uncertain.
 
-### Global settings
-
-Open HarnessGrid from the sidebar plugin panel—or click **⚙ Settings** on any plan or task card (or run `hgrid console` and open the tokenized loopback URL printed in your terminal; press `Ctrl+C` to stop).
-
-- **Default Rosters**: configure defaults cleanly under separate **Council** and **Relay** tabs.
-- **Pool & Budgets**: click **Sync Models** on a channel to query live CLI models and automatically filter out stale entries; click **Smoke Test (Sub only)** to concurrently verify subscription routes with clear skip reasons.
-
-## Costs, security & removal
-
-- **Data & spend boundaries**: selected AI providers may receive your prompts, intermediate hand-offs, and relevant project files. Check provider terms before running on sensitive repositories. Worktrees/sandboxes isolate edits rather than acting as an OS/VM sandbox; child CLIs retain your OS account permissions, and non-interactive stages pass `--dangerously-skip-permissions` (`agy` in `sandbox_write`) or `--approval-policy never` (`dsh` on all invocations). See [SECURITY.md](SECURITY.md).
-- **Clean removal**: remove host integrations and the one-command CLI via [docs/hosts.md](docs/hosts.md); pip-only users can run `python -m pip uninstall harnessgrid`. Local config, task logs, and backups remain for your review.
-
-[Release checks](docs/release.md) · [Contributing](CONTRIBUTING.md) · [Apache-2.0](LICENSE).
+[Release checks](docs/release.md) · [Security policy](SECURITY.md) · [Contributing](CONTRIBUTING.md) · Licensed under [Apache-2.0](LICENSE).
