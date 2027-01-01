@@ -56,6 +56,14 @@ After removing plugins, check `ls -l ~/.local/bin/hgrid`. Only remove this link 
 
 先移除插件，再用 `ls -l ~/.local/bin/hgrid` 核对链接。仅当它指向上述路径时删除该链接，再移除安装器创建的 `offline` 和可能存在的 `offline-market` 目录，保留其他数据。
 
+## Upgrade and restore · 升级与恢复
+
+For `install.py` installs, finish active tasks and back up configuration, runs and the previous source archive. Remove host integrations as described above. Verify the CLI link as for removal. Stop if it belongs to another installer. Move `offline` and any `offline-market` under `~/.local/share/harnessgrid/` into a fresh backup directory. Leave the matching link in place. From the new source run `python3 install.py`, then `~/.local/bin/hgrid demo --council` and `~/.local/bin/hgrid demo`. Reinstall your host plugin and reload. Repeating setup alone cannot upgrade a different runtime.
+
+To roll back, remove the new integrations, move the new installation directories aside and restore the old ones to their original paths. Reinstall integrations from the matching old source and repeat the demos. Keep newer run data separate.
+
+使用源码安装时，先结束任务，备份配置、运行记录及旧源码，按上文卸载插件并核对命令链接。若链接不匹配，请停止。保留匹配的链接，将上述两个安装目录（如存在）移到新的备份目录。从新源码重新安装，跑通两个离线演示后再接入插件并重启宿主。回退时先卸载新插件、移走新版目录、原位恢复旧目录，再从旧源码接入并复测。保留新版运行数据，避免混用。
+
 ## First run · 首次运行
 
 1. Run `hgrid doctor --json`. If no routes appear, check the CLI login, executable search path and `~/.config/harnessgrid/config.toml`. Compare with [the example](../examples/harnessgrid.example.toml). Keep credentials out of prompts and reports.

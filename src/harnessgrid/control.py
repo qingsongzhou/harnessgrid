@@ -10,6 +10,7 @@ import re
 import tempfile
 import time
 import tomllib
+import math
 import uuid
 from functools import wraps
 from concurrent.futures import ThreadPoolExecutor
@@ -1532,7 +1533,7 @@ class ControlService:
                     entry["broken_target"] = harness_info["broken_target"]
                 skipped_results.append(entry)
                 continue
-            if r.cost_mode == CostMode.METERED_API and (scope == "subscription_only" or not allow_metered_cost):
+            if r.cost_mode == CostMode.METERED_API and (scope == "subscription_only" or allow_metered_cost is not True):
                 if not route_ids and r.account_id in seen_skipped_accounts:
                     continue
                 seen_skipped_accounts.add(r.account_id)
@@ -1574,7 +1575,28 @@ class ControlService:
                 timeout_seconds=30,
                 extra_env=self.engine._build_env_for_account(r.account_id),
             )
-            resp = adapter.invoke(req)
+            reservation = None
+            if r.cost_mode == CostMode.METERED_API:
+                account = self.config.accounts.get(r.account_id)
+                if account and all(v and math.isfinite(v) and v > 0
+                                   for v in (account.daily_budget, account.attempt_reserve)):
+                    reservation = self.state_db.reserve_budget(
+                        account_id=r.account_id, task_id=req.task_id, stage_id=req.stage_id,
+                        reserve_amount=account.attempt_reserve, daily_budget=account.daily_budget,
+                        currency=account.currency)
+                if reservation is None:
+                    return {"route_id": r.route_id, "account_id": r.account_id,
+                            "harness": r.harness, "cost_mode": r.cost_mode.value,
+                            "ok": False, "skipped": True, "reason": "budget_unavailable"}
+            resp = None
+            try:
+                resp = adapter.invoke(req)
+            finally:
+                if reservation:
+                    cost = resp.actual_cost if resp is not None else None
+                    if cost is None or not math.isfinite(cost) or cost < 0:
+                        cost = reservation.reserved_amount
+                    self.state_db.settle_budget(reservation.reservation_id, cost)
             return {
                 "route_id": r.route_id,
                 "account_id": r.account_id,

@@ -30,6 +30,16 @@ class InstallerTests(IsolatedEnvTestCase):
         self.invoke(self.cli, "demo", "--council")
         self.assertIn("Reusing", self.invoke(*self.install).stdout)
 
+    def test_stale_runtime_preserved(self):
+        self.invoke(*self.install)
+        package = next(self.cli.resolve().parents[1].glob("lib/python*/site-packages/harnessgrid"))
+        stale = package / "old.py"
+        stale.write_text("old")
+        result = self.invoke(*self.install, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Upgrade", result.stderr)
+        self.assertEqual(stale.read_text(), "old")
+
     def test_existing_command_preserved(self):
         self.cli.parent.mkdir(parents=True)
         self.cli.write_text("existing")

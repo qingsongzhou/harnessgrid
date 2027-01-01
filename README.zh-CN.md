@@ -82,7 +82,7 @@ Agent 会以文字方式列出排班、渠道和计费类型供你确认，随�
 
 ## 常见问题
 
-- **会不会偷偷花钱？** 不会。默认排班与“按默认配置直启”都只使用你已有的订阅渠道；**只有你在排班卡上主动选择了「按量计费」渠道**（如 DeepSeek Harness 按量 API）并确认启动，才会产生按量费用。
+- **哪些操作会消耗额度？** 离线演示和 `hgrid doctor --smoke` 不发送提示词。默认直启和 `hgrid doctor --live-smoke` 会消耗订阅额度。按量渠道需要在卡片或聊天中单独授权费用。授权后的按量连通性测试也可能收费。预算预留是估算值，实际费用以服务商账单为准。
 - **支持无人值守自动执行吗？** 支持。只要在指令中明确说明“按默认配置执行”（或开启相应默认规则），HarnessGrid 就会按你在全局配置中预设的订阅排班直接启动执行，同时依然保留独立副本隔离与防越权护栏。
 - **子 CLI 会跳过权限确认吗？Git worktree 等于操作系统沙箱吗？** 不等于。Git worktree 与目录副本只提供**文件编辑隔离**（保护主分支/原目录不被直接改写），**并非操作系统/内核/虚拟机沙箱**，子进程仍拥有当前宿主账号的系统权限。为了在非交互模式下运行，Antigravity（`agy`）会在写入阶段（`sandbox_write`）追加 `--dangerously-skip-permissions`，而 DeepSeek Harness（`dsh`）当前在所有调用阶段都会传入 `--approval-policy never`（不限于写入阶段）。切勿在宿主环境直接对不可信仓库或提示词执行写操作，请放在容器或虚拟机中运行；详见 [SECURITY.md](SECURITY.md)。
 - **我的数据会发到哪里？** HarnessGrid 在你本机调度任务，本身不收集或上传任何遥测数据；你的提问、相关文件和阶段成果只会发送给**你在本轮任务中选定的 AI 服务商**。
@@ -171,7 +171,7 @@ hgrid routes --role verifier
 
 | 角色分层 | 当前支持范围 | 交互与能力说明 |
 | --- | --- | --- |
-| **可视化插件宿主（已适配验证）** | Codex、Antigravity | 安装本地插件后自带 MCP Apps 可视化排班卡与任务卡（插件已集成 Skill，无需重复配置） |
+| **可视化插件宿主（原生桌面验收进度见[发布记录](docs/release.md)）** | Codex、Antigravity | 安装本地插件后自带 MCP Apps 可视化排班卡与任务卡（插件已集成 Skill，无需重复配置） |
 | **纯自然语言 / Skill / CLI 宿主** | DeepSeek Harness、Claude Code 及其他支持 Agent Skills 或命令行的工具 | 暂未开发或验证专用可视化插件；通过通用 Skill（`hgrid connect --target skills`）、文本 MCP 或 `hgrid run` 以纯自然语言全流程使用，可随时用 `hgrid console` 打开浏览器控制台 |
 | **可被调度的干活渠道（底层 CLI）** | Codex、Antigravity、Claude Code、Grok Build、DeepSeek Harness（`dsh`）等 | 作为后端执行引擎被调度（默认订阅，按量需显式授权）；注：`dsh` 无 `--model` 参数，始终使用本机配置模型（`profile-default`）且传入 `--approval-policy never` |
 

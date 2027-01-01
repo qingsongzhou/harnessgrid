@@ -15,6 +15,20 @@ The working tree may include changes since the packaged RC. Check the commit alo
 | Local preflight · 2026-12-13 | macOS, Python 3.14. Fresh source install, both offline demos, wheel smoke check, 57 Python and 7 Node tests passed. Gitleaks 8.30.1 reported no matches in the 40-commit baseline or extracted packages. Repeat scans on the final release. |
 | Pending | Native desktop runs on the final candidate, two independent first-time users, final artifact checks and owner approval |
 
+## 2027-01-01 · Release gate review
+
+Keep public release on hold. Use the commit containing this entry for the candidate and match its SHA to the manual **Release checks** run. A green push alone covers only two jobs.
+
+| Gate | Current evidence and outstanding work |
+| --- | --- |
+| Privacy | Main author addresses use GitHub noreply. Reviewed demo cast, six screenshots and sampled video frames with local OCR. Require clean history and extracted package scans for each build. |
+| Compatibility | macOS Python 3.14.6 passed 188 tests in each shell and 30 Node tests. Require eight successful jobs on the same candidate. |
+| Authorization and recovery | Offline tests cover replay, fallbacks, failure recovery and metered probes. Probes require literal consent and a reservation. Unknown cost consumes the reserve. No live billing trial. |
+| Lifecycle | Isolated macOS home upgraded from `9e9e73b`, detected stale files, exercised both demos, installed and removed both integrations, restored the old CLI and removed its link. See [upgrade instructions](hosts.md). |
+| Desktop | Protocol and browser coverage only. Both native client rows below remain open. |
+| Documentation | Updated bilingual cost and host disclosures and upgrade guidance. [Security](../SECURITY.md) explains how to request private contact. Verify private intake before opening the repository. |
+| First use | Two independent non-developers still needed. Record both attempts below against one archive. Require unassisted success within five minutes each. |
+
 ## Before promoting a candidate
 
 1. Run [the build and tests](../CONTRIBUTING.md) from the same commit as the candidate in **both** a clean shell and a worker-polluted shell (`HGRID_CHILD_WORKER=1 HGRID_MCP_UI=1 PYTHONPATH=src python3 -m unittest discover -s tests -v`), plus `node --test tests/card_launch.test.mjs` and the inline card `<script>` `node --check`. Verify the version, license, resources (`docs/demo.cast`, `docs/harnessgrid.mp4`, screenshots), and checksums via `python -m build` and `python scripts/check_wheel.py dist/*.whl`.

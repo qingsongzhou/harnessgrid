@@ -515,6 +515,11 @@ class HarnessGridMCPServer:
                 return blocked
             eligible = {r.route_id for r in self.state_db.list_routes()
                         if r.cost_mode == CostMode.SUBSCRIPTION_QUOTA and self.engine.selector._is_eligible(r)[0]}
+            if pins is None and any(
+                rid not in eligible for seat in plan["roster"] if not seat.get("skipped")
+                for rid in seat.get("fallback_route_ids", [])
+            ):
+                return blocked
             selected = pins or {s["stage_id"]: s.get("route_id") for s in plan["roster"] if not s.get("skipped")}
             if not selected or any(rid not in eligible for seat, rid in selected.items()
                                         if not (seat == "analyst_c" and rid == "__skip__")):
@@ -1181,7 +1186,7 @@ class HarnessGridMCPServer:
             return self.control.run_smoke(
                 scope=str(arguments.get("scope", "subscription_only")),
                 route_ids=arguments.get("route_ids"),
-                allow_metered_cost=bool(arguments.get("allow_metered_cost", False)),
+                allow_metered_cost=arguments.get("allow_metered_cost") is True,
             )
 
         if name == "hgrid_ui_task_action":

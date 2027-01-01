@@ -60,6 +60,18 @@ def main():
     elif not launcher.is_file() or not link.is_symlink():
         parser.error(f"Existing installation preserved: {folder}. Inspect it before retrying.")
     else:
+        lib = subprocess.check_output(
+            [python, "-I", "-c", "import sysconfig;print(sysconfig.get_path('purelib'))"],
+            text=True,
+        ).strip()
+
+        def runtime_files(root):
+            return {p.relative_to(root): p.read_bytes() for p in root.rglob("*")
+                    if p.is_file() and p.suffix != ".pyc"
+                    and not any(s.startswith(".") or s == "__pycache__" for s in p.relative_to(root).parts)}
+
+        if runtime_files(ROOT / "src/harnessgrid") != runtime_files(Path(lib) / "harnessgrid"):
+            parser.error("Installed runtime differs. Existing files preserved. See Upgrade in docs/hosts.md.")
         print("Reusing installed CLI. This command does not upgrade it.")
     link.parent.mkdir(parents=True, exist_ok=True)
     if not link.is_symlink():

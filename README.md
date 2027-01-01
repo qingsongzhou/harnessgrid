@@ -86,7 +86,7 @@ Keep the initiating card open for chat updates. Delivery depends on host support
 
 ## FAQ
 
-- **Will it cause surprise API bills?** No. Both default rosters and "run with defaults now" use your existing subscription channels only; **metered (pay-as-you-go) channels** (such as DeepSeek Harness API) are used only when you explicitly select them on the roster card.
+- **What consumes quota?** Offline demos and `hgrid doctor --smoke` send no prompts. Running with defaults and `doctor --live-smoke` use subscription quota. Metered routes need separate cost approval in the card or chat. Approved metered connection tests can also incur charges. Budget reservations are estimates. Check provider billing for actual spend.
 - **Does it support hands-off / unattended execution?** Yes. When you explicitly instruct it to "run with defaults now", HarnessGrid starts immediately using your pre-configured subscription roster—while still keeping workspace isolation and safety guardrails intact.
 - **What permissions do child CLIs run with, and is a worktree an OS sandbox?** No—a Git worktree or copied sandbox folder isolates file edits from your primary branch/directory, but is **not** a kernel/VM OS sandbox; child CLIs still run under your OS user account permissions. To run non-interactively, Antigravity (`agy`) appends `--dangerously-skip-permissions` during `sandbox_write` stages, and DeepSeek Harness (`dsh`) currently passes `--approval-policy never` on all `dsh` invocations (both read and write stages). Only run untrusted repositories or prompts inside an OS sandbox, container, or VM. See [SECURITY.md](SECURITY.md).
 - **Where does my data go?** HarnessGrid orchestrates tasks locally on your machine with zero telemetry. Prompts, relevant files, and hand-offs are sent only to **the AI providers you select for that run**.
@@ -175,7 +175,7 @@ hgrid routes --role verifier
 
 | Layer | Currently supported | Interaction & scope |
 | --- | --- | --- |
-| **Visual Plugin Hosts (tested)** | Codex, Antigravity | Local plugins include MCP Apps visual roster/task cards and bundled Skill support |
+| **Visual Plugin Hosts ([validation status](docs/release.md))** | Codex, Antigravity | Local plugins include MCP Apps visual roster/task cards and bundled Skill support |
 | **Plain-language / Skill / CLI Hosts** | DeepSeek Harness, Claude Code, and other Agent Skills or terminal hosts | No dedicated visual plugin developed or verified yet; run full workflows in plain language via the universal Skill (`hgrid connect --target skills`), text MCP, or `hgrid run`, plus `hgrid console` in a browser for global settings |
 | **Worker Channels (underlying CLIs)** | Codex, Antigravity, Claude Code, Grok Build, DeepSeek Harness (`dsh`), etc. | Dispatched as backend workers (subscriptions by default; metered channels only when explicitly selected). Note: `dsh` has no `--model` flag and uses your local DSH profile model (`profile-default`) with `--approval-policy never`. |
 

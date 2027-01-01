@@ -2,7 +2,7 @@
 
 ## Reporting
 
-Use the repository's private vulnerability reporting option if enabled, or contact a maintainer privately. If no private channel is available, request one without posting details. Do not paste tokens, task folders or project files into public issues. Use a synthetic reproducer. Pause affected workflows and preserve backups until reviewed.
+Open **Security → Advisories → Report a vulnerability** on GitHub when available. Otherwise open a blank issue titled “Private security contact requested” with no technical details and wait for a private channel. Do not paste tokens, task folders or project files into public issues. Use a synthetic reproducer. Pause affected workflows and preserve backups until reviewed.
 
 Review generated patches, prompts, logs and artifacts before sharing. Automated redaction is best effort. Provider tools can transfer project context outside the machine. Run only trusted checks and inspect the actual CLI permissions.
 

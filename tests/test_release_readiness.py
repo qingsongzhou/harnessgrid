@@ -43,6 +43,35 @@ class ReleaseTests(IsolatedEnvTestCase):
             self.db.upsert_route(RouteSpec("local", "mock", "billing", "test", name,
                                            cost_mode=CostMode.METERED_API))
 
+    def smoke(self, permission):
+        server = HarnessGridMCPServer(self.cfg, self.db, engine=self.engine, ui_enabled=True,
+                                      config_path=self.root / "config.toml")
+        route = RouteSpec("local", "mock", "billing", "test", "probe", cost_mode=CostMode.METERED_API)
+        with patch("harnessgrid.control.probe_local_harnesses", return_value={}), \
+             patch("harnessgrid.control.sync_discovered_routes", return_value=[route]):
+            return server._call_tool("hgrid_ui_run_smoke", {"scope": "all", "allow_metered_cost": permission})
+
+    def test_smoke_requires_boolean_and_budget(self):
+        for value in ("false", "true", 1, False):
+            self.smoke(value)
+        self.assertEqual(len(self.adapter.calls), 0)
+        self.smoke(True)
+        self.smoke(True)
+        self.assertEqual(len(self.adapter.calls), 1)
+        self.assertEqual(self.db.get_daily_spend_summary("billing")["settled"], 1)
+
+    def test_smoke_accounts_for_failure(self):
+        with patch.object(self.adapter, "invoke", side_effect=RuntimeError("failed")):
+            with self.assertRaises(RuntimeError):
+                self.smoke(True)
+        self.assertEqual(self.db.get_daily_spend_summary("billing")["settled"], 1)
+
+    def test_smoke_known_charge(self):
+        with patch.object(self.adapter, "invoke", return_value=HarnessResponse(
+                exit_code=0, stdout="OK", stderr="", requested_model="probe", actual_cost=0.25)):
+            self.smoke(True)
+        self.assertEqual(self.db.get_daily_spend_summary("billing")["settled"], 0.25)
+
     def attempt(self):
         return self.engine._invoke_stage_with_failover(
             task_id="test", stage=StageRequirement("review", "architect"), prompt="test",
@@ -119,6 +148,14 @@ class ReleaseTests(IsolatedEnvTestCase):
             for override in ({"pinned_routes": {}}, {"fallback_routes": {}},
                              {"strategy": "speed_first"}, {"execute_defaults": "true"}):
                 self.assertFalse(plan(**{"execute_defaults": True, "request_id": "test", **override})["ok"])
+            run.assert_not_called()
+            primary = next(r for r in self.db.list_routes() if r.cost_mode == CostMode.SUBSCRIPTION_QUOTA)
+            paid = next(r for r in self.db.list_routes() if r.cost_mode == CostMode.METERED_API)
+            with patch.object(server.control, "plan_task", return_value={
+                "ok": True, "roster": [{"stage_id": "decision", "route_id": primary.route_id,
+                                        "fallback_route_ids": [paid.route_id]}]
+            }):
+                self.assertFalse(plan(execute_defaults=True, request_id="unsafe")["ok"])
             run.assert_not_called()
             launch = dict(execute_defaults=True, request_id="approved")
             result = plan(**launch)
