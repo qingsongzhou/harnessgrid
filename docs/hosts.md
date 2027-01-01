@@ -62,4 +62,4 @@ After removing plugins, check `ls -l ~/.local/bin/hgrid`. Only remove this link 
 2. Ask for `hgrid_plan` with `council_decision` in a disposable project. A card should appear. Inspect the selected providers and charges before clicking **Confirm roster and run**.
 3. Missing card? Check MCP Apps support, reopen the chat and check for duplicate servers. The standalone command is `hgrid mcp`. A text-only host can preview a plan, but its direct run tool does not enforce card approval.
 
-没有渠道先检查 CLI 登录、桌面端 PATH 和配置。没有卡片先核对 MCP Apps 支持和重复配置。纯文本宿主需在对话里另行确认，直接运行接口不会强制等待卡片。安装时若提示找不到 Python，使用新环境重建插件。
+没有渠道先检查 CLI 登录、桌面端 PATH 和配置。没有卡片先核对 MCP Apps 支持和重复配置。纯文本宿主可按明确授权直接执行默认订阅方案，已确认的排班无需重复确认，直接运行接口不会强制等待卡片。安装时若提示找不到 Python，使用新环境重建插件。

@@ -128,6 +128,14 @@ class ReleaseTests(IsolatedEnvTestCase):
             self.assertEqual(plan(**launch, goal="changed")["error"], "request_id_conflict")
             run.assert_called_once()
             self.assertTrue(run.call_args.kwargs["confirmed_routes"])
+            server.ui_enabled = False
+            manifest = next(t for t in server._tools_for_client() if t["name"] == "hgrid_plan")
+            self.assertFalse(manifest["inputSchema"]["properties"]["execute_defaults"]["default"])
+            self.assertEqual(plan(**launch)["task_id"], result["task_id"])
+            run.assert_called_once()
+            text_run = plan(execute_defaults=True, request_id="text-approved")
+            self.assertTrue(text_run.get("defaults_started"), text_run)
+            self.assertEqual(run.call_count, 2)
 
     def test_plan_skips_version_processes(self):
         cfg = GridConfig(routing=RoutingConfig(auto_discover_harnesses=True))

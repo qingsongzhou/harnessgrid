@@ -261,6 +261,20 @@ class WorkflowCardTest(IsolatedEnvTestCase):
         self.assertFalse(self.call("hgrid_ui_execute_plan", {"plan_id": card["plan_id"]})["ok"])
         self.assertFalse(self.calls)
 
+    def test_approved_subscription_edit_can_confirm_once(self):
+        view = self.text_plan()
+        sid = view["roster"][0]["stage_id"]
+        edited = self.chat(view, "edit", pinned_routes={sid: self.ids[0]}, fallback_routes={sid: []})
+        projected = self.server._project_llm_text_payload("hgrid_chat_plan", edited)
+        self.assertEqual(projected["seat_routes"][sid], [self.ids[0]])
+        self.assertFalse(edited["requires_metered_approval"])
+        self.assertFalse(self.calls)
+        self.assertEqual(self.chat(view, "confirm")["error"], "stale_chat_preview")
+        result = self.chat(edited, "confirm")
+        self.join_mock_worker(self.server, result["task_id"])
+        self.assertTrue(self.calls)
+        self.assertTrue(self.chat(edited, "confirm")["replayed"])
+
     def test_chat_edit_billing(self):
         view = self.text_plan()
         sid = view["roster"][0]["stage_id"]
@@ -268,6 +282,7 @@ class WorkflowCardTest(IsolatedEnvTestCase):
                       dict(fallback_routes={sid:"invalid"}), dict(pinned_routes={"bad":self.ids[1]})]:
             self.assertFalse(self.chat(view, "edit", **extra)["ok"])
         edit = self.chat(view, "edit", pinned_routes={sid:self.ids[1]}, fallback_routes={sid:[self.ids[0]]})
+        self.assertEqual(edit["seat_routes"][sid], [self.ids[1], self.ids[0]])
         self.assertIn("按量计费", edit["user_message"])
         self.assertEqual(self.chat(edit, "confirm")["error"], "metered_approval_required")
         self.assertFalse(self.chat(edit, "confirm", approve_metered="true")["ok"])

@@ -88,8 +88,8 @@ def workflow_template(options, args):
 
 PICKER_MESSAGE = "请在卡片中选择模型并确认执行。"
 PICKER_INSTRUCTION = (
-    "When the plan card is visible, reply ONLY with user_message as one short confirmation sentence. "
-    "Do not repeat the roster, goal, instructions or explanations. Wait for the user's confirmation."
+    "When approval is missing and the plan card is visible, reply ONLY with user_message as one short confirmation sentence. "
+    "Do not repeat the roster, goal, instructions or explanations. Wait only if approval is missing."
 )
 
 TOOLS_MANIFEST: list[dict[str, Any]] = [
@@ -101,12 +101,16 @@ TOOLS_MANIFEST: list[dict[str, Any]] = [
     },
     {
         "name": "hgrid_plan",
-        "description": "FIRST action for explicit @HarnessGrid tasks including evaluation, comparison, copy/description optimization, proposals and diagnostics. Use council_decision for evaluations, comparisons, reviews, diagnostics, optimization proposals and recommendations. Show picker before work. " + PICKER_INSTRUCTION + " If cards are unavailable or invisible, set hgrid_chat_plan mode=chat then show this plan_id. Keep constraints in goal. Never substitute chat answers or host subagents. Wait for confirmation unless user explicitly requests execution with defaults.",
+        "description": "FIRST action for explicit @HarnessGrid tasks including evaluation, comparison, copy/description optimization, proposals and diagnostics. Use council_decision for evaluations, comparisons, reviews, diagnostics, optimization proposals and recommendations. Show picker when approval is needed. " + PICKER_INSTRUCTION + " If cards are unavailable or invisible, set hgrid_chat_plan mode=chat then show this plan_id. Keep constraints in goal. Never substitute chat answers or host subagents. Explicit default execution runs immediately. For an already approved lineup use hgrid_chat_plan confirm without asking twice.",
         "inputSchema": {
             "type": "object",
             "required": ["goal", "workspace_path"],
             "properties": {
                 **WORKFLOW_FIELDS,
+                "execute_defaults": {"type": "boolean", "default": False,
+                    "description": "True ONLY for explicit user authorization to run with defaults now. Requires playbook and request_id. Never infer from goal or use with overrides."},
+                "request_id": {"type": "string", "minLength": 1,
+                    "description": "Unique per default-run authorization, stable across retries."},
                 "fallback_routes": {"type": "object", "additionalProperties": {
                     "type": "array", "maxItems": 4, "items": {"type": "string"}}},
                 "goal": {
@@ -449,14 +453,6 @@ class HarnessGridMCPServer:
             if item["name"] == "hgrid_plan":
                 if not chat:
                     item["_meta"] = INLINE_UI_META
-                schema = item["inputSchema"]
-                item["inputSchema"] = {**schema, "properties": {
-                    **schema["properties"],
-                    "execute_defaults": {"type": "boolean", "default": False,
-                        "description": "True ONLY for explicit user authorization to run with defaults now. Requires playbook and request_id. Never infer from goal or use with overrides."},
-                    "request_id": {"type": "string", "minLength": 1,
-                        "description": "Unique per default-run authorization, stable across retries."},
-                }}
             enriched.append(item)
         if self._direct_council_enabled():
             enriched.append({
@@ -584,7 +580,7 @@ class HarnessGridMCPServer:
         if name == "hgrid_plan":
             if arguments.get("execute_defaults", False) is not False:
                 required = {"request_id", "playbook", "goal", "workspace_path"}
-                if (not self.ui_enabled or arguments["execute_defaults"] is not True
+                if (arguments["execute_defaults"] is not True
                         or set(arguments) - required - {"execute_defaults", "check_command"}
                         or any(not isinstance(arguments.get(k), str) or not arguments[k].strip() for k in required)
                         or arguments["playbook"] not in {"code_strict", "app_builder", "research_ops", "council_decision"}
@@ -1204,7 +1200,7 @@ class HarnessGridMCPServer:
     def _project_llm_text_payload(self, tool_name: str, data: Mapping[str, Any], *, include_report: bool = False) -> Mapping[str, Any]:
         if data.get("interaction") == "chat" and "preview_id" in data:
             return {k: data[k] for k in ("ok", "interaction", "plan_id", "preview_id", "plan_revision",
-                                        "user_message", "requires_metered_approval", "routes")}
+                                        "user_message", "requires_metered_approval", "routes", "seat_routes") if k in data}
         if not data.get("ok", True) or "error" in data:
             return data
         if self.ui_enabled and tool_name == "hgrid_plan":

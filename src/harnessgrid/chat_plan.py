@@ -15,7 +15,7 @@ CHAT_TOOL = {
         "mode=plugin only on explicit request to restore cards. Never confirms a task. "
         "For mobile or text conversations use create with plan (hgrid_plan arguments) to preview without a card. "
         "Show user_message. Use show for the same plan_id without changing interaction mode, edit to revise, cancel to discard. "
-        "Only confirm after explicit user approval of the latest displayed preview. "
+        "Confirm once on explicit execution approval. After requested edits, confirm the returned preview without asking again only for the exact approved lineup, unchanged scope, backups and costs. Otherwise present it and wait. "
         "Copy preview_id from that preview. Never silently refresh a stale approval. "
         "Set approve_metered only with separate explicit authorization for the listed charges."
     ),
@@ -100,13 +100,16 @@ def preview(plan):
         return f"{name}（{route.split(':')[2]}）" if route.count(":") >= 3 else name
 
     shared = {}
+    seat_routes = {}
     for row in plan["roster"]:
         primary = plan.get("pinned_routes", {}).get(row["stage_id"], row.get("route_id"))
         if plan.get("council_dossier") and primary and primary != "__skip__":
             shared.setdefault(row.get("model") or primary.rsplit(":", 1)[-1], []).append(row["stage_id"])
         if primary == "__skip__" or (row.get("skipped") and not primary):
             detail = "跳过"
+            seat_routes[row["stage_id"]] = []
         else:
+            seat_routes[row["stage_id"]] = [primary, *(r for r in row.get("fallback_route_ids", []) if r != primary)]
             detail = display(primary)
             backups = [display(r) for r in row.get("fallback_route_ids", []) if r != primary]
             detail += "，替补 " + (" → ".join(backups) or "无")
@@ -121,7 +124,7 @@ def preview(plan):
     return {"ok": True, "view": "plan", "interaction": "chat", "plan_id": plan["plan_id"],
             "task_id": plan["task_id"], "plan_revision": plan["plan_revision"],
             "preview_id": sha256_json(plan)[:32], "requires_metered_approval": bool(metered),
-            "user_message": "\n".join(lines), "routes": costs}
+            "user_message": "\n".join(lines), "routes": costs, "seat_routes": seat_routes}
 
 
 def handle_chat(server, args: Mapping[str, Any]):

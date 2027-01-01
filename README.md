@@ -38,7 +38,7 @@ Inside Codex or Antigravity, mention `@HarnessGrid` and describe what you want�
 
 #### Option A: Visual Roster Card (natively supported in Codex & Antigravity plugins)
 
-When using the Codex or Antigravity plugin, HarnessGrid opens an interactive roster card first—**nothing runs, spends quota, or touches your files until you confirm**:
+The Codex and Antigravity plugins show a roster card when approval is needed. Confirm the proposed lineup once, or request a specific change and execution together. An edit alone leaves the plan pending. Unexpected changes need approval, and metered routes require separate cost consent.
 
 - **Council**: choose 2 or 3 independent reviewers plus 1 synthesis seat, click any seat to switch channels/models or arrange up to 4 ordered backups, or click **⚡ Light** to save quota.
 
