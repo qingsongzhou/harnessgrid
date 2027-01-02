@@ -1,3 +1,7 @@
+# 0.2.2rc4 · Release candidate · 2027-01-02
+
+Strict code plans now check the verification command before launch. Empty read-only CLI results can retry on confirmed backup routes. Git verification patches ignore untracked Python bytecode generated during tests.
+
 # 0.2.2rc3 · Internal release candidate · 2027-01-02
 
 The offline first-run checks cover the source ZIP, Python selection, real Chrome preview and simulated approval, installation, zero-route guidance, demos, rollback, plugin registration, MCP discovery and wheel installation. The preview now has a browser regression test in CI. English and Chinese instructions reflect the prefilled backup routes.

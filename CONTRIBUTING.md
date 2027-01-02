@@ -8,7 +8,7 @@ source .venv/bin/activate
 python -m pip install build
 PYTHONPATH=src python -m unittest discover -s tests -v
 python -m build
-python scripts/check_wheel.py dist/harnessgrid-0.2.2rc3-py3-none-any.whl
+python scripts/check_wheel.py dist/harnessgrid-0.2.2rc4-py3-none-any.whl
 ```
 
 For a CLI adapter, implement the contract in `src/harnessgrid/harnesses`, register it in `default_adapter_registry`, and add discovery and mock tests. Demonstrate offline discovery, success, 429, invalid output and billing behavior. Keep playbooks capability-based in `src/harnessgrid/workflow/templates`. Core runtime code must use the Python standard library. Never infer an observed model from a request.

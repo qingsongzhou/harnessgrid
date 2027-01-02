@@ -10,7 +10,7 @@
 
 [English](README.md) · [它能帮你做什么](#它能帮你做什么) · [3 分钟上手](#3-分钟上手) · [完整上手演示](#完整上手演示) · [适合谁](#适合谁) · [常见问题](#常见问题) · [日常管理与升级卸载](#日常管理与升级卸载) · [桌面接入](docs/hosts.md)
 
-> 🚧 **当前为 Alpha 阶段（0.2.2rc3）**：功能与各桌面宿主适配仍在持续验证中（见[发布验收记录](docs/release.md)）。建议先看下方离线预览，或先在非核心项目上试用。
+> 🚧 **当前为 Alpha 阶段（0.2.2rc4）**：功能与各桌面宿主适配仍在持续验证中（见[发布验收记录](docs/release.md)）。建议先看下方离线预览，或先在非核心项目上试用。
 
 ## 它能帮你做什么
 
@@ -247,7 +247,7 @@ hgrid demo --council
 **离线 wheel 安装**：GitHub 源码 ZIP 不含 wheel 文件。若已另行获取可信 wheel，放在 `pyproject.toml` 同级目录，将安装命令换为：
 
 ```bash
-python -m pip install --no-index --no-deps ./harnessgrid-0.2.2rc3-py3-none-any.whl
+python -m pip install --no-index --no-deps ./harnessgrid-0.2.2rc4-py3-none-any.whl
 ```
 
 运行演示时可重点核对以下 3 项输出：

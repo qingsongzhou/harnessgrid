@@ -783,7 +783,7 @@
       async connect() {
         try {
           const res = await this.request("ui/initialize", {
-            appInfo: { name: "HarnessGrid", version: "0.2.2rc3" },
+            appInfo: { name: "HarnessGrid", version: "0.2.2rc4" },
             protocolVersion: "2026-01-26",
             appCapabilities: {},
           });
@@ -2614,7 +2614,7 @@
       return `
         <div class="shell">
           <div class="hdr" style="margin-bottom:8px;">
-            <strong style="font-size:16.5px;white-space:nowrap;">HarnessGrid <span style="font-size:11.5px;color:var(--text-muted);font-weight:400;">v${esc(d.version || "0.2.2rc3")}</span></strong>
+            <strong style="font-size:16.5px;white-space:nowrap;">HarnessGrid <span style="font-size:11.5px;color:var(--text-muted);font-weight:400;">v${esc(d.version || "0.2.2rc4")}</span></strong>
             <div class="seg">
               <button class="${state.consoleTab === "rosters" ? "active" : ""}" onclick="window._setTab('rosters')">${esc(t("tabRosters"))}</button>
               <button class="${state.consoleTab === "pool" ? "active" : ""}" onclick="window._setTab('pool')">${esc(t("tabPool"))}</button>

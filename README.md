@@ -10,7 +10,7 @@ Use visual Roster Cards directly inside **Codex and Antigravity**, or run the fu
 
 [简体中文](README.zh-CN.md) · [What it does](#what-it-does) · [Get started in 3 minutes](#get-started-in-3-minutes) · [Step-by-step walkthrough](#step-by-step-walkthrough) · [Who it is for](#who-it-is-for) · [FAQ](#faq) · [Daily usage, recovery, and upgrades](#daily-usage-recovery-and-upgrades) · [Desktop setup](docs/hosts.md)
 
-> 🚧 **Alpha status (0.2.2rc3)**: Features and native desktop host integrations are still under validation (see [release checks](docs/release.md)). Start with the zero-key offline preview below or try it on a non-critical project first.
+> 🚧 **Alpha status (0.2.2rc4)**: Features and native desktop host integrations are still under validation (see [release checks](docs/release.md)). Start with the zero-key offline preview below or try it on a non-critical project first.
 
 ## What it does
 
@@ -245,7 +245,7 @@ hgrid demo --council
 **Offline wheel install**: the GitHub source ZIP does not include a wheel. If you have a trusted wheel, place it next to `pyproject.toml` and replace `python -m pip install .` with:
 
 ```bash
-python -m pip install --no-index --no-deps ./harnessgrid-0.2.2rc3-py3-none-any.whl
+python -m pip install --no-index --no-deps ./harnessgrid-0.2.2rc4-py3-none-any.whl
 ```
 
 What to watch for in the offline demos:
