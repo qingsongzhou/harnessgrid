@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "harnessgrid"
-version = "0.2.2rc2"
+version = "0.2.2rc3"
 description = "Coordinate Codex, Antigravity, Claude & DeepSeek Harness in Council, Relay, or custom flows."
 readme = "README.md"
 license = "Apache-2.0"

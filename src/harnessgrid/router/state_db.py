@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import sqlite3
@@ -218,7 +219,7 @@ class StateDB:
             raise StateStoreUnavailableError(f"Cannot prepare state directory {state_dir}: {exc}") from exc
         self.db_path = self.state_dir / "state.sqlite3"
         self._scope = threading.local()
-        self._decisions_dir: Path | None = None
+        self._decisions_dir = self.state_dir / "decisions"
         self._initialize()
         self._ledger_identity = self.db_path.stat()
         self._plan_lock = threading.Lock()
@@ -444,33 +445,34 @@ class StateDB:
         sql += " ORDER BY route_id ASC"
         with self.read_conn() as conn:
             rows = conn.execute(sql).fetchall()
-        out: list[RouteSpec] = []
-        for row in rows:
-            keys = set(row.keys())
-            q_tier_raw = row["quota_tier"] if "quota_tier" in keys else "standard"
-            q_tier = QuotaTier(q_tier_raw) if q_tier_raw in {"abundant", "standard", "scarce"} else QuotaTier.STANDARD
-            out.append(
-                RouteSpec(
-                    node=row["node"],
-                    harness=row["harness"],
-                    account_id=row["account_id"],
-                    family=row["family"],
-                    model=row["model"],
-                    tier=ModelTier(row["tier"]),
-                    capabilities=tuple(json.loads(row["capabilities_json"])),
-                    cost_mode=CostMode(row["cost_mode"]),
-                    source=row["source"],
-                    usable=bool(row["usable"]),
-                    quota_tier=q_tier,
-                    quota_pool_id=str(row["quota_pool_id"]) if "quota_pool_id" in keys and row["quota_pool_id"] else "",
-                    quota_source=str(row["quota_source"]) if "quota_source" in keys and row["quota_source"] else "static_rule",
-                    quota_freshness=str(row["quota_freshness"]) if "quota_freshness" in keys and row["quota_freshness"] else "unknown",
-                    remaining_fraction=float(row["remaining_fraction"]) if "remaining_fraction" in keys and row["remaining_fraction"] is not None else None,
-                    quota_observed_at=str(row["quota_observed_at"]) if "quota_observed_at" in keys and row["quota_observed_at"] else None,
-                    quota_reset_at=str(row["quota_reset_at"]) if "quota_reset_at" in keys and row["quota_reset_at"] else None,
-                )
-            )
-        return out
+        return [self._decode_route(row) for row in rows]
+
+    @staticmethod
+    @functools.lru_cache(maxsize=256)
+    def _decode_route(row: sqlite3.Row) -> RouteSpec:
+        # SQLite rows compare all columns, including live quota and freshness.
+        keys = set(row.keys())
+        q_tier_raw = row["quota_tier"] if "quota_tier" in keys else "standard"
+        q_tier = QuotaTier(q_tier_raw) if q_tier_raw in {"abundant", "standard", "scarce"} else QuotaTier.STANDARD
+        return RouteSpec(
+            node=row["node"],
+            harness=row["harness"],
+            account_id=row["account_id"],
+            family=row["family"],
+            model=row["model"],
+            tier=ModelTier(row["tier"]),
+            capabilities=tuple(json.loads(row["capabilities_json"])),
+            cost_mode=CostMode(row["cost_mode"]),
+            source=row["source"],
+            usable=bool(row["usable"]),
+            quota_tier=q_tier,
+            quota_pool_id=str(row["quota_pool_id"]) if "quota_pool_id" in keys and row["quota_pool_id"] else "",
+            quota_source=str(row["quota_source"]) if "quota_source" in keys and row["quota_source"] else "static_rule",
+            quota_freshness=str(row["quota_freshness"]) if "quota_freshness" in keys and row["quota_freshness"] else "unknown",
+            remaining_fraction=float(row["remaining_fraction"]) if "remaining_fraction" in keys and row["remaining_fraction"] is not None else None,
+            quota_observed_at=str(row["quota_observed_at"]) if "quota_observed_at" in keys and row["quota_observed_at"] else None,
+            quota_reset_at=str(row["quota_reset_at"]) if "quota_reset_at" in keys and row["quota_reset_at"] else None,
+        )
 
     # ------------------------------------------------------------------
     # 2. Cooldowns (Route-level & Account-level)
@@ -1062,32 +1064,7 @@ class StateDB:
                 (bucket,),
             ).fetchall()
 
-        routes: list[RouteSpec] = []
-        for row in route_rows:
-            keys = set(row.keys())
-            q_tier_raw = row["quota_tier"] if "quota_tier" in keys else "standard"
-            q_tier = QuotaTier(q_tier_raw) if q_tier_raw in {"abundant", "standard", "scarce"} else QuotaTier.STANDARD
-            routes.append(
-                RouteSpec(
-                    node=row["node"],
-                    harness=row["harness"],
-                    account_id=row["account_id"],
-                    family=row["family"],
-                    model=row["model"],
-                    tier=ModelTier(row["tier"]),
-                    capabilities=tuple(json.loads(row["capabilities_json"])),
-                    cost_mode=CostMode(row["cost_mode"]),
-                    source=row["source"],
-                    usable=bool(row["usable"]),
-                    quota_tier=q_tier,
-                    quota_pool_id=str(row["quota_pool_id"]) if "quota_pool_id" in keys and row["quota_pool_id"] else "",
-                    quota_source=str(row["quota_source"]) if "quota_source" in keys and row["quota_source"] else "static_rule",
-                    quota_freshness=str(row["quota_freshness"]) if "quota_freshness" in keys and row["quota_freshness"] else "unknown",
-                    remaining_fraction=float(row["remaining_fraction"]) if "remaining_fraction" in keys and row["remaining_fraction"] is not None else None,
-                    quota_observed_at=str(row["quota_observed_at"]) if "quota_observed_at" in keys and row["quota_observed_at"] else None,
-                    quota_reset_at=str(row["quota_reset_at"]) if "quota_reset_at" in keys and row["quota_reset_at"] else None,
-                )
-            )
+        routes = [self._decode_route(row) for row in route_rows]
 
         cooldowns: dict[str, dict[str, str]] = {}
         for row in cd_rows:
@@ -1442,8 +1419,7 @@ class StateDB:
             snap_encoded = canonical_json({"snapshot": replay_snap, "audit": audit})
             db_record["snapshot_format"] = 2
             assert_no_secret_literals(snap_encoded, context=f"decision_snapshot:{rec_id}")
-            if self._decisions_dir is None or not self._decisions_dir.is_dir():
-                self._decisions_dir = ensure_secure_dir(self.state_dir / "decisions", mode=0o700)
+            # atomic_write_text creates and secures the parent directory.
             snap_path = self._decisions_dir / f"{rec_id}.snapshot.json"
             atomic_write_text(snap_path, snap_encoded, check_secrets=False)
             db_record.pop("replay_snapshot", None)

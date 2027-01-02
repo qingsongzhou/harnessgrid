@@ -10,7 +10,7 @@ Use visual Roster Cards directly inside **Codex and Antigravity**, or run the fu
 
 [简体中文](README.zh-CN.md) · [What it does](#what-it-does) · [Get started in 3 minutes](#get-started-in-3-minutes) · [Step-by-step walkthrough](#step-by-step-walkthrough) · [Who it is for](#who-it-is-for) · [FAQ](#faq) · [Daily usage, recovery, and upgrades](#daily-usage-recovery-and-upgrades) · [Desktop setup](docs/hosts.md)
 
-> 🚧 **Alpha status (0.2.2rc2)**: Features and native desktop host integrations are still under validation (see [release checks](docs/release.md)). Start with the zero-key offline preview below or try it on a non-critical project first.
+> 🚧 **Alpha status (0.2.2rc3)**: Features and native desktop host integrations are still under validation (see [release checks](docs/release.md)). Start with the zero-key offline preview below or try it on a non-critical project first.
 
 ## What it does
 
@@ -28,6 +28,7 @@ Follow this shortest path from a zero-risk preview to your first real run.
 ### Step 1: Download the source
 
 Click **Code → Download ZIP** on GitHub and extract it. You need **Python 3.11–3.14** and **Git** on **macOS or Linux**.
+If your default Python is older, the installer and card preview look for a compatible Python on PATH, in common Homebrew locations and in uv's default directory.
 
 ### Step 2: Try the offline preview first (zero keys, zero risk)
 
@@ -40,7 +41,7 @@ See how it works before installing anything—**no API keys, no quota spent, and
 PYTHONPATH=src python3 scripts/preview_card.py
 ```
 
-Open the local URL printed in your terminal to try the simulated **Council** workflow. Click **Seat A**, add **Standby** then **Rescue** as ordered backups, and click **Confirm and start →** to watch a simulated rate-limit failover and a missing Seat C handled transparently. Press `Ctrl+C` to stop.
+Open the local URL printed in your terminal to try the simulated **Council** workflow. **Seat A** already has **Standby** then **Rescue** as ordered backups. Click **Confirm and start →** to watch a simulated rate-limit failover and a missing Seat C handled transparently. Press `Ctrl+C` to stop.
 
 ### Step 3: Install (choose whichever feels easier)
 
@@ -244,7 +245,7 @@ hgrid demo --council
 **Offline wheel install**: the GitHub source ZIP does not include a wheel. If you have a trusted wheel, place it next to `pyproject.toml` and replace `python -m pip install .` with:
 
 ```bash
-python -m pip install --no-index --no-deps ./harnessgrid-0.2.2rc2-py3-none-any.whl
+python -m pip install --no-index --no-deps ./harnessgrid-0.2.2rc3-py3-none-any.whl
 ```
 
 What to watch for in the offline demos:

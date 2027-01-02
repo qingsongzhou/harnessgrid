@@ -3,6 +3,11 @@ import json
 import tempfile
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+import runpy
+import sys
+
+if sys.version_info < (3, 11):
+    runpy.run_path(str(Path(__file__).with_name("require_python.py")), {"entry_script": __file__})
 
 from harnessgrid.config import GridConfig, RoutingConfig
 from harnessgrid.contracts import CostMode, HarnessResponse, ModelTier, RouteSpec
@@ -18,7 +23,7 @@ PAGE = """<!doctype html><html lang="en"><meta charset="utf-8">
 iframe{width:100%;border:none;height:960px}small{color:#456}</style>
 <h2>HarnessGrid · Offline preview</h2>
 <p>Simulated models · No API calls · No changes to your projects</p>
-<small>Seat A starts with Primary. Set backups to Standby, then Rescue.
+<small>Seat A starts with Primary. Standby and Rescue are already selected in order.
 Seat C returns an empty review. Restart this script for another run.</small>
 <iframe title="HarnessGrid" src="/card"></iframe>
 <script>
@@ -50,7 +55,9 @@ def invoke(req, _attempt):
         "analyst_a": "Early adopters want an offline trial.",
         "analyst_b": "Verify the installed wheel and audit release history.",
         "analyst_c": " ",
-        "decision": "Hold the public launch until the installation and history checks pass. UX feedback is missing.",
+        "decision": ("OUTCOME: SYNTHESIZE\n关键依据：Seat A 建议离线试用，Seat B 要求验证安装包和发布历史。"
+                     "\n未采纳理由：安装尚未验证，暂缓公开发布。\n残余风险：缺少体验反馈。"
+                     "\n改变结论的条件：安装和历史核验通过。\n下一步：先试用离线版本并核验安装包。"),
     }[req.stage_id]
     return HarnessResponse(exit_code=int(limited), requested_model=model,
                            stdout="" if limited else output, stderr="429 rate limit" if limited else "")
@@ -72,6 +79,8 @@ def serve(root):
     workspace.mkdir()
     plan = server._call_tool("hgrid_plan", {
         "goal": "Review open source release readiness", "workspace_path": str(workspace),
+        "fallback_routes": {"analyst_a": [routes["Standby"], routes["Rescue"]],
+                            "analyst_b": [], "analyst_c": [], "decision": []},
         "playbook": "council_decision", "pinned_routes": {
             "analyst_a": routes["Primary"], "analyst_b": routes["Engineering"],
             "analyst_c": routes["Experience"], "decision": routes["Decision"]}})

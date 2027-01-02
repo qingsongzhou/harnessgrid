@@ -25,6 +25,10 @@ from .workflow.engine import WorkflowEngine
 from .workflow.playbooks import list_playbooks
 
 
+NO_ROUTES_HINT = ("  No usable routes. Try hgrid demo --council offline, or sign in to a supported CLI "
+                  "and rerun hgrid doctor --smoke.")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="hgrid",
@@ -457,8 +461,10 @@ def _dispatch(args, progress=None) -> int:
         else:
             installed = [k for k, v in probed.items() if v.get("installed")]
             warnings = any(check["status"] != "match" for check in plugins.values())
-            summary = "FAIL" if not payload["ok"] else "WARN" if warnings else "OK"
+            summary = "FAIL" if not payload["ok"] else "WARN" if warnings or not payload["usable_routes"] else "OK"
             print(f"HarnessGrid Doctor {summary} | smoke={payload['smoke_mode']} | installed_harnesses={installed} | usable_routes={len(payload['usable_routes'])}")
+            if not payload["usable_routes"]:
+                print(NO_ROUTES_HINT)
             for name, check in plugins.items():
                 files = check.get("files", [])
                 detail = f" ({len(files)} files, including {files[0]})" if files else ""
@@ -570,6 +576,9 @@ def _dispatch(args, progress=None) -> int:
             for item in res.get("roster") or []:
                 status_tag = "skipped" if item.get("skipped") else f"{item.get('model')} ({item.get('quota_tier')})"
                 print(f"  - {item['stage_id']}: {status_tag}")
+            active = [item for item in res.get("roster") or [] if not item.get("skipped")]
+            if active and all(item.get("model") in (None, "", "unavailable") for item in active):
+                print(NO_ROUTES_HINT)
         return 0 if res.get("ok") else 1
 
     if args.command == "replay":

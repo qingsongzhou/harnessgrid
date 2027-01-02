@@ -19,8 +19,8 @@ Start from a source checkout with the README environment activated. Keep its Pyt
 ## Codex
 
 ```bash
-python scripts/build_codex_plugin.py "$HOME/.local/share/harnessgrid/market-0.2.2rc2"
-codex plugin marketplace add "$HOME/.local/share/harnessgrid/market-0.2.2rc2"
+python scripts/build_codex_plugin.py "$HOME/.local/share/harnessgrid/market-0.2.2rc3"
+codex plugin marketplace add "$HOME/.local/share/harnessgrid/market-0.2.2rc3"
 codex plugin add harnessgrid@harnessgrid-local
 ```
 

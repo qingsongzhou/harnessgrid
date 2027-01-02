@@ -22,6 +22,7 @@ class PlaybookSpec:
     skippable_stages: frozenset[str]
 
 
+@functools.cache
 def _default_playbooks_dir() -> Path:
     return Path(__file__).resolve().parent / "templates"
 

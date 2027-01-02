@@ -10,7 +10,7 @@
 
 [English](README.md) · [它能帮你做什么](#它能帮你做什么) · [3 分钟上手](#3-分钟上手) · [完整上手演示](#完整上手演示) · [适合谁](#适合谁) · [常见问题](#常见问题) · [日常管理与升级卸载](#日常管理与升级卸载) · [桌面接入](docs/hosts.md)
 
-> 🚧 **当前为 Alpha 阶段（0.2.2rc2）**：功能与各桌面宿主适配仍在持续验证中（见[发布验收记录](docs/release.md)）。建议先看下方离线预览，或先在非核心项目上试用。
+> 🚧 **当前为 Alpha 阶段（0.2.2rc3）**：功能与各桌面宿主适配仍在持续验证中（见[发布验收记录](docs/release.md)）。建议先看下方离线预览，或先在非核心项目上试用。
 
 ## 它能帮你做什么
 
@@ -28,6 +28,7 @@
 ### 第 1 步：下载源码
 
 在 GitHub 页面点击 **Code → Download ZIP** 下载并解压（需要本机已装 **Python 3.11–3.14** 与 **Git**，支持 macOS 和 Linux）。
+如果默认 Python 版本过旧，安装和卡片预览脚本会从 PATH、Homebrew 常用路径和 uv 默认目录中查找已安装的兼容版本。
 
 ### 第 2 步：离线预览，零门槛先看一眼
 
@@ -40,7 +41,7 @@
 PYTHONPATH=src python3 scripts/preview_card.py
 ```
 
-打开终端打印的本机网址，就能直接在浏览器里点真卡：本次试玩只模拟「并行决策」。点 **A 席** 依次把 **Standby** 和 **Rescue** 加进候补列表，再点 **确认并开始 →**，亲眼看一遍「主模型限流 → 替补接手 → C 席缺席被如实标出」的完整过程。按 `Ctrl+C` 关闭预览。
+打开终端打印的本机网址，就能直接在浏览器里点真卡：本次试玩只模拟「并行决策」。**A 席** 已按顺序预设 **Standby** 和 **Rescue** 两个候补。直接点 **确认并开始 →**，亲眼看一遍「主模型限流 → 替补接手 → C 席缺席被如实标出」的完整过程。按 `Ctrl+C` 关闭预览。
 
 ### 第 3 步：安装（选最顺手的一种）
 
@@ -246,7 +247,7 @@ hgrid demo --council
 **离线 wheel 安装**：GitHub 源码 ZIP 不含 wheel 文件。若已另行获取可信 wheel，放在 `pyproject.toml` 同级目录，将安装命令换为：
 
 ```bash
-python -m pip install --no-index --no-deps ./harnessgrid-0.2.2rc2-py3-none-any.whl
+python -m pip install --no-index --no-deps ./harnessgrid-0.2.2rc3-py3-none-any.whl
 ```
 
 运行演示时可重点核对以下 3 项输出：

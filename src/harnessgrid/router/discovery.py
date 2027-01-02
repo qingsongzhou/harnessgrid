@@ -106,12 +106,15 @@ def _load_capability_rules_cached(resolved_path: str, mtime_ns: int) -> tuple[Ca
     return tuple(rules)
 
 
+_DEFAULT_RULES = Path(__file__).resolve().parent / "capability_rules.toml"
+
+
 def load_capability_rules(rules_path: Path | None = None) -> tuple[CapabilityRule, ...]:
-    path = rules_path or (Path(__file__).resolve().parent / "capability_rules.toml")
+    path = rules_path.resolve() if rules_path else _DEFAULT_RULES
     if not path.is_file():
         return ()
     st = path.stat()
-    return _load_capability_rules_cached(str(path.resolve()), st.st_mtime_ns)
+    return _load_capability_rules_cached(str(path), st.st_mtime_ns)
 
 
 def infer_family(model_name: str, *, fallback_family: str = "generic") -> str:
@@ -139,6 +142,13 @@ def profile_model(
 ) -> tuple[str, ModelTier, tuple[str, ...]]:
     """Map any model name (including unseen future models) to (family, tier, capabilities)."""
     active_rules = rules if rules is not None else load_capability_rules()
+    return _profile_with_rules(model_name, account_family, tuple(active_rules))
+
+
+@functools.lru_cache(maxsize=256)
+def _profile_with_rules(
+    model_name: str, account_family: str, active_rules: tuple[CapabilityRule, ...],
+) -> tuple[str, ModelTier, tuple[str, ...]]:
     lower = model_name.lower()
     inferred_fam = infer_family(model_name, fallback_family="generic")
     recognized_fam = "" if inferred_fam == "generic" else inferred_fam

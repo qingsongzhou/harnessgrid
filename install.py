@@ -1,5 +1,6 @@
 """Offline source installer for HarnessGrid on macOS and Linux."""
 import argparse
+import runpy
 import json
 import os
 from pathlib import Path
@@ -18,6 +19,8 @@ def run(*args):
 
 
 def main():
+    if sys.version_info < (3, 11):
+        runpy.run_path(str(ROOT / "scripts" / "require_python.py"), {"entry_script": __file__})
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("target", choices=["cli", "codex", "antigravity"], nargs="?", default="cli")
     target = parser.parse_args().target

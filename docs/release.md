@@ -1,3 +1,9 @@
+# 0.2.2rc3 · Internal release candidate · 2027-01-02
+
+The offline first-run checks cover the source ZIP, Python selection, real Chrome preview and simulated approval, installation, zero-route guidance, demos, rollback, plugin registration, MCP discovery and wheel installation. The preview now has a browser regression test in CI. English and Chinese instructions reflect the prefilled backup routes.
+
+Track A06 separately on Intel macOS. Local planning avoids repeated discovery and serialization work, but tail latency has exceeded the 10 ms target on this machine. The threshold remains unchanged. Hosted CI, vendor desktop UI and live provider calls are outside this offline check.
+
 # 0.2.2rc2 · Internal release candidate
 
 The working tree may include changes since the packaged RC. Check the commit alongside the version when validating the installed CLI and plugin. The evidence below includes earlier RC checks.

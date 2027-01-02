@@ -9,6 +9,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from enum import Enum
+from functools import cached_property
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -144,11 +145,11 @@ class RouteSpec:
     quota_observed_at: str | None = None
     quota_reset_at: str | None = None
 
-    @property
+    @cached_property
     def route_id(self) -> str:
         return f"{self.node}:{self.harness}:{self.account_id}:{self.model}"
 
-    @property
+    @cached_property
     def effective_quota_pool_id(self) -> str:
         if self.quota_pool_id:
             return self.quota_pool_id

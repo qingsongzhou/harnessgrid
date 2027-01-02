@@ -89,7 +89,15 @@ def sha256_json(value: Any) -> str:
 
 def ensure_secure_dir(path: str | os.PathLike[str], mode: int = 0o700) -> Path:
     target = Path(path)
-    target.mkdir(parents=True, exist_ok=True)
+    try:
+        current = target.stat().st_mode
+    except FileNotFoundError:
+        target.mkdir(mode=mode, parents=True, exist_ok=True)
+    else:
+        if not stat.S_ISDIR(current):
+            raise FileExistsError(target)
+        if stat.S_IMODE(current) == mode:
+            return target
     os.chmod(target, mode)
     return target
 
@@ -101,11 +109,19 @@ def ensure_secure_file(path: str | os.PathLike[str], mode: int = 0o600) -> Path:
     return target
 
 
+def _may_have_token(text: str) -> bool:
+    # Match every prefix in _API_PREFIX_PATTERN before scanning word boundaries.
+    return ("sk-" in text or "xox" in text or "AIza" in text or
+            "github_pat_" in text or
+            ("gh" in text and any(p in text for p in ("ghp_", "gho_", "ghu_", "ghs_", "ghr_"))))
+
+
 def find_secret_matches(text: str, extra_secrets: Iterable[str] = ()) -> list[str]:
     reasons: list[str] = []
-    if _API_PREFIX_PATTERN.search(text):
+    # Skip expensive Unicode boundary scans on large, ordinary audit snapshots.
+    if _may_have_token(text) and _API_PREFIX_PATTERN.search(text):
         reasons.append("matched_api_token_pattern")
-    if _BEARER_PATTERN.search(text):
+    if b"bearer" in text.encode("utf-8", "surrogatepass").lower() and _BEARER_PATTERN.search(text):
         reasons.append("matched_bearer_token")
     if _PRIVATE_KEY_PATTERN.search(text):
         reasons.append("matched_private_key_header")
@@ -152,9 +168,12 @@ def _mask_text(text: str, secrets: tuple[str, ...]) -> str:
     # No built-in token pattern can match a string shorter than 16 characters.
     if len(result) < 16:
         return result
-    result = _API_PREFIX_PATTERN.sub(REDACTED, result)
-    result = _BEARER_PATTERN.sub(r"\1" + REDACTED, result)
-    result = _PRIVATE_KEY_PATTERN.sub(REDACTED, result)
+    if _may_have_token(result):
+        result = _API_PREFIX_PATTERN.sub(REDACTED, result)
+    if "bearer" in result.lower():
+        result = _BEARER_PATTERN.sub(r"\1" + REDACTED, result)
+    if "-----BEGIN " in result:
+        result = _PRIVATE_KEY_PATTERN.sub(REDACTED, result)
     return result
 
 
@@ -217,11 +236,14 @@ def atomic_write_bytes(path: str | os.PathLike[str], data: bytes, mode: int = 0o
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(tmp_name, target)
-        ensure_secure_file(target, mode=mode)
+        # The renamed inode already has the requested mode from fchmod.
         return target
-    finally:
-        if os.path.exists(tmp_name):
+    except BaseException:
+        try:
             os.unlink(tmp_name)
+        except FileNotFoundError:
+            pass
+        raise
 
 
 def atomic_write_text(

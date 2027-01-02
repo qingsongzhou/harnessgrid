@@ -1915,7 +1915,8 @@ class ControlService:
         )
         full_relay_roster: list[dict[str, Any]] = []
         if full_relay_playbook is not None:
-            raw_full = self.engine._build_execution_roster(
+            same_inputs = full_relay_playbook == playbook and not design_context and not provided_inputs
+            raw_full = roster if same_inputs else self.engine._build_execution_roster(
                 full_relay_playbook,
                 goal=goal,
                 pinned_routes=dict(pinned_routes or {}),
@@ -2171,7 +2172,8 @@ class ControlService:
             self.state_db.save_decision_record(decision_record)
 
         plans_dir = self.engine.runs_dir / "_plans"
-        plans_dir.mkdir(parents=True, exist_ok=True)
+        if not plans_dir.is_dir():
+            plans_dir.mkdir(parents=True, exist_ok=True)
         resolved_preset = (
             dict(preset_snapshot)
             if isinstance(preset_snapshot, Mapping)

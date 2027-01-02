@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import sys
 import tempfile
 import unittest
@@ -35,6 +36,14 @@ def _synthetic_api_token() -> str:
 
 
 class TestM1SecurityAndConfig(IsolatedEnvTestCase):
+    def test_redaction_prefixes(self) -> None:
+        for prefix in ("s" + "k-", "github_" + "pat_", "ghp_", "xoxb-", "AIza", "BeArEr "):
+            value = prefix + "Z" * 32
+            with self.subTest(prefix=prefix):
+                with self.assertRaises(SecretLeakError):
+                    assert_no_secret_literals(value)
+                self.assertIn(REDACTED, sanitize_mapping({"text": value})["text"])
+
     def test_atomic_write_json_sets_0600_and_blocks_secrets(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "nested" / "artifact.json"
@@ -121,7 +130,7 @@ class TestM1SecurityAndConfig(IsolatedEnvTestCase):
             resolver = SecretResolver(registry=reg)
 
             self.assertEqual(resolver.resolve(f"file://{secret_file}"), "file-backed-secret-token")
-            cmd_val = resolver.resolve(f"cmd://{sys.executable} -c \"print('cmd-backed-secret-42')\"")
+            cmd_val = resolver.resolve(f"cmd://{shlex.quote(sys.executable)} -c \"print('cmd-backed-secret-42')\"")
             self.assertEqual(cmd_val, "cmd-backed-secret-42")
             self.assertIn("file-backed-secret-token", reg.snapshot())
             self.assertIn("cmd-backed-secret-42", reg.snapshot())
