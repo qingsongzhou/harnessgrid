@@ -139,7 +139,11 @@ class GitWorktreeDriver(WorkspaceDriver):
         for line in porcelain.split("\0"):
             if not line.strip():
                 continue
-            raw_files.append(line[3:])
+            rel = line[3:]
+            # Python checks can create bytecode between capture and final verification.
+            if line.startswith("?? ") and rel.endswith(".pyc") and Path(rel).parent.name == "__pycache__":
+                continue
+            raw_files.append(rel)
 
         try:
             safe_files = assert_safe_relative_paths(raw_files)

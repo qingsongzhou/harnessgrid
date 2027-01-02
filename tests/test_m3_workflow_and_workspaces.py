@@ -87,6 +87,23 @@ class TestM3WorkflowAndWorkspaces(IsolatedEnvTestCase):
             with self.assertRaises(WorkspaceViolationError):
                 engine.apply_task(result["task_id"])
 
+    def test_untracked_python_cache_does_not_change_verified_patch(self):
+        from harnessgrid.workflow.workspace import GitWorktreeDriver
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _init_sample_git_repo(root / "repo")
+            driver = GitWorktreeDriver(root / "runs")
+            box = driver.prepare("cache", root / "repo")
+            code = box.sandbox_path / "calc.py"
+            code.write_text("def add(a,b): return a+b\n")
+            before = driver.capture_and_verify(box)
+            cache = box.sandbox_path / "__pycache__"
+            cache.mkdir()
+            (cache / "calc.cpython-314.pyc").write_bytes(b"cache")
+            self.assertEqual(before.patch_sha256, driver.capture_and_verify(box).patch_sha256)
+            code.write_text("def add(a,b): return 0\n")
+            self.assertNotEqual(before.patch_sha256, driver.capture_and_verify(box).patch_sha256)
+
     def test_empty_design_uses_confirmed_backup(self) -> None:
         from dataclasses import replace
         with tempfile.TemporaryDirectory() as tmp:
