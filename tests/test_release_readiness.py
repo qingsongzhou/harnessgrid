@@ -144,6 +144,11 @@ class ReleaseTests(IsolatedEnvTestCase):
         with patch.object(engine, "run_task") as run:
             self.assertEqual(plan()["view"], "plan")
             self.assertEqual(plan(execute_defaults=False)["view"], "plan")
+            for check in (None, [], [" "], "python", [None]):
+                for launch_now in (False, True):
+                    result = plan(playbook="code_strict", goal="Implement add",
+                                  check_command=check, execute_defaults=launch_now, request_id="invalid")
+                    self.assertEqual(result["error"], "check_command_required")
             self.assertFalse(plan(execute_defaults=True)["ok"])
             for override in ({"pinned_routes": {}}, {"fallback_routes": {}},
                              {"strategy": "speed_first"}, {"execute_defaults": "true"}):

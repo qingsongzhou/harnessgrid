@@ -1258,6 +1258,9 @@ class WorkflowEngine:
 
                 can_failover = classified.bucket == FailureBucket.FAILOVER_ROUTE or (
                     classified.code == "stage_execution_failed" and next_id is not None
+                ) or (
+                    classified.code == "empty_cli_output" and not writer
+                    and next_id is not None and next_id in (stage.confirmed_route_ids or ())
                 )
                 if can_failover or classified.code in ("missing_final_message", "empty_cli_output"):
                     if writer:

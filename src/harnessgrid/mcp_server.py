@@ -131,7 +131,8 @@ TOOLS_MANIFEST: list[dict[str, Any]] = [
                     "type": "object",
                     "additionalProperties": {"type": "string"},
                 },
-                "check_command": {"type": "array", "items": {"type": "string"}},
+                "check_command": {"type": "array", "items": {"type": "string"},
+                                  "description": "Required for code_strict. Pass the verification command as argv."},
             },
         },
     },
@@ -583,14 +584,21 @@ class HarnessGridMCPServer:
                 return {"ok": False, "error": "plan_confirmation_required"}
             return self._start_council(arguments)
         if name == "hgrid_plan":
+            check = arguments.get("check_command")
+            if arguments.get("playbook") == "code_strict" and (
+                not isinstance(check, list) or not check
+                or not all(isinstance(arg, str) for arg in check) or not check[0].strip()
+            ):
+                return {"ok": False, "error": "check_command_required",
+                        "user_message": "严格代码任务需要验证命令。请用 check_command 传入可执行文件和参数后重新预览。",
+                        "tech_detail": {"code": "check_command_required"}}
             if arguments.get("execute_defaults", False) is not False:
                 required = {"request_id", "playbook", "goal", "workspace_path"}
                 if (arguments["execute_defaults"] is not True
                         or set(arguments) - required - {"execute_defaults", "check_command"}
                         or any(not isinstance(arguments.get(k), str) or not arguments[k].strip() for k in required)
                         or arguments["playbook"] not in {"code_strict", "app_builder", "research_ops", "council_decision"}
-                        or ("check_command" in arguments and arguments["playbook"] != "code_strict")
-                        or (arguments["playbook"] == "code_strict" and not arguments.get("check_command"))):
+                        or ("check_command" in arguments and arguments["playbook"] != "code_strict")):
                     return {"ok": False, "error": "plan_confirmation_required"}
                 return self._launch_once(arguments)
             options = workflow_options(arguments)

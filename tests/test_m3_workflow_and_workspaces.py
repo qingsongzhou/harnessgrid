@@ -87,6 +87,31 @@ class TestM3WorkflowAndWorkspaces(IsolatedEnvTestCase):
             with self.assertRaises(WorkspaceViolationError):
                 engine.apply_task(result["task_id"])
 
+    def test_empty_design_uses_confirmed_backup(self) -> None:
+        from dataclasses import replace
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            _init_sample_git_repo(repo)
+            db = StateDB(root / "state")
+            routes = _seed_dual_family_routes(db)
+            for route in routes:
+                db.upsert_route(replace(route, capabilities=(*route.capabilities, "architecture")))
+            ids = [route.route_id for route in routes]
+            seen = []
+
+            def handler(req, attempt):
+                if req.stage_id == "design":
+                    seen.append(req.route.route_id)
+                return HarnessResponse(exit_code=0, stdout="" if req.route.route_id == ids[0] else "Use addition",
+                                       stderr="", requested_model=req.route.model)
+
+            engine = WorkflowEngine(GridConfig(), db, adapters={"mock": MockHarnessAdapter(handler)})
+            engine.run_task(goal="Fix add", workspace_path=repo, playbook_id="code_strict",
+                            confirmed_routes={"design": ids, "implement": [], "verify": []},
+                            check_command=[sys.executable, "-m", "unittest"])
+            self.assertEqual(seen, ids)
+
     def test_failover_repair_cross_family_and_git_timemachine_apply_rollback(self) -> None:
         """AC-03 + AC-04 + AC-07: 429 failover -> buggy impl -> auto-repair -> cross-family verify -> apply & rollback."""
         with tempfile.TemporaryDirectory() as tmp:
